@@ -1,0 +1,125 @@
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+use egui::{
+    Align2, Area, Context, Frame, Id, Key, Margin, Modifiers, Order, Stroke, TextEdit, Vec2,
+};
+use wooble_core::BrowserCore;
+use wooble_engine::{BackendKind, FindDirection, PageFindResult, is_internal_url};
+
+use crate::theme::UiPalette;
+
+#[derive(Default)]
+pub struct FindBar {
+    tab_id: Option<u64>,
+    query: String,
+    focus_requested: bool,
+    pending: Option<Receiver<PageFindResult>>,
+    result: Option<PageFindResult>,
+}
+
+impl FindBar {
+    pub fn handle_shortcuts(&mut self, ctx: &Context, core: &mut BrowserCore) {
+        if self.tab_id.is_some() && self.tab_id != core.active_tab_id {
+            self.close(core);
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F))
+            && core.engine.kind() == BackendKind::Servo
+            && let Some(tab) = core.active_tab().filter(|tab| !is_internal_url(&tab.url))
+        {
+            self.tab_id = Some(tab.id);
+            self.focus_requested = true;
+        }
+        if self.tab_id.is_some()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.close(core);
+        }
+    }
+
+    pub fn render(&mut self, ctx: &Context, core: &mut BrowserCore, palette: &UiPalette) {
+        let Some(tab_id) = self.tab_id else {
+            return;
+        };
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(result) => {
+                    self.result = Some(result);
+                    self.pending = None;
+                }
+                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
+                Err(TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        let mut direction = None;
+        let mut close = false;
+        Area::new(Id::unique("wooble_find_bar"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 54.0))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(palette.surface)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(palette.corner_radius())
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let field = ui.add(
+                                TextEdit::singleline(&mut self.query)
+                                    .desired_width(190.0)
+                                    .hint_text("Find in page"),
+                            );
+                            if self.focus_requested {
+                                field.request_focus();
+                                self.focus_requested = false;
+                            }
+                            if field.changed() {
+                                direction = Some(FindDirection::First);
+                            }
+                            if let Some(result) = &self.result
+                                && !self.query.is_empty()
+                            {
+                                ui.label(format!("{}/{}", result.current, result.total));
+                            }
+                            if ui
+                                .button("↑")
+                                .on_hover_text("Previous match (Shift+Enter)")
+                                .clicked()
+                            {
+                                direction = Some(FindDirection::Previous);
+                            }
+                            if ui.button("↓").on_hover_text("Next match (Enter)").clicked() {
+                                direction = Some(FindDirection::Next);
+                            }
+                            if (field.has_focus() || field.lost_focus())
+                                && ui.input(|input| input.key_pressed(Key::Enter))
+                            {
+                                field.request_focus();
+                                direction = Some(if ui.input(|input| input.modifiers.shift) {
+                                    FindDirection::Previous
+                                } else {
+                                    FindDirection::Next
+                                });
+                            }
+                            close = ui.button("×").on_hover_text("Close find (Esc)").clicked();
+                        });
+                    });
+            });
+        if close {
+            self.close(core);
+        } else if let Some(direction) = direction {
+            self.pending = core.engine.find_in_page(tab_id, &self.query, direction);
+            self.result = None;
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    fn close(&mut self, core: &mut BrowserCore) {
+        if let Some(tab_id) = self.tab_id.take()
+            && !self.query.is_empty()
+        {
+            core.engine.find_in_page(tab_id, "", FindDirection::First);
+        }
+        *self = Self::default();
+    }
+}

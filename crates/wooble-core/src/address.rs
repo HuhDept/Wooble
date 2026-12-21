@@ -1,0 +1,128 @@
+//! Pure URL / address-bar helpers.
+
+use crate::*;
+
+/// Normalize address-bar user input into a valid URL or DuckDuckGo search URL.
+pub fn normalize_url_input(raw: &str) -> String {
+    let input = raw.trim();
+    if input.is_empty() {
+        return "wooble://start".to_string();
+    }
+
+    if let Ok(parsed) = url::Url::parse(input)
+        && matches!(parsed.scheme(), "http" | "https" | "wooble" | "about" | "file" | "data")
+    {
+        let scheme_end = input.find(':').expect("parsed URL has a scheme");
+        return format!("{}{}", parsed.scheme(), &input[scheme_end..]);
+    }
+
+    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
+    let local = authority.eq_ignore_ascii_case("localhost")
+        || authority.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost:"))
+        || authority == "[::1]"
+        || authority.starts_with("[::1]:")
+        || authority.split(':').next().is_some_and(|host| {
+            host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        });
+    let looks_like_host = !input.contains(char::is_whitespace)
+        && (authority.contains('.') || local);
+
+    if looks_like_host {
+        if local {
+            format!("http://{input}")
+        } else {
+            format!("https://{input}")
+        }
+    } else {
+        format!("https://duckduckgo.com/?q={}", percent_encode_query(input))
+    }
+}
+
+pub(crate) fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Derive a crisp human-readable tab title from a URL.
+pub fn derive_title(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("wooble://blocked/") {
+        return format!("Blocked · {rest}");
+    }
+    if matches!(url, "wooble://start" | "https://wooble.dev/start") {
+        return "Wooble Start".to_string();
+    }
+    if matches!(url, "wooble://newtab" | "https://wooble.dev/newtab") {
+        return "New Tab".to_string();
+    }
+    if url == "wooble://history" {
+        return "History".to_string();
+    }
+    if url == "wooble://bookmarks" {
+        return "Bookmarks".to_string();
+    }
+    let host = extract_host(url);
+    if host.is_empty() {
+        return url.to_string();
+    }
+    let path = extract_path(url);
+    let clean_path = path.trim_matches('/');
+    if clean_path.is_empty() {
+        host
+    } else if clean_path.len() <= 24 {
+        format!("{host}/{clean_path}")
+    } else {
+        format!("{host}/{}…", &clean_path[..23])
+    }
+}
+
+pub(crate) fn extract_path(url: &str) -> String {
+    let without_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    match without_scheme.find('/') {
+        Some(idx) => {
+            let tail = &without_scheme[idx..];
+            tail.split(['?', '#']).next().unwrap_or("/").to_string()
+        }
+        None => "/".to_string(),
+    }
+}
+
+pub(crate) fn build_request_info(url: &str, resource_type: &str, is_third_party: bool) -> RequestInfo {
+    RequestInfo {
+        url: url.to_string(),
+        host: extract_host(url),
+        path: extract_path(url),
+        resource_type: resource_type.to_string(),
+        is_third_party,
+    }
+}
+
+#[cfg(test)]
+mod address_normalization_tests {
+    use super::normalize_url_input;
+
+    #[test]
+    fn recognizes_schemes_and_loopback_addresses() {
+        assert_eq!(normalize_url_input("HTTPS://example.com/path"), "https://example.com/path");
+        assert_eq!(normalize_url_input("localhost:8080/a"), "http://localhost:8080/a");
+        assert_eq!(normalize_url_input("[::1]:8080/a"), "http://[::1]:8080/a");
+        assert_eq!(normalize_url_input("127.0.0.2/a"), "http://127.0.0.2/a");
+        assert_eq!(normalize_url_input("localhost.example/a"), "https://localhost.example/a");
+        assert_eq!(normalize_url_input("data:text/html,hello"), "data:text/html,hello");
+        assert_eq!(normalize_url_input("hello world"), "https://duckduckgo.com/?q=hello+world");
+    }
+}

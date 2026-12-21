@@ -1,0 +1,44 @@
+[package]
+name = "wooble-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Lean single-process Servo 0.9.0 build:
+# - aws-lc-rs: TLS/HTTPS
+# - bundled: baked-in UA resources + bundled FreeType
+# - clipboard: native clipboard support
+# - js_jit: fast SpiderMonkey JIT
+# - harfrust: pure-Rust text shaping (no C++ HarfBuzz build needed)
+# Deliberately omits devtools, multiprocess, webxr, bluetooth, and GStreamer by default
+# to keep RAM, binary footprint, and Windows build requirements minimal.
+servo-backend = [
+    "dep:servo",
+    "dep:dpi",
+    "dep:euclid",
+    "dep:gleam",
+    "dep:glow",
+    "dep:http",
+    "dep:serde",
+    "dep:surfman",
+    "dep:url",
+    "dep:rustls",
+    "dep:serde_json",
+]
+media-gstreamer = ["servo-backend", "servo/media-gstreamer"]
+
+[dependencies]
+wooble-types = { path = "../wooble-types" }
+servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "bundled", "clipboard", "js_jit", "harfrust"], optional = true }
+dpi = { version = "0.1", optional = true }
+euclid = { version = "0.22", optional = true }
+gleam = { version = "0.15", optional = true }
+glow = { version = "0.17", optional = true }
+http = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+surfman = { version = "0.14.0", default-features = false, optional = true }
+url = { version = "2.5", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+serde_json = { version = "1", optional = true }

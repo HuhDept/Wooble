@@ -1,0 +1,2 @@
+# Keep bytes as committed (vendor patches must stay LF).
+* -text

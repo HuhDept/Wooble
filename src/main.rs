@@ -1,0 +1,1063 @@
+//! Wooble Browser — lightweight native Rust shell + Servo engine bridge + Wooble Lang DSL.
+
+use std::path::PathBuf;
+
+#[cfg(feature = "servo-backend")]
+use wooble_engine::create_backend;
+use wooble_engine::create_backend_with_profile;
+use wooble_lang::{DEFAULT_SCRIPT, WoobleRuntime};
+use wooble_types::ScriptEngine;
+
+mod single_instance;
+
+#[cfg(feature = "servo-backend")]
+mod benchmark;
+
+#[cfg(feature = "servo-backend")]
+mod youtube_diagnostic;
+
+#[cfg(all(windows, feature = "servo-backend"))]
+surfman::declare_surfman!();
+
+fn resolve_config_path() -> PathBuf {
+    let cwd_path = PathBuf::from("wooble.wbl");
+    if cwd_path.exists() {
+        return cwd_path;
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside_exe = dir.join("wooble.wbl");
+        if beside_exe.exists() {
+            return beside_exe;
+        }
+    }
+
+    cwd_path
+}
+
+fn load_runtime(config_path: &std::path::Path) -> WoobleRuntime {
+    let source = match std::fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = std::fs::write(config_path, DEFAULT_SCRIPT);
+            DEFAULT_SCRIPT.to_string()
+        }
+    };
+
+    match WoobleRuntime::compile_at(&source, config_path) {
+        Ok(rt) => rt,
+        Err(diagnostics) => {
+            eprintln!("Warning: failed to compile {}:", config_path.display());
+            for diag in diagnostics {
+                eprintln!("  {diag}");
+            }
+            eprintln!("Falling back to built-in default script.");
+            WoobleRuntime::compile_at(DEFAULT_SCRIPT, config_path)
+                .expect("built-in default Wooble script must compile")
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Instant;
+    use wooble_ui::BrowserProfile;
+
+    let process_start = Instant::now();
+
+    if std::env::args_os().any(|argument| argument == "--register-default-browser") {
+        wooble_core::default_browser::register_current_exe()
+            .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+        println!("Registered Wooble Browser in Windows HKCU default browser handlers.");
+        return Ok(());
+    }
+
+    #[cfg(feature = "servo-backend")]
+    if std::env::args_os().any(|argument| argument == "--verify-youtube") {
+        youtube_diagnostic::run(youtube_diagnostic::Mode::Playback);
+        return Ok(());
+    }
+    #[cfg(feature = "servo-backend")]
+    if std::env::args_os().any(|argument| argument == "--verify-youtube-search") {
+        youtube_diagnostic::run(youtube_diagnostic::Mode::Search);
+        return Ok(());
+    }
+
+    #[cfg(feature = "servo-backend")]
+    if std::env::args_os().any(|argument| argument == "--private-engine") {
+        let mut engine = create_backend(true);
+        let apply_filters = |rt: &mut WoobleRuntime,
+                             config_path: Option<&std::path::Path>,
+                             backend: &mut dyn wooble_engine::WebEngineBackend| {
+            let filters_dir = config_path
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join("WoobleProfile").join("filters"))
+                .filter(|dir| dir.is_dir())
+                .unwrap_or_else(wooble_core::filters::default_filters_dir);
+            let managed = wooble_core::filters::installed_filter_files(&filters_dir);
+            if !managed.is_empty() {
+                rt.load_managed_blocklists(&managed);
+            }
+            backend.set_request_filter(rt.snapshot_request_filter());
+            backend.set_tab_open_filter(rt.snapshot_tab_open_filter());
+            backend.set_cosmetic_filter(rt.snapshot_cosmetic_filter());
+        };
+        let mut default_rt = WoobleRuntime::default_runtime();
+        apply_filters(&mut default_rt, None, engine.as_mut());
+        wooble_engine::private_ipc::run_private_worker_loop(
+            engine.as_mut(),
+            |source, config_path, backend| {
+                let compiled = match config_path {
+                    Some(path) => WoobleRuntime::compile_at(source, path),
+                    None => WoobleRuntime::compile(source),
+                };
+                if let Ok(mut rt) = compiled {
+                    apply_filters(&mut rt, config_path, backend);
+                }
+            },
+        )?;
+        return Ok(());
+    }
+
+    #[cfg(feature = "servo-backend")]
+    if let Some(count) = std::env::args()
+        .find_map(|argument| argument.strip_prefix("--benchmark-fixture=").map(str::parse))
+    {
+        return benchmark::run(count?);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    if let Some(count) = std::env::args()
+        .find_map(|argument| argument.strip_prefix("--benchmark-heavy=").map(str::parse))
+    {
+        return benchmark::run_heavy(count?);
+    }
+
+    let benchmark_window = std::env::args_os().any(|argument| argument == "--benchmark-window");
+    let private = benchmark_window || std::env::args_os().any(|argument| argument == "--private");
+    let portable = !benchmark_window && std::env::args_os().any(|argument| argument == "--portable");
+    let cli_urls = single_instance::parse_cli_urls(std::env::args().skip(1));
+    let (config_path, profile, servo_profile_dir, single_instance_key) = if private {
+        (resolve_config_path(), BrowserProfile::Private, None, None)
+    } else if portable {
+        let executable = std::env::current_exe()?;
+        let directory = executable.parent().ok_or("Wooble executable has no directory")?;
+        let profile_root = directory.join("WoobleProfile");
+        let db_path = profile_root.join("profile.sqlite3");
+        let key = db_path.to_string_lossy().into_owned();
+        (
+            directory.join("wooble.wbl"),
+            BrowserProfile::Portable(db_path),
+            Some(profile_root.join("servo")),
+            Some(key),
+        )
+    } else {
+        let servo_dir = wooble_core::default_servo_profile_dir();
+        let key = servo_dir.to_string_lossy().into_owned();
+        (
+            resolve_config_path(),
+            BrowserProfile::Default,
+            Some(servo_dir),
+            Some(key),
+        )
+    };
+
+    // Single-instance handoff: forward CLI URLs (or focus signal) to an existing Wooble process
+    // sharing this profile and exit immediately instead of spawning a duplicate engine.
+    let (_single_instance_guard, launch_ipc) = if let Some(ref key) = single_instance_key {
+        let Some((guard, rx, wake_slot)) = single_instance::start_or_forward(key, &cli_urls) else {
+            return Ok(());
+        };
+        (
+            Some(guard),
+            wooble_ui::LaunchIpc {
+                initial_urls: cli_urls,
+                incoming_urls: Some(rx),
+                wake_slot: Some(wake_slot),
+            },
+        )
+    } else {
+        (
+            None,
+            wooble_ui::LaunchIpc {
+                initial_urls: cli_urls,
+                incoming_urls: None,
+                wake_slot: None,
+            },
+        )
+    };
+
+    let runtime = if private {
+        let source = std::fs::read_to_string(&config_path).unwrap_or_else(|_| DEFAULT_SCRIPT.into());
+        WoobleRuntime::compile_at(&source, &config_path).unwrap_or_default()
+    } else {
+        load_runtime(&config_path)
+    };
+    let mut engine = create_backend_with_profile(private, servo_profile_dir);
+    engine.set_ram_budget_mib(runtime.memory_policy().ram_budget_mib);
+
+    wooble_ui::run_wooble_with_ipc(
+        engine,
+        Box::new(runtime),
+        config_path,
+        profile,
+        benchmark_window.then_some(process_start),
+        launch_ipc,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use wooble_core::{BrowserCore, TabState};
+    use wooble_engine::StubEngine;
+    use wooble_lang::WoobleRuntime;
+    use wooble_types::ScriptEngine;
+    use wooble_ui::presets::PRESETS;
+
+    // Servo initializes global options once per process.
+    #[cfg(feature = "servo-backend")]
+    fn isolated_diagnostic(name: &str) -> bool {
+        if std::env::var("WOOBLE_DIAGNOSTIC_CHILD").as_deref() == Ok(name) {
+            return false;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("WOOBLE_DIAGNOSTIC_CHILD", name)
+            .args(["--ignored", "--nocapture", "--exact", name])
+            .status().unwrap();
+        assert!(status.success(), "{name} failed");
+        true
+    }
+
+    #[cfg(all(windows, feature = "servo-backend"))]
+    #[test]
+    #[ignore = "runs Servo with Windows system fonts"]
+    fn georgian_diagnostics() {
+        if isolated_diagnostic("tests::georgian_diagnostics") { return; }
+        use std::time::{Duration, Instant};
+        let mut engine = super::create_backend(true);
+        engine.set_visible_views(&[1]);
+        engine.create_view(1, concat!(
+            "data:text/html;charset=utf-8,<style>body{margin:0;background:white;color:black}",
+            "div{font:40px/64px Arial;height:64px}</style>",
+            "<div>ა</div><div>ბ</div><div>Ა</div><div>Ბ</div>",
+            "<script>console.error('fixture-console');throw Error('fixture-uncaught')</script>"
+        ), 320, 320, true);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            engine.tick();
+            let _ = engine.drain_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let frame = engine.frame_buffer(1).expect("page did not render");
+        let glyphs: Vec<_> = frame.rgba.chunks_exact(frame.width as usize * 64 * 4).take(4).collect();
+        assert_eq!(glyphs.len(), 4);
+        assert!(glyphs.iter().all(|g| g.iter().any(|v| *v < 100)));
+        assert!(glyphs[0] != glyphs[1], "identical Georgian glyphs");
+        assert!(glyphs[2] != glyphs[3], "identical Mtavruli glyphs");
+        let log = engine.diagnostics(1).join("\n");
+        println!("{log}");
+        assert!(log.contains("fixture-console"));
+        assert!(log.contains("fixture-uncaught"));
+        engine.destroy_view(1);
+        assert!(engine.diagnostics(1).is_empty());
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "loads YouTube through Servo for 15 seconds"]
+    fn youtube_diagnostics() {
+        if isolated_diagnostic("tests::youtube_diagnostics") { return; }
+        super::youtube_diagnostic::run(super::youtube_diagnostic::Mode::Test);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "opens public websites through Servo"]
+    fn servo_public_site_smoke_matrix() {
+        use std::time::{Duration, Instant};
+
+        let mut engine = super::create_backend(true);
+        engine.set_request_filter(WoobleRuntime::default_runtime().snapshot_request_filter());
+        let sites = [
+            "https://example.com",
+            "https://servo.org",
+            "https://docs.rs",
+            "https://github.com",
+            "https://www.wikipedia.org",
+            "https://news.ycombinator.com",
+            "https://duckduckgo.com",
+            "https://web.telegram.org",
+            "https://www.reddit.com",
+        ];
+        let mut failures = Vec::new();
+        let only_site = std::env::var("WOOBLE_SMOKE_SITE").ok();
+        let timeout = std::env::var("WOOBLE_SMOKE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(15);
+        for (index, site) in sites.into_iter().enumerate() {
+            if only_site.as_deref().is_some_and(|filter| !site.contains(filter)) {
+                continue;
+            }
+            let id = index as u64 + 1;
+            engine.set_visible_views(&[id]);
+            let start = Instant::now();
+            engine.create_view(id, site, 1200, 800, true);
+            let mut page_loaded = false;
+            let mut error_page = false;
+            let mut page_title = String::new();
+            while start.elapsed() < Duration::from_secs(timeout) {
+                engine.tick();
+                for event in engine.drain_events() {
+                    match event {
+                        wooble_engine::EngineEvent::PageLoaded { url, .. } => {
+                            page_loaded = url.starts_with("https://");
+                        }
+                        wooble_engine::EngineEvent::TitleChanged { title, .. } => {
+                            page_title = title;
+                            let lower_title = page_title.to_ascii_lowercase();
+                            error_page = lower_title.contains("error loading page")
+                                || lower_title.contains("problem loading page")
+                                || lower_title.contains("network error");
+                        }
+                        _ => {}
+                    }
+                }
+                if (page_loaded || error_page) && engine.frame_buffer(id).is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let has_frame = engine.frame_buffer(id).is_some();
+            let rendered = page_loaded && !error_page && has_frame;
+            let status = if rendered {
+                "rendered"
+            } else if has_frame && !error_page {
+                "frame without load completion"
+            } else {
+                "failed"
+            };
+            println!("{site}\t{status}\t{} ms\t{page_title}", start.elapsed().as_millis());
+            if !rendered {
+                failures.push(site);
+            }
+            engine.destroy_view(id);
+        }
+        assert!(failures.is_empty(), "Smoke matrix failures: {failures:?}");
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    fn servo_opens_same_tab_link() {
+        use std::time::{Duration, Instant};
+        use wooble_engine::{EngineInput, EngineModifiers, EngineMouseButton};
+        let script = WoobleRuntime::default_runtime();
+        let mut core = BrowserCore::new(super::create_backend(false));
+        let id = core.open_tab("about:blank", &script);
+        core.engine.create_view(id, "data:text/html,<a href='data:text/html,%3Ctitle%3ENavigated%3C/title%3E'>Open</a>", 320, 240, true);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !core.engine.view_info(id).is_some_and(|v| v.loaded) {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for event in [EngineInput::MouseMove { x: 12.0, y: 12.0 },
+            EngineInput::MouseDown { x: 12.0, y: 12.0, button: EngineMouseButton::Left, modifiers: EngineModifiers::default() },
+            EngineInput::MouseUp { x: 12.0, y: 12.0, button: EngineMouseButton::Left, modifiers: EngineModifiers::default() }] {
+            core.send_input(id, event);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && core.tab(id).unwrap().title != "Navigated" {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tab(id).unwrap().title, "Navigated");
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    fn servo_opens_auxiliary_views_in_the_openers_workspace() {
+        use std::time::{Duration, Instant};
+        use wooble_engine::{EngineInput, EngineModifiers, EngineMouseButton};
+
+        let script = WoobleRuntime::default_runtime();
+        let mut core = BrowserCore::new(super::create_backend(false));
+        let opener = core.open_tab_in_workspace(1, "about:blank", true, &script);
+        core.engine.create_view(
+            opener,
+            "data:text/html,<body style='margin:0'><button style='height:40px' onclick=\"window.open('about:blank').document.title='Opened by script'\">Open by script</button><a style='display:block;height:40px' target='_blank' href='about:blank'>Open link</a><a style='display:block;height:40px' href='data:text/html,%253Ctitle%253EBackground%253C/title%253E'><span>Open in background</span></a>",
+            320,
+            240,
+            true,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let ready = |core: &BrowserCore| {
+            core.engine.frame_buffer(opener).is_some()
+                && core.engine.view_info(opener).is_some_and(|view| view.loaded)
+        };
+        while !ready(&core) && Instant::now() < deadline {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready(&core), "fixture did not finish loading and rendering");
+        let click = |core: &mut BrowserCore, y, button, modifiers| {
+            core.send_input(opener, EngineInput::MouseMove { x: 20.0, y });
+            core.send_input(
+                opener,
+                EngineInput::MouseDown { x: 20.0, y, button, modifiers },
+            );
+            core.send_input(
+                opener,
+                EngineInput::MouseUp { x: 20.0, y, button, modifiers },
+            );
+        };
+        click(&mut core, 20.0, EngineMouseButton::Left, EngineModifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !core.tabs.iter().any(|tab| tab.title == "Opened by script")
+            && Instant::now() < deadline
+        {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tabs.len(), 2);
+        let popup = core.tabs.iter().find(|tab| tab.id != opener).unwrap();
+        assert_eq!(popup.title, "Opened by script");
+        assert_eq!(popup.workspace_id, 1);
+        assert_eq!(core.active_tab_id, Some(popup.id));
+
+        core.activate_tab(opener);
+        click(&mut core, 48.0, EngineMouseButton::Left, EngineModifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while core.tabs.len() < 3 && Instant::now() < deadline {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tabs.len(), 3);
+        let link_tab = core.tab(core.active_tab_id.unwrap()).unwrap();
+        assert_eq!(link_tab.workspace_id, 1);
+        assert_ne!(link_tab.id, opener);
+        assert_eq!(link_tab.url, "about:blank");
+
+        core.activate_tab(opener);
+        let original_url = core.tab(opener).unwrap().url.clone();
+        for (button, ctrl) in [
+            (EngineMouseButton::Middle, false),
+            (EngineMouseButton::Left, true),
+        ] {
+            let prior_count = core.tabs.len();
+            click(
+                &mut core,
+                90.0,
+                button,
+                EngineModifiers { ctrl, ..EngineModifiers::default() },
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                core.tick(&script);
+                if core.tabs.last().is_some_and(|tab| tab.title == "Background")
+                    && core.tabs.len() > prior_count
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(core.tabs.len(), prior_count + 1, "button={button:?}, ctrl={ctrl}");
+            let background_tab = core.tabs.last().unwrap();
+            assert_eq!(background_tab.title, "Background", "button={button:?}, ctrl={ctrl}");
+            assert_eq!(background_tab.workspace_id, 1);
+            assert_eq!(background_tab.state, TabState::Background);
+            assert_eq!(core.active_tab_id, Some(opener));
+            assert_eq!(core.tab(opener).unwrap().url, original_url);
+        }
+
+        let prior_count = core.tabs.len();
+        click(&mut core, 48.0, EngineMouseButton::Left, EngineModifiers::default());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while core.tabs.len() == prior_count && Instant::now() < deadline {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tabs.len(), prior_count + 1);
+        assert_eq!(core.active_tab_id, core.tabs.last().map(|tab| tab.id));
+
+        verify_servo_download(&mut core, opener, &script);
+        verify_servo_page_customization(&mut core);
+        verify_servo_per_domain_user_agent(&mut core);
+        verify_servo_media_load_completion(&mut core);
+        verify_servo_in_window_private_workspace(&mut core);
+        verify_servo_cosmetic_adblock_and_memory_pressure(&mut core);
+        verify_servo_reader_mode(&mut core);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_page_customization(core: &mut BrowserCore) {
+        use std::time::{Duration, Instant};
+
+        // Verifies BOTH early injection via UserContentManager + UserScript (executes before
+        // body inline script runs!) and UserStyleSheet / early CSS injection.
+        let script = WoobleRuntime::compile(r#"
+            on tab.open {
+                tab.inject_css("body { color: rgb(17, 34, 51) }")
+                tab.inject_js("window.__wooble_early = 'early-ok'; document.addEventListener('DOMContentLoaded', () => { document.title = window.__wooble_seen + '|' + getComputedStyle(document.body).color; });")
+            }
+        "#).unwrap();
+        core.sync_request_filter(&script);
+        let tab_id = core.open_url_in_workspace(
+            core.active_workspace,
+            "data:text/html,%3Chead%3E%3Ctitle%3EPlain%3C/title%3E%3C/head%3E%3Cbody%3EFixture%3Cscript%3Ewindow.__wooble_seen%20%3D%20window.__wooble_early%20%7C%7C%20'late'%3B%3C/script%3E%3C/body%3E".into(),
+            true, &script,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core
+                .tab(tab_id)
+                .is_some_and(|tab| tab.title == "early-ok|rgb(17, 34, 51)")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tab(tab_id).unwrap().title, "early-ok|rgb(17, 34, 51)");
+        let search = core.engine.find_in_page(tab_id, "Fixture", wooble_engine::FindDirection::First).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if let Ok(result) = search.try_recv() {
+                assert_eq!((result.current, result.total), (1, 1));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("page search yielded no result");
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_per_domain_user_agent(core: &mut BrowserCore) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_ua = Arc::new(Mutex::new(String::new()));
+        let captured = received_ua.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            for line in req.lines() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("user-agent")
+                {
+                    *captured.lock().unwrap() = value.trim().to_string();
+                }
+            }
+            let body = "<!doctype html><head><title>UA</title></head><body><script>document.title = navigator.userAgent;</script></body>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let script = WoobleRuntime::compile(r#"
+            on tab.open where host == "127.0.0.1" {
+                tab.set_user_agent("WoobleCustomAgent/2.0")
+            }
+        "#)
+        .unwrap();
+        core.sync_request_filter(&script);
+        let tab_id = core.open_url_in_workspace(
+            core.active_workspace,
+            format!("http://{addr}/ua-test"),
+            true,
+            &script,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core
+                .tab(tab_id)
+                .is_some_and(|tab| tab.title == "WoobleCustomAgent/2.0")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        server.join().unwrap();
+        assert_eq!(*received_ua.lock().unwrap(), "WoobleCustomAgent/2.0");
+        assert_eq!(core.tab(tab_id).unwrap().title, "WoobleCustomAgent/2.0");
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_media_load_completion(core: &mut BrowserCore) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Regression test for github.com: pages embedding `<video preload="metadata">` must
+        // still fire `window.onload` and `LoadStatus::Complete` cleanly in Servo builds
+        // without `media-gstreamer` (`servo-media-dummy`).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_server.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/" {
+                    let body = format!(
+                        "<!doctype html><head><title>loading</title></head>\
+                         <body><video src=\"http://{addr}/hero.mp4\" preload=\"metadata\" muted></video>\
+                         <script>window.addEventListener('load', () => {{ document.title = 'media-load-complete'; }});</script></body>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000",
+                    );
+                }
+            }
+        });
+
+        let script = WoobleRuntime::default_runtime();
+        core.sync_request_filter(&script);
+        let tab_id = core.open_url_in_workspace(0, format!("http://{addr}/"), true, &script);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            let loaded = core.engine.view_info(tab_id).is_some_and(|v| v.loaded);
+            let title_ok = core
+                .tab(tab_id)
+                .is_some_and(|t| t.title == "media-load-complete");
+            if loaded && title_ok {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            core.engine.view_info(tab_id).is_some_and(|v| v.loaded),
+            "page with <video preload='metadata'> must reach LoadStatus::Complete"
+        );
+        assert_eq!(core.tab(tab_id).unwrap().title, "media-load-complete");
+
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_in_window_private_workspace(core: &mut BrowserCore) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        // Serve a tiny local HTTP page that reads and writes `localStorage.secret` and sets
+        // `document.title = 'prev=' + (prev ?? 'none')` so we can verify real cross-process
+        // isolation between a normal tab and an in-window Private Workspace tab.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_server.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                if path == "/favicon.ico" {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let value = path.strip_prefix("/set/").unwrap_or("read");
+                let body = format!(
+                    "<!doctype html><head><title>init</title></head>\
+                     <body style='margin:0;width:100%;height:100%;background:#224488;'>\
+                     <script>\
+                     const prev = localStorage.getItem('wooble_secret') || 'none';\
+                     if ('{value}' !== 'read') localStorage.setItem('wooble_secret', '{value}');\
+                     document.title = 'prev=' + prev;\
+                     </script></body>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let script = WoobleRuntime::default_runtime();
+        core.sync_request_filter(&script);
+        core.sync_script_context(&script, None);
+
+        // 1. Normal workspace tab writes 'normal-val' into localStorage.
+        let normal_tab = core.open_url_in_workspace(
+            0,
+            format!("http://{addr}/set/normal-val"),
+            true,
+            &script,
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(normal_tab).is_some_and(|t| t.title == "prev=none") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tab(normal_tab).unwrap().title, "prev=none");
+
+        // 2. Open an in-window Private Workspace alongside normal tabs and visit the SAME origin.
+        //    Because it runs in an isolated ephemeral `--private-engine` worker, it MUST NOT see
+        //    'normal-val', and it must render a real RGBA frame over IPC!
+        let priv_ws = core.open_private_workspace(&script);
+        let priv_tab = core.open_url_in_workspace(
+            priv_ws,
+            format!("http://{addr}/set/private-val"),
+            true,
+            &script,
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            let title_ok = core.tab(priv_tab).is_some_and(|t| t.title == "prev=none");
+            let frame_ok = core.engine.frame_buffer(priv_tab).is_some();
+            if title_ok && frame_ok {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            core.tab(priv_tab).unwrap().title,
+            "prev=none",
+            "in-window Private Workspace must NOT see normal workspace localStorage"
+        );
+        assert!(
+            core.engine.frame_buffer(priv_tab).is_some(),
+            "in-window Private Workspace must stream rendered RGBA frames"
+        );
+
+        // 3. Close Private Workspace (terminates ephemeral worker) and open a fresh one:
+        //    'private-val' must be completely gone!
+        assert!(core.close_private_workspace());
+        let priv_ws2 = core.open_private_workspace(&script);
+        let priv_tab2 = core.open_url_in_workspace(
+            priv_ws2,
+            format!("http://{addr}/read"),
+            true,
+            &script,
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(priv_tab2).is_some_and(|t| t.title == "prev=none") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            core.tab(priv_tab2).unwrap().title,
+            "prev=none",
+            "closing Private Workspace must completely erase its localStorage"
+        );
+        assert!(core.close_private_workspace());
+
+        // 4. Normal tab still sees 'normal-val' (untouched by private session teardown!).
+        let normal_tab2 = core.open_url_in_workspace(
+            0,
+            format!("http://{addr}/read"),
+            true,
+            &script,
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(normal_tab2).is_some_and(|t| t.title == "prev=normal-val") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tab(normal_tab2).unwrap().title, "prev=normal-val");
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_cosmetic_adblock_and_memory_pressure(core: &mut BrowserCore) {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("wooble-cosmetic-servo-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let filter_path = dir.join("easylist-mini.txt");
+        std::fs::write(&filter_path, "||ads.test.invalid^\n##.wooble-test-ad-banner\n").unwrap();
+
+        let mut script = WoobleRuntime::default_runtime();
+        let (domains, cosmetic) = script.load_managed_blocklists(&[filter_path.clone()]);
+        assert!(domains >= 1 && cosmetic >= 1);
+        core.sync_request_filter(&script);
+
+        let tab_id = core.open_url_in_workspace(
+            0,
+            "data:text/html,%3Cbody%3E%3Cdiv%20class%3D%22wooble-test-ad-banner%22%3EAd%3C%2Fdiv%3E%3Cscript%3Edocument.title%20%3D%20getComputedStyle(document.querySelector('.wooble-test-ad-banner')).display%3B%3C%2Fscript%3E%3C%2Fbody%3E".into(),
+            true,
+            &script,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(tab_id).is_some_and(|t| t.title == "none") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            core.tab(tab_id).unwrap().title,
+            "none",
+            "cosmetic UserStyleSheet must hide matched ad element with display: none"
+        );
+
+        // Exercise native Servo::trigger_memory_pressure() (SpiderMonkey JS_GC + Constellation GC
+        // broadcast + inactive image_cache clear + HTTP cache clear + Windows working-set trim).
+        core.trim_memory_now();
+        for _ in 0..20 {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(core.engine.view_info(tab_id).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_reader_mode(core: &mut BrowserCore) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = concat!(
+                "<!doctype html><head><title>article-init</title></head><body>",
+                "<nav><a href='/'>Home</a></nav>",
+                "<article><h1>Wooble Reader Verification</h1>",
+                "<p>Wooble is a lightweight native Rust and Servo browser engineered to stay dramatically below Chrome memory usage while offering clean reading typography without reloading the document.</p>",
+                "<p>This second paragraph ensures the content scorer picks the article body cleanly and renders it inside the dedicated reader overlay.</p>",
+                "</article>",
+                "<script>",
+                "const sync = () => { document.title = document.getElementById('__wooble_reader_root') ? 'reader-on' : 'reader-off'; };",
+                "new MutationObserver(sync).observe(document.body, { childList: true });",
+                "sync();",
+                "</script></body>"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let script = WoobleRuntime::default_runtime();
+        let tab_id = core.open_url_in_workspace(0, format!("http://{addr}/article"), true, &script);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(tab_id).is_some_and(|t| t.title == "reader-off") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tab(tab_id).unwrap().title, "reader-off");
+
+        // Toggle Reader Mode ON
+        core.toggle_reader_mode(tab_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(tab_id).is_some_and(|t| t.title == "reader-on") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            core.tab(tab_id).unwrap().title,
+            "reader-on",
+            "toggle_reader_mode must inject #__wooble_reader_root"
+        );
+
+        // Toggle Reader Mode OFF (non-destructive restore without reload)
+        core.toggle_reader_mode(tab_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            if core.tab(tab_id).is_some_and(|t| t.title == "reader-off") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            core.tab(tab_id).unwrap().title,
+            "reader-off",
+            "second toggle_reader_mode must cleanly restore original page"
+        );
+
+        server.join().unwrap();
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_download(core: &mut BrowserCore, tab_id: u64, script: &WoobleRuntime) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use wooble_core::downloads::{DownloadManager, DownloadStatus};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .unwrap();
+        });
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("wooble-servo-download-{stamp}"));
+        core.downloads = DownloadManager::with_dir(dir.clone());
+        core.activate_tab(tab_id);
+        core.engine.navigate(tab_id, &format!("http://{addr}/example.zip"));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(script);
+            if core.downloads.items().first().is_some_and(|item| !item.is_active()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.downloads.items().len(), 1);
+        assert_eq!(core.downloads.items()[0].status, DownloadStatus::Completed);
+        assert_eq!(std::fs::read(dir.join("example.zip")).unwrap(), b"hello");
+        std::fs::remove_file(dir.join("example.zip")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wooble_wbl_and_all_ui_presets_compile_cleanly() {
+        let root_script = include_str!("../wooble.wbl");
+        let rt = WoobleRuntime::compile(root_script)
+            .expect("root wooble.wbl must compile without errors");
+        assert!(rt.bytecode_bytes() > 0);
+        assert!(rt.rule_count() >= 3);
+
+        for preset in PRESETS {
+            let compiled = WoobleRuntime::compile(preset.source).unwrap_or_else(|errs| {
+                panic!(
+                    "UI preset '{}' failed to compile: {:?}",
+                    preset.name, errs
+                )
+            });
+            assert!(
+                compiled.bytecode_bytes() > 0,
+                "preset '{}' should emit bytecode",
+                preset.name
+            );
+            assert!(
+                !compiled.bindings().is_empty(),
+                "preset '{}' should define keybindings",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn full_stack_lang_core_engine_integration() {
+        let root_script = include_str!("../wooble.wbl");
+        let rt = WoobleRuntime::compile(root_script).expect("compile wooble.wbl");
+        let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+        core.seed_default_tabs(&rt);
+        core.simulate_tracker_probe(&rt);
+        assert!(
+            core.network.blocked_count > 0,
+            "wooble.wbl rules should block trackers in probe"
+        );
+        assert!(
+            core.network.allowed_count > 0,
+            "legitimate sub-requests should remain allowed"
+        );
+
+        let news_id = core.open_tab("https://daily.news.example.org/world", &rt);
+        let news_tab = core.tab(news_id).expect("news tab exists");
+        assert!(
+            !news_tab.js_enabled,
+            "on tab.open rule should disable JS on *.news.*"
+        );
+
+        let other_id = core.open_tab("https://example.org/docs", &rt);
+        core.activate_tab(other_id);
+
+        if let Some(t) = core.tabs.iter_mut().find(|t| t.id == news_id) {
+            t.extra_idle_secs = 240;
+        }
+        core.enforce_memory_policy(&rt);
+
+        let news_after = core.tab(news_id).expect("news tab still exists");
+        assert!(
+            matches!(news_after.state, TabState::Hibernated { .. }),
+            "on tab.idle(3m) bytecode hook should hibernate idle tab"
+        );
+        assert!(
+            core.engine.view_info(news_id).is_none(),
+            "hibernated tab must release its engine view"
+        );
+    }
+}

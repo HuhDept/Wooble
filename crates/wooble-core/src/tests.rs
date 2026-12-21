@@ -1,0 +1,407 @@
+use super::*;
+use wooble_engine::StubEngine;
+use wooble_types::{KeyBinding, LangDiagnostic, MemoryPolicy, TabSnapshot, ThemeConfig};
+
+struct MockScript {
+    theme: ThemeConfig,
+    policy: MemoryPolicy,
+    bindings: Vec<KeyBinding>,
+    idle_hook_secs: Option<u64>,
+    redirect_from: Option<(String, String)>,
+}
+
+impl Default for MockScript {
+    fn default() -> Self {
+        Self {
+            theme: ThemeConfig::default(),
+            policy: MemoryPolicy::default(),
+            bindings: Vec::new(),
+            idle_hook_secs: None,
+            redirect_from: None,
+        }
+    }
+}
+
+impl ScriptEngine for MockScript {
+    fn reload(&mut self, _source: &str) -> Result<(), Vec<LangDiagnostic>> {
+        Ok(())
+    }
+    fn source(&self) -> &str {
+        ""
+    }
+    fn theme(&self) -> &ThemeConfig {
+        &self.theme
+    }
+    fn memory_policy(&self) -> &MemoryPolicy {
+        &self.policy
+    }
+    fn bindings(&self) -> &[KeyBinding] {
+        &self.bindings
+    }
+    fn rule_count(&self) -> usize {
+        3
+    }
+    fn bytecode_bytes(&self) -> usize {
+        128
+    }
+
+    fn eval_request(&self, req: &RequestInfo) -> (RuleDecision, Vec<Action>) {
+        if let Some((pat, target)) = &self.redirect_from
+            && glob_match(pat, &req.host)
+        {
+            return (RuleDecision::Redirect(target.clone()), vec![]);
+        }
+        if glob_match("ads.*", &req.host)
+            || glob_match("*.doubleclick.net", &req.host)
+            || req.host.contains("yandex.ru")
+            || req.host.contains("google-analytics.com")
+            || req.host.contains("facebook.com")
+        {
+            (RuleDecision::Block, vec![])
+        } else {
+            (RuleDecision::Allow, vec![])
+        }
+    }
+
+    fn eval_tab_open(&self, tab: &TabSnapshot) -> Vec<Action> {
+        if glob_match("*.news.*", &tab.host) {
+            vec![
+                Action::SetJs(false),
+                Action::Notify("JS disabled on news domain".into()),
+            ]
+        } else {
+            vec![]
+        }
+    }
+
+    fn eval_tab_idle(&self, tab: &TabSnapshot) -> Vec<Action> {
+        if let Some(secs) = self.idle_hook_secs
+            && tab.idle_secs >= secs
+            && !tab.has_audio
+            && !tab.pinned
+        {
+            vec![Action::HibernateTab]
+        } else {
+            vec![]
+        }
+    }
+}
+
+#[test]
+fn hibernation_destroys_and_waking_recreates_engine_views() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+    let t1 = core.open_tab("https://docs.rs/servo", &script);
+    let t2 = core.open_tab("https://github.com/servo/servo", &script);
+    assert_eq!(core.engine.active_view_count(), 2);
+    assert_eq!(core.active_tab_id, Some(t2));
+
+    // Cannot hibernate the currently active tab directly.
+    assert!(!core.hibernate_tab(t2));
+    assert_eq!(core.engine.active_view_count(), 2);
+
+    // Hibernating background tab destroys its engine view and drops estimated RAM.
+    assert!(core.hibernate_tab(t1));
+    assert_eq!(core.engine.active_view_count(), 1);
+    assert!(core.engine.view_info(t1).is_none());
+    assert!(core.tab(t1).unwrap().state.is_hibernated());
+    assert!((core.tab(t1).unwrap().estimated_ram_mb - HIBERNATED_TAB_RAM_MB).abs() < 0.001);
+
+    // Waking recreates engine view and restores active RAM estimate.
+    core.activate_tab(t1);
+    assert_eq!(core.engine.active_view_count(), 2);
+    assert!(core.engine.view_info(t1).is_some());
+    assert!(core.tab(t1).unwrap().state.is_active());
+    assert!((core.tab(t1).unwrap().estimated_ram_mb - ACTIVE_TAB_RAM_MB).abs() < 0.001);
+}
+
+#[test]
+fn split_view_and_pinned_tabs_are_protected_from_hibernation() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+    let t1 = core.open_tab("https://one.example.com", &script);
+    let t2 = core.open_tab("https://two.example.com", &script);
+    let t3 = core.open_tab("https://three.example.com", &script);
+    let t4 = core.open_tab("https://four.example.com", &script);
+
+    core.toggle_pin(t1);
+    core.set_split_tab(Some(t2));
+    assert_eq!(core.active_tab_id, Some(t4));
+    assert_eq!(core.split_tab_id, Some(t2));
+
+    // Direct hibernation of split tab must be rejected.
+    assert!(!core.hibernate_tab(t2));
+
+    // Hibernate others must only sleep t3 (t1 pinned, t2 split, t4 active).
+    let slept = core.hibernate_others();
+    assert_eq!(slept, 1);
+    assert!(!core.tab(t1).unwrap().state.is_hibernated());
+    assert!(!core.tab(t2).unwrap().state.is_hibernated());
+    assert!(core.tab(t3).unwrap().state.is_hibernated());
+    assert!(!core.tab(t4).unwrap().state.is_hibernated());
+    assert_eq!(core.engine.active_view_count(), 3);
+}
+
+#[test]
+fn memory_policy_respects_keep_alive_and_triggers_idle_hooks() {
+    let mut script = MockScript::default();
+    script.policy.hibernate_after_secs = 180;
+    script.policy.keep_alive = vec!["music.*".into(), "localhost".into()];
+    script.idle_hook_secs = Some(60);
+
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let keep_tab = core.open_tab("https://music.example.com/radio", &script);
+    let normal_tab = core.open_tab("https://example.org/article", &script);
+    let _active_tab = core.open_tab("https://wooble.dev/start", &script);
+
+    core.tab_mut(keep_tab).unwrap().extra_idle_secs = 600;
+    core.tab_mut(normal_tab).unwrap().extra_idle_secs = 75; // Triggers 60s `.wbl` idle hook!
+
+    let hibernated = core.enforce_memory_policy(&script);
+    assert_eq!(hibernated, 1);
+    assert!(
+        !core.tab(keep_tab).unwrap().state.is_hibernated(),
+        "keep_alive glob must protect music.example.com"
+    );
+    assert!(
+        core.tab(normal_tab).unwrap().state.is_hibernated(),
+        ".wbl on tab.idle hook must hibernate idle normal tab"
+    );
+    assert_eq!(core.engine.active_view_count(), 2);
+}
+
+#[test]
+fn max_active_tabs_evicts_oldest_unprotected_background_tabs() {
+    let mut script = MockScript::default();
+    script.policy.hibernate_after_secs = 9999;
+    script.policy.max_active_tabs = 2;
+    script.policy.keep_alive = vec!["localhost".into()];
+
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let t_oldest = core.open_tab("https://oldest.example.com", &script);
+    let t_mid = core.open_tab("https://mid.example.com", &script);
+    let t_local = core.open_tab("http://localhost:3000", &script);
+    let t_active = core.open_tab("https://active.example.com", &script);
+
+    core.tab_mut(t_oldest).unwrap().extra_idle_secs = 50;
+    core.tab_mut(t_mid).unwrap().extra_idle_secs = 20;
+    core.tab_mut(t_local).unwrap().extra_idle_secs = 100;
+
+    let evicted = core.enforce_memory_policy(&script);
+    assert_eq!(evicted, 2);
+    assert!(core.tab(t_oldest).unwrap().state.is_hibernated());
+    assert!(core.tab(t_mid).unwrap().state.is_hibernated());
+    assert!(!core.tab(t_local).unwrap().state.is_hibernated());
+    assert!(!core.tab(t_active).unwrap().state.is_hibernated());
+    assert_eq!(core.engine.active_view_count(), 2);
+}
+
+#[test]
+fn history_navigation_and_tab_open_js_policy_work() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+    let id = core.open_tab("https://wooble.dev/start", &script);
+    assert!(core.tab(id).unwrap().js_enabled);
+
+    core.navigate_tab(id, "world.news.example/breaking", &script);
+    assert_eq!(core.tab(id).unwrap().url, "https://world.news.example/breaking");
+    assert!(
+        !core.tab(id).unwrap().js_enabled,
+        "*.news.* tab.open rule should disable JS"
+    );
+    assert!(!core.engine.view_info(id).unwrap().js_enabled);
+
+    core.navigate_tab(id, "rust servo browser", &script);
+    assert!(core.tab(id).unwrap().url.starts_with("https://duckduckgo.com/?q="));
+    assert!(core.tab(id).unwrap().can_go_back());
+    assert!(!core.tab(id).unwrap().can_go_forward());
+
+    assert!(core.go_back(id));
+    assert_eq!(core.tab(id).unwrap().url, "https://world.news.example/breaking");
+    assert!(core.tab(id).unwrap().can_go_forward());
+
+    assert!(core.go_back(id));
+    assert_eq!(core.tab(id).unwrap().url, "https://wooble.dev/start");
+    assert!(!core.go_back(id));
+
+    assert!(core.go_forward(id));
+    assert_eq!(core.tab(id).unwrap().url, "https://world.news.example/breaking");
+
+    // Navigating to a new page from mid-history truncates old forward entries.
+    core.navigate_tab(id, "https://docs.rs/servo", &script);
+    assert!(!core.tab(id).unwrap().can_go_forward());
+    assert_eq!(core.tab(id).unwrap().history.len(), 3);
+}
+
+#[test]
+fn network_shield_blocks_redirects_and_bounds_log_to_40_entries() {
+    let mut script = MockScript::default();
+    script.redirect_from = Some((
+        "old.example.com".into(),
+        "https://new.example.com/migrated".into(),
+    ));
+
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+    let blocked_id = core.open_tab("https://ads.example.com/tracker", &script);
+    assert!(core.tab(blocked_id).unwrap().url.starts_with("wooble://blocked/"));
+    assert_eq!(core.network.blocked_count, 1);
+
+    let redir_id = core.open_tab("https://old.example.com", &script);
+    assert_eq!(
+        core.tab(redir_id).unwrap().url,
+        "https://new.example.com/migrated"
+    );
+    assert_eq!(core.network.redirected_count, 1);
+
+    // Run probe 6 times (54 requests) and ensure log stays bounded at 40.
+    for _ in 0..6 {
+        let (b, a) = core.simulate_tracker_probe(&script);
+        assert_eq!(b, 5);
+        assert_eq!(a, 4);
+    }
+
+    assert_eq!(core.network.recent().len(), MAX_NETWORK_LOG);
+    assert_eq!(core.network.blocked_count, 1 + 6 * 5);
+    assert_eq!(core.network.allowed_count, 6 * 4);
+}
+
+#[test]
+fn seed_default_tabs_populates_workspaces_and_metrics() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    core.seed_default_tabs(&script);
+
+    let stats = core.stats();
+    assert!(stats.total_tabs >= 6);
+    assert!(stats.hibernated_tabs >= 3);
+    assert_eq!(stats.active_views, stats.active_tabs + stats.background_tabs);
+    assert!(stats.estimated_ram_saved_mb > 100.0);
+}
+
+#[test]
+fn in_window_private_workspace_isolates_profile_session_and_resets_engine() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("wooble-priv-ws-{stamp}.sqlite3"));
+    let script = MockScript::default();
+
+    {
+        let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+        assert!(!core.open_profile_at(&db_path));
+
+        let normal_tab = core.open_tab("https://public.example.org/docs", &script);
+        assert!(!core.is_tab_private(normal_tab));
+        assert!(!core.engine.view_info(normal_tab).unwrap().private);
+        core.record_visit(normal_tab);
+
+        let priv_ws = core.open_private_workspace(&script);
+        assert!(core.is_workspace_private(priv_ws));
+        assert_eq!(core.active_workspace, priv_ws);
+
+        let priv_tab = core.open_tab_in_workspace(
+            priv_ws,
+            "https://secret.example.org/vault",
+            true,
+            &script,
+        );
+        assert!(core.is_tab_private(priv_tab));
+        assert!(core.engine.view_info(priv_tab).unwrap().private);
+
+        // Private tabs must never write history or site_prefs to SQLite.
+        core.record_visit(priv_tab);
+        core.toggle_js(priv_tab);
+        core.change_page_zoom(Some(25));
+        core.toggle_site_keep_alive(priv_tab);
+
+        // Moving tabs across normal/private boundary is blocked.
+        core.move_tab_to_workspace(priv_tab, 0);
+        assert_eq!(core.tab(priv_tab).unwrap().workspace_id, priv_ws);
+        core.move_tab_to_workspace(normal_tab, priv_ws);
+        assert_eq!(core.tab(normal_tab).unwrap().workspace_id, 0);
+
+        // Drop core while Private Workspace is STILL open — SQLite session must exclude it!
+    }
+
+    // Reopen profile: Private workspace, private tabs, private history, and private site_prefs
+    // must all be completely absent!
+    let (storage, profile) = wooble_storage::Storage::open(&db_path).unwrap();
+    let saved = profile.session.expect("normal session was saved");
+    assert!(saved.workspaces.iter().all(|w| w.name != "Private"));
+    assert!(saved.tabs.iter().all(|t| !t.url.contains("secret.example.org")));
+    assert!(saved.tabs.iter().any(|t| t.url == "https://public.example.org/docs"));
+    assert!(!profile.sites.contains_key("secret.example.org"));
+    let hits = storage
+        .search_history("secret".into())
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert!(hits.is_empty(), "private visit must never enter SQLite history");
+    drop(storage);
+
+    // Verify close_private_workspace clears private tabs and returns to normal workspace.
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let normal_tab = core.open_tab("https://public.example.org/", &script);
+    let priv_ws = core.open_private_workspace(&script);
+    assert_eq!(core.private_workspace_id(), Some(priv_ws));
+    assert!(core.close_private_workspace());
+    assert_eq!(core.private_workspace_id(), None);
+    assert_eq!(core.active_workspace, 0);
+    assert_eq!(core.active_tab_id, Some(normal_tab));
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+}
+
+#[test]
+fn reopen_closed_tabs_dirty_form_protection_and_compact_rgb565_preview() {
+    let mut script = MockScript::default();
+    script.policy.hibernate_after_secs = 60;
+    script.policy.ram_budget_mib = None;
+    script.policy.max_active_tabs = 8;
+
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let t1 = core.open_tab("https://docs.rs/servo", &script);
+    let t2 = core.open_tab("https://example.org/editor", &script);
+    let t3 = core.open_tab("https://active.example.org", &script);
+
+    // Dirty form protects background tab from idle timeout hibernation.
+    core.tab_mut(t2).unwrap().form_dirty = true;
+    core.tab_mut(t2).unwrap().extra_idle_secs = 600;
+    core.tab_mut(t1).unwrap().extra_idle_secs = 600;
+    let slept = core.enforce_memory_policy(&script);
+    assert_eq!(slept, 1);
+    assert!(core.tab(t1).unwrap().state.is_hibernated());
+    assert!(!core.tab(t2).unwrap().state.is_hibernated(), "dirty form must be protected from idle sleep");
+
+    // Closing normal tab records it for Ctrl+Shift+T; private tabs are never recorded.
+    core.close_tab(t2);
+    assert_eq!(core.recently_closed_count(), 1);
+    let priv_ws = core.open_private_workspace(&script);
+    let priv_tab = core.open_tab_in_workspace(priv_ws, "https://secret.example.org", true, &script);
+    core.close_tab(priv_tab);
+    assert_eq!(core.recently_closed_count(), 1, "private tabs must not enter recently_closed");
+
+    let reopened = core.reopen_closed_tab(&script).expect("reopened tab");
+    assert_eq!(core.tab(reopened).unwrap().url, "https://example.org/editor");
+    assert_eq!(core.recently_closed_count(), 0);
+
+    // Ctrl+1..9 tab index switching works within active workspace.
+    core.activate_workspace_tab_index(0);
+    assert!(core.active_tab_id.is_some());
+    core.activate_workspace_tab_index(usize::MAX);
+    assert_eq!(core.active_tab_id, Some(reopened));
+    let _ = t3;
+
+    // Compact RGB565 preview uses <= 20 KiB and round-trips to RGBA8.
+    let rgba = vec![0x80u8; 640 * 400 * 4];
+    let preview = tab::TabPreview::from_rgba(640, 400, &rgba).expect("preview");
+    assert!(preview.width <= 128 && preview.height <= 80);
+    assert!(preview.byte_len() <= 128 * 80 * 2);
+    assert_eq!(preview.to_rgba().len(), preview.width * preview.height * 4);
+}
