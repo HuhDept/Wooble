@@ -1,0 +1,13 @@
+[package]
+name = "wooble-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wooble-types = { path = "../wooble-types" }
+wooble-engine = { path = "../wooble-engine" }
+wooble-storage = { path = "../wooble-storage" }
+sysinfo = "0.40.5"
+ureq = "3.6.0"
+url = "2.5"

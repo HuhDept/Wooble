@@ -1,0 +1,620 @@
+//! Wooble UI — sleek, low-noise native egui/eframe browser shell.
+
+pub mod downloads_ui;
+mod find_bar;
+mod inspector;
+mod internal_pages;
+pub mod keybinds;
+mod page_menu;
+mod web_dialog;
+mod web_form;
+pub mod overlays;
+pub mod presets;
+pub mod tabs;
+mod task_manager;
+pub mod theme;
+pub mod topbar;
+pub mod viewport;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use wooble_core::BrowserCore;
+use wooble_engine::WebEngineBackend;
+use wooble_types::{LangDiagnostic, ScriptEngine, TabLayout, ThemeConfig};
+
+use crate::theme::{UiPalette, apply_egui_theme};
+use crate::viewport::CachedPageTexture;
+
+pub enum BrowserProfile {
+    Default,
+    Portable(PathBuf),
+    Private,
+}
+
+/// Optional CLI launch URLs and single-instance IPC receiver wired into [`WoobleApp`].
+#[derive(Default)]
+pub struct LaunchIpc {
+    pub initial_urls: Vec<String>,
+    pub incoming_urls: Option<Receiver<String>>,
+    pub wake_slot: Option<Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>>,
+}
+
+/// Interval between external `wooble.wbl` modification-time polls.
+const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum wait before re-checking idle tab hibernation policy when background tabs are live.
+const MAX_POLICY_REPAINT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Main eframe application shell hosting [`BrowserCore`] and the active [`ScriptEngine`].
+pub struct WoobleApp {
+    inspector: inspector::Inspector,
+    pub core: BrowserCore,
+    pub script: Box<dyn ScriptEngine>,
+    pub config_path: PathBuf,
+    url_buf: String,
+    url_synced_id: Option<u64>,
+    url_synced_value: String,
+    editor_buf: String,
+    diagnostics: Vec<LangDiagnostic>,
+    palette_query: String,
+    palette_selected: usize,
+    palette_just_opened: bool,
+    last_applied_theme: Option<ThemeConfig>,
+    last_file_mtime: Option<SystemTime>,
+    last_mtime_poll: Instant,
+    page_textures: HashMap<u64, CachedPageTexture>,
+    focused_viewport_tab: Option<u64>,
+    web_ime_tab: Option<u64>,
+    web_dialog: web_dialog::WebDialogState,
+    select_popup: web_form::SelectPopup,
+    find_bar: find_bar::FindBar,
+    library_pages: internal_pages::LibraryPageState,
+    last_fullscreen: bool,
+    incoming_urls: Option<Receiver<String>>,
+    benchmark_start: Option<Instant>,
+    benchmark_frames: u8,
+}
+
+impl WoobleApp {
+    pub fn new(
+        engine: Box<dyn WebEngineBackend>,
+        script: Box<dyn ScriptEngine>,
+        config_path: PathBuf,
+    ) -> Self {
+        Self::new_with_profile(
+            engine,
+            script,
+            config_path,
+            BrowserProfile::Default,
+            None,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn new_with_profile(
+        engine: Box<dyn WebEngineBackend>,
+        mut script: Box<dyn ScriptEngine>,
+        config_path: PathBuf,
+        profile: BrowserProfile,
+        benchmark_start: Option<Instant>,
+        initial_urls: Vec<String>,
+        incoming_urls: Option<Receiver<String>>,
+    ) -> Self {
+        let mut core = BrowserCore::new(engine);
+        let restored = match profile {
+            BrowserProfile::Portable(path) => {
+                if let Some(parent) = path.parent() {
+                    core.filters.set_dir(parent.join("filters"));
+                }
+                core.open_profile_at(&path)
+            }
+            BrowserProfile::Default => core.open_profile(),
+            BrowserProfile::Private => {
+                core.workspaces.truncate(1);
+                core.workspaces[0].name = "Private".into();
+                core.workspaces[0].badge = "P".into();
+                core.workspaces[0].private = true;
+                false
+            }
+        };
+        // Load previously downloaded EasyList/EasyPrivacy lists before creating initial views.
+        core.load_installed_filters(script.as_mut());
+        core.sync_request_filter(script.as_ref());
+        core.sync_script_context(script.as_ref(), Some(&config_path));
+
+        if !initial_urls.is_empty() {
+            for url in initial_urls {
+                core.open_tab(&url, script.as_ref());
+            }
+        } else if !restored {
+            core.open_tab("wooble://start", script.as_ref());
+        }
+
+        let editor_buf = script.source().to_string();
+        let initial_url = core
+            .active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let initial_id = core.active_tab_id;
+        let last_file_mtime = std::fs::metadata(&config_path)
+            .and_then(|m| m.modified())
+            .ok();
+
+        Self {
+            core,
+            script,
+            config_path,
+            inspector: Default::default(),
+            url_buf: initial_url.clone(),
+            url_synced_id: initial_id,
+            url_synced_value: initial_url,
+            editor_buf,
+            diagnostics: Vec::new(),
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_just_opened: true,
+            last_applied_theme: None,
+            last_file_mtime,
+            last_mtime_poll: Instant::now(),
+            page_textures: HashMap::new(),
+            focused_viewport_tab: initial_id,
+            web_ime_tab: None,
+            web_dialog: web_dialog::WebDialogState::default(),
+            select_popup: web_form::SelectPopup::default(),
+            find_bar: find_bar::FindBar::default(),
+            library_pages: internal_pages::LibraryPageState::default(),
+            last_fullscreen: false,
+            incoming_urls,
+            benchmark_start,
+            benchmark_frames: 0,
+        }
+    }
+
+    /// Compute the next wakeup needed for idle-tab hibernation, or `None` when nothing can fire.
+    fn next_policy_wakeup(&self) -> Option<Duration> {
+        let policy = self.script.memory_policy();
+        let timeout = policy.hibernate_after_secs;
+        let mut soonest: Option<u64> = None;
+        for tab in &self.core.tabs {
+            if tab.state.is_hibernated()
+                || Some(tab.id) == self.core.active_tab_id
+                || Some(tab.id) == self.core.split_tab_id
+                || tab.pinned
+            {
+                continue;
+            }
+            if timeout > 0 {
+                let remaining = timeout.saturating_sub(tab.idle_secs()).max(1);
+                soonest = Some(soonest.map_or(remaining, |best| best.min(remaining)));
+            } else if policy.ram_budget_mib.is_some() {
+                soonest = Some(soonest.map_or(5, |best| best.min(5)));
+            }
+        }
+        soonest.map(|secs| Duration::from_secs(secs).min(MAX_POLICY_REPAINT_INTERVAL))
+    }
+
+    fn poll_incoming_urls(&mut self, ctx: &egui::Context) {
+        let mut received = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.incoming_urls {
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => received.push(item),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.incoming_urls = None;
+        }
+        if received.is_empty() {
+            return;
+        }
+        for item in received {
+            if item == "FOCUS" {
+                continue;
+            }
+            // Open externally clicked links in a normal workspace rather than an in-window private one.
+            let target_ws = if self.core.is_workspace_private(self.core.active_workspace) {
+                self.core
+                    .workspaces
+                    .iter()
+                    .find(|w| !w.private)
+                    .map_or(self.core.active_workspace, |w| w.id)
+            } else {
+                self.core.active_workspace
+            };
+            self.core
+                .open_tab_in_workspace(target_ws, &item, true, self.script.as_ref());
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn poll_external_hot_reload(&mut self) {
+        if self.last_mtime_poll.elapsed() < HOT_RELOAD_POLL_INTERVAL {
+            return;
+        }
+        self.last_mtime_poll = Instant::now();
+
+        let current_mtime = std::fs::metadata(&self.config_path)
+            .and_then(|m| m.modified())
+            .ok();
+
+        if current_mtime.is_some() && current_mtime != self.last_file_mtime {
+            self.last_file_mtime = current_mtime;
+            if let Ok(contents) = std::fs::read_to_string(&self.config_path) {
+                match self.script.reload(&contents) {
+                    Ok(()) => {
+                        self.editor_buf = contents;
+                        self.diagnostics.clear();
+                        self.core.sync_request_filter(self.script.as_ref());
+                        self.core
+                            .sync_script_context(self.script.as_ref(), Some(&self.config_path));
+                        self.core.enforce_memory_policy(self.script.as_ref());
+                        let name = self
+                            .config_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("wooble.wbl");
+                        self.core.push_toast(format!("Hot-reloaded {name}"));
+                    }
+                    Err(errs) => {
+                        self.diagnostics = errs;
+                        self.core.push_toast("External .wbl edit had syntax errors");
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_keybindings(&mut self, ctx: &egui::Context) {
+        let bindings = self.script.bindings().to_vec();
+        for binding in bindings {
+            if keybinds::consume_chord(ctx, &binding.chord) {
+                self.core.apply_action(binding.action, self.script.as_ref());
+            }
+        }
+        keybinds::dispatch_navigation(ctx, &mut self.core, self.script.as_ref());
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let current = self.script.theme();
+        if self.last_applied_theme.as_ref() != Some(current) {
+            apply_egui_theme(ctx, current);
+            let bg = current.bg;
+            let luma = 0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32;
+            self.core.set_dark_mode(luma < 140.0);
+            self.last_applied_theme = Some(current.clone());
+        }
+    }
+
+    /// Bring the visible tabs' textures up to date and free the rest (8-15 MiB each).
+    fn sync_page_textures(&mut self, frame: &mut eframe::Frame) {
+        wooble_engine::restore_host_gl_context();
+        let visible = [self.core.active_tab_id, self.core.split_tab_id];
+        crate::viewport::sync_page_textures(
+            frame,
+            self.core.engine.as_ref(),
+            visible,
+            &mut self.page_textures,
+        );
+    }
+}
+
+impl eframe::App for WoobleApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // 1. Background maintenance: external hot-reload, single-instance URLs, filter updates, engine tick.
+        let visible_tabs = (self.core.active_tab_id, self.core.split_tab_id);
+        self.poll_incoming_urls(&ctx);
+        self.poll_external_hot_reload();
+        if self.core.poll_filter_updates(self.script.as_mut()) {
+            self.core
+                .sync_script_context(self.script.as_ref(), Some(&self.config_path));
+        }
+        self.core.tick(self.script.as_ref());
+        self.sync_page_textures(frame);
+
+        self.inspector.shortcut(&ctx);
+        // 2. Dispatch `.wbl` keybindings before rendering widgets.
+        let is_page_fullscreen = self.core.page_fullscreen_tab.is_some();
+        if is_page_fullscreen != self.last_fullscreen {
+            self.last_fullscreen = is_page_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(is_page_fullscreen));
+        }
+
+        let page_dialog = self.core.engine.page_dialog();
+        let file_picker = self.core.engine.page_file_picker();
+        let page_permission = self.core.engine.page_permission();
+        let page_auth = self.core.engine.page_auth();
+        let modal_open = page_dialog.is_some()
+            || file_picker.is_some()
+            || page_permission.is_some()
+            || page_auth.is_some();
+        let page_select = self.core.engine.page_select();
+        if modal_open || page_select.is_some() {
+            self.core.engine.dismiss_context_menu();
+        }
+        if modal_open {
+            if let Some(select) = &page_select {
+                self.core.engine.respond_to_page_select(select.id, None);
+            }
+        } else if page_select.is_none() {
+            if !self.core.palette_open {
+                self.find_bar.handle_shortcuts(&ctx, &mut self.core);
+            }
+            self.dispatch_keybindings(&ctx);
+        }
+
+        // 3. Synchronize egui Visuals & typography when `.wbl` theme changes.
+        self.sync_theme(&ctx);
+
+        let palette = UiPalette::from_theme(self.script.theme());
+        let stats = self.core.stats();
+        if let Some(dialog) = &page_dialog {
+            let host = self
+                .core
+                .tab(dialog.tab_id)
+                .map(|tab| tab.host())
+                .unwrap_or_default();
+            if let Some(response) = self.web_dialog.render(&ctx, dialog, &host, &palette) {
+                self.core.engine.respond_to_page_dialog(dialog.id, response);
+            }
+        } else {
+            self.web_dialog.clear();
+            if let Some(picker) = &file_picker {
+                let paths = web_form::pick_files(frame, picker);
+                self.core.engine.respond_to_file_picker(picker.id, paths);
+                ctx.request_repaint();
+            } else if let Some(perm) = &page_permission {
+                let host = self
+                    .core
+                    .tab(perm.tab_id)
+                    .map(|tab| tab.host())
+                    .unwrap_or_default();
+                if let Some(allow) = self.web_dialog.render_permission(&ctx, perm, &host, &palette) {
+                    self.core.engine.respond_to_permission(perm.id, allow);
+                }
+            } else if let Some(auth) = &page_auth {
+                if let Some(creds) = self.web_dialog.render_auth(&ctx, auth, &palette) {
+                    self.core.engine.respond_to_auth(auth.id, creds);
+                }
+            } else {
+                self.web_dialog.clear_auth();
+            }
+        }
+
+        // 4. Layout order:
+        //    - Horizontal tab strip (when `tabs: horizontal`) sits at the very top
+        //    - Top navigation bar
+        //    - Vertical tab sidebar (when `tabs: vertical(...)`)
+        //    - Right live `.wbl` editor drawer
+        //    - Central viewport (always added last)
+        let is_horizontal_tabs = matches!(self.script.theme().tabs, TabLayout::Horizontal);
+        if !is_page_fullscreen {
+            if is_horizontal_tabs {
+                tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
+            }
+
+            topbar::render_topbar(
+                ui,
+                &mut self.core,
+                self.script.as_ref(),
+                &stats,
+                &palette,
+                &mut self.url_buf,
+                &mut self.url_synced_id,
+                &mut self.url_synced_value,
+            );
+
+            if !is_horizontal_tabs {
+                tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
+            }
+
+            overlays::render_config_drawer(
+                ui,
+                &mut self.core,
+                self.script.as_mut(),
+                &self.config_path,
+                &palette,
+                &mut self.editor_buf,
+                &mut self.diagnostics,
+                &mut self.last_file_mtime,
+            );
+        }
+
+        viewport::render_viewport(
+            ui,
+            &mut self.core,
+            self.script.as_mut(),
+            &stats,
+            &palette,
+            &mut self.page_textures,
+            &mut self.focused_viewport_tab,
+            &mut self.web_ime_tab,
+            &mut self.library_pages,
+            modal_open,
+        );
+        if !modal_open {
+            self.inspector.show(&ctx, &mut self.core);
+            task_manager::render_task_manager(
+                &ctx,
+                &mut self.core,
+                self.script.as_ref(),
+                &self.config_path,
+                &stats,
+                &palette,
+            );
+        }
+        page_menu::render(&ctx, &mut self.core, self.script.as_ref());
+        if !modal_open {
+            self.select_popup.render(&ctx, &mut self.core);
+        }
+
+        // 5. Floating overlays: Command Palette modal, fading Toasts, Zen escape pill.
+        if !modal_open {
+            if !self.core.palette_open && page_select.is_none() {
+                self.find_bar.render(&ctx, &mut self.core, &palette);
+            }
+            overlays::render_command_palette(
+                &ctx,
+                &mut self.core,
+                self.script.as_ref(),
+                &palette,
+                &mut self.palette_query,
+                &mut self.palette_selected,
+                &mut self.palette_just_opened,
+            );
+        }
+        overlays::render_toasts(&ctx, &self.core, &palette);
+        overlays::render_chrome_escape_pill(&ctx, &mut self.core, self.script.as_ref(), &palette);
+
+        // 6. Event-driven zero-idle-GPU repaint cadence:
+        //    - Immediate frame when Servo has pending activity/animations/loads
+        //    - 30fps only while ephemeral toast fades out
+        //    - 120ms while downloads are actively streaming
+        //    - Exact sleep timer only when live background tabs are awaiting auto-hibernation
+        //    - Zero periodic GPU repaints when completely idle (woken by input, Servo waker, or `.wbl` edit!)
+        if let Some(start) = self.benchmark_start {
+            self.benchmark_frames = self.benchmark_frames.saturating_add(1);
+            if self.benchmark_frames == 1 {
+                // Request one follow-up tick so `WINDOW_READY` fires only after frame 1 finishes rendering.
+                ctx.request_repaint();
+            } else if self.benchmark_frames == 2 {
+                println!("WINDOW_READY {}", start.elapsed().as_millis());
+                let _ = std::io::stdout().flush();
+                self.benchmark_start = None;
+            }
+        }
+        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id)
+            || self.core.engine.has_pending_activity()
+        {
+            ctx.request_repaint();
+        } else if !self.core.toasts.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else if self.core.downloads.items().iter().any(|item| item.is_active())
+            || self.core.filters.is_updating()
+            || self.core.is_importing_chromium()
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if let Some(delay) = self.next_policy_wakeup() {
+            ctx.request_repaint_after(delay);
+        }
+        if let Some(deadline) = self.core.engine.next_resize_deadline() {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
+/// Launch the native Wooble browser window with the supplied engine, `.wbl` script engine, and config path.
+pub fn run_wooble(
+    engine: Box<dyn WebEngineBackend>,
+    script: Box<dyn ScriptEngine>,
+    config_path: PathBuf,
+) -> eframe::Result {
+    run_wooble_with_profile(engine, script, config_path, BrowserProfile::Default)
+}
+
+pub fn run_wooble_with_profile(
+    engine: Box<dyn WebEngineBackend>,
+    script: Box<dyn ScriptEngine>,
+    config_path: PathBuf,
+    profile: BrowserProfile,
+) -> eframe::Result {
+    run_wooble_with_options(engine, script, config_path, profile, None)
+}
+
+pub fn run_wooble_with_options(
+    engine: Box<dyn WebEngineBackend>,
+    script: Box<dyn ScriptEngine>,
+    config_path: PathBuf,
+    profile: BrowserProfile,
+    benchmark_start: Option<Instant>,
+) -> eframe::Result {
+    run_wooble_with_ipc(
+        engine,
+        script,
+        config_path,
+        profile,
+        benchmark_start,
+        LaunchIpc::default(),
+    )
+}
+
+pub fn run_wooble_with_ipc(
+    mut engine: Box<dyn WebEngineBackend>,
+    script: Box<dyn ScriptEngine>,
+    config_path: PathBuf,
+    profile: BrowserProfile,
+    benchmark_start: Option<Instant>,
+    ipc: LaunchIpc,
+) -> eframe::Result {
+    let title = if matches!(profile, BrowserProfile::Private) { "Wooble Private" } else { "Wooble" };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([760.0, 520.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        title,
+        options,
+        Box::new(move |cc| {
+            wooble_engine::capture_host_gl_context();
+            let egui_ctx = cc.egui_ctx.clone();
+            let repaint_waker: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || egui_ctx.request_repaint());
+            engine.set_repaint_waker(repaint_waker.clone());
+            if let Some(slot) = ipc.wake_slot
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = Some(repaint_waker);
+            }
+            let watch_ctx = cc.egui_ctx.clone();
+            let watch_path = config_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("wooble-config-watch".into())
+                .spawn(move || {
+                    let mut last_mtime = std::fs::metadata(&watch_path)
+                        .and_then(|m| m.modified())
+                        .ok();
+                    loop {
+                        std::thread::sleep(HOT_RELOAD_POLL_INTERVAL);
+                        let mtime = std::fs::metadata(&watch_path)
+                            .and_then(|m| m.modified())
+                            .ok();
+                        if mtime.is_some() && mtime != last_mtime {
+                            last_mtime = mtime;
+                            watch_ctx.request_repaint();
+                        }
+                    }
+                });
+            cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            apply_egui_theme(&cc.egui_ctx, script.theme());
+            Ok(Box::new(WoobleApp::new_with_profile(
+                engine,
+                script,
+                config_path,
+                profile,
+                benchmark_start,
+                ipc.initial_urls,
+                ipc.incoming_urls,
+            )))
+        }),
+    )
+}

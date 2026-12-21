@@ -1,0 +1,1204 @@
+//! Wooble Lang — ultra-lightweight embedded customization DSL and bytecode VM
+//! for the Wooble browser.
+
+pub mod ast;
+pub mod compiler;
+pub mod lexer;
+mod modules;
+pub mod parser;
+pub mod trackers;
+pub mod vm;
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use wooble_types::{
+    Action, CosmeticFilter, KeyBinding, LangDiagnostic, MemoryPolicy, RequestFilter, RequestInfo,
+    RuleDecision, ScriptEngine, StatusBarConfig, TabOpenFilter, TabSnapshot, ThemeConfig,
+};
+
+use crate::compiler::{CompiledHook, compile_program};
+use crate::vm::EvalContext;
+
+/// Built-in default `.wbl` script compiled by [`WoobleRuntime::default_runtime`].
+pub const DEFAULT_SCRIPT: &str = r#"// Wooble Browser Default Customization Script (.wbl)
+
+theme "midnight" {
+    bg: #0e1017
+    surface: #161a24
+    fg: #e6ebf5
+    muted: #8b95ad
+    accent: #6c8cff
+    border: #252b3b
+    radius: 8
+    font_size: 14
+    tabs: vertical(width: 224, autohide: false)
+    topbar: compact
+}
+
+memory {
+    hibernate_after: 3m
+    ram_budget: 512mb
+    max_active_tabs: 4
+    keep_alive: ["music.*", "web.telegram.org", "localhost"]
+    suspend_media_in_bg: true
+}
+
+on request where host.is_tracker() or host.matches("ads.*") or host.matches("*.doubleclick.net") {
+    block()
+}
+
+on request where resource_type == "document" {
+    url.strip_tracking()
+}
+
+on tab.open where host.matches("*.news.*") {
+    tab.set_js(false)
+    notify("JS disabled on heavy news domain")
+}
+
+on tab.open where host.matches("*.youtube.com") or host.matches("youtube.com") or host.matches("youtu.be") or host.matches("*.twitch.tv") or host.matches("twitch.tv") or host.matches("*.vimeo.com") or host.matches("vimeo.com") {
+    tab.set_renderer(gpu)
+}
+
+on tab.idle(3m) where !tab.audio and !tab.pinned {
+    tab.hibernate()
+}
+
+bind "Ctrl+K"       => palette.toggle()
+bind "Ctrl+Shift+H" => tabs.hibernate_others()
+bind "Ctrl+T"       => tabs.new()
+bind "Ctrl+W"       => tabs.close()
+bind "Ctrl+Shift+T" => tabs.reopen()
+bind "Alt+S"        => view.split_toggle()
+bind "Ctrl+B"       => view.sidebar_toggle()
+bind "Ctrl+Shift+Z" => view.zen_toggle()
+bind "Ctrl+E"       => config.toggle()
+bind "Shift+Esc"    => view.task_manager()
+"#;
+
+/// Memory and entry statistics for compiled external `blocklist` domain rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlocklistStats {
+    pub blocked_domains: usize,
+    pub allowed_domains: usize,
+    pub heap_bytes: usize,
+}
+
+/// Compiled Wooble Lang runtime implementing [`wooble_types::ScriptEngine`].
+#[derive(Debug, Clone)]
+pub struct WoobleRuntime {
+    source: String,
+    config_path: Option<PathBuf>,
+    domains: Rc<modules::DomainRules>,
+    managed_domains: Rc<modules::DomainRules>,
+    theme: ThemeConfig,
+    memory: MemoryPolicy,
+    status_bar: StatusBarConfig,
+    bindings: Vec<KeyBinding>,
+    request_hooks: Vec<CompiledHook>,
+    tab_open_hooks: Vec<CompiledHook>,
+    tab_idle_hooks: Vec<CompiledHook>,
+    bytecode_bytes: usize,
+}
+
+impl WoobleRuntime {
+    /// Lex, parse, validate, and compile a `.wbl` script into a ready-to-execute runtime.
+    pub fn compile(source: &str) -> Result<Self, Vec<LangDiagnostic>> {
+        Self::compile_source(source, None)
+    }
+
+    pub fn compile_at(source: &str, path: &Path) -> Result<Self, Vec<LangDiagnostic>> {
+        Self::compile_source(source, Some(path))
+    }
+
+    fn compile_source(source: &str, path: Option<&Path>) -> Result<Self, Vec<LangDiagnostic>> {
+        let (program, domains) = match path {
+            Some(path) => modules::load(source, path)?,
+            None => (parser::parse(source)?, modules::DomainRules::default()),
+        };
+        let compiled = compile_program(&program)?;
+        Ok(Self {
+            source: source.to_string(),
+            config_path: path.map(Path::to_path_buf),
+            domains: Rc::new(domains),
+            managed_domains: Rc::new(modules::DomainRules::default()),
+            theme: compiled.theme,
+            memory: compiled.memory,
+            status_bar: compiled.status_bar,
+            bindings: compiled.bindings,
+            request_hooks: compiled.request_hooks,
+            tab_open_hooks: compiled.tab_open_hooks,
+            tab_idle_hooks: compiled.tab_idle_hooks,
+            bytecode_bytes: compiled.bytecode_bytes,
+        })
+    }
+
+    /// Construct a runtime loaded with Wooble's built-in default configuration and rules.
+    pub fn default_runtime() -> Self {
+        Self::compile(DEFAULT_SCRIPT).expect("built-in default Wooble script must compile")
+    }
+
+    /// Return counts and heap bytes consumed by loaded external `blocklist` domain rules.
+    pub fn blocklist_stats(&self) -> BlocklistStats {
+        BlocklistStats {
+            blocked_domains: self.domains.blocked_count(),
+            allowed_domains: self.domains.allowed_count(),
+            heap_bytes: self.domains.heap_bytes(),
+        }
+    }
+}
+
+impl Default for WoobleRuntime {
+    fn default() -> Self {
+        Self::default_runtime()
+    }
+}
+
+impl ScriptEngine for WoobleRuntime {
+    fn reload(&mut self, source: &str) -> Result<(), Vec<LangDiagnostic>> {
+        let managed = Rc::clone(&self.managed_domains);
+        let mut next = Self::compile_source(source, self.config_path.as_deref())?;
+        next.managed_domains = managed;
+        *self = next;
+        Ok(())
+    }
+
+    fn source(&self) -> &str {
+        &self.source
+    }
+
+    fn theme(&self) -> &ThemeConfig {
+        &self.theme
+    }
+
+    fn preview_theme(&mut self, preset: &str) -> Result<(), Vec<LangDiagnostic>> {
+        self.theme = Self::compile(preset)?.theme;
+        Ok(())
+    }
+
+    fn status_bar(&self) -> StatusBarConfig {
+        self.status_bar
+    }
+
+    fn memory_policy(&self) -> &MemoryPolicy {
+        &self.memory
+    }
+
+    fn bindings(&self) -> &[KeyBinding] {
+        &self.bindings
+    }
+
+    fn rule_count(&self) -> usize {
+        self.request_hooks.len() + self.tab_open_hooks.len() + self.tab_idle_hooks.len()
+    }
+
+    fn bytecode_bytes(&self) -> usize {
+        self.bytecode_bytes
+    }
+
+    fn eval_request(&self, req: &RequestInfo) -> (RuleDecision, Vec<Action>) {
+        let ctx = EvalContext::Request(req);
+        let mut decision: Option<RuleDecision> = None;
+        let mut all_actions = Vec::new();
+
+        for hook in &self.request_hooks {
+            let actions = vm::execute(&hook.chunk, &ctx).into_actions();
+            for action in actions {
+                match &action {
+                    Action::BlockRequest => decision = Some(RuleDecision::Block),
+                    Action::AllowRequest => decision = Some(RuleDecision::Allow),
+                    Action::Redirect(target) => {
+                        decision = Some(RuleDecision::Redirect(target.clone()));
+                    }
+                    Action::StripTracking => {
+                        if let Some(cleaned) = strip_tracking(&req.url) {
+                            decision = Some(RuleDecision::Redirect(cleaned));
+                        }
+                    }
+                    _ => {}
+                }
+                all_actions.push(action);
+            }
+            if decision.is_some() {
+                break;
+            }
+        }
+
+        let final_decision = decision.unwrap_or_else(|| {
+            if self.domains.blocks(&req.host) || self.managed_domains.blocks(&req.host) {
+                RuleDecision::Block
+            } else {
+                RuleDecision::Allow
+            }
+        });
+        (final_decision, all_actions)
+    }
+
+    fn eval_tab_open(&self, tab: &TabSnapshot) -> Vec<Action> {
+        let ctx = EvalContext::Tab(tab);
+        let mut all_actions = Vec::new();
+        for hook in &self.tab_open_hooks {
+            all_actions.extend(vm::execute(&hook.chunk, &ctx).into_actions());
+        }
+        all_actions
+    }
+
+    fn eval_tab_idle(&self, tab: &TabSnapshot) -> Vec<Action> {
+        let ctx = EvalContext::Tab(tab);
+        let mut all_actions = Vec::new();
+        for hook in &self.tab_idle_hooks {
+            all_actions.extend(vm::execute(&hook.chunk, &ctx).into_actions());
+        }
+        all_actions
+    }
+
+    fn snapshot_request_filter(&self) -> Option<RequestFilter> {
+        let hooks = self.request_hooks.clone();
+        let domains = Rc::clone(&self.domains);
+        let managed = Rc::clone(&self.managed_domains);
+        Some(std::rc::Rc::new(move |req: &RequestInfo| {
+            let ctx = EvalContext::Request(req);
+            for hook in &hooks {
+                for action in vm::execute(&hook.chunk, &ctx).into_actions() {
+                    match action {
+                        Action::BlockRequest => return RuleDecision::Block,
+                        Action::AllowRequest => return RuleDecision::Allow,
+                        Action::Redirect(target) => return RuleDecision::Redirect(target),
+                        Action::StripTracking => {
+                            if let Some(cleaned) = strip_tracking(&req.url) {
+                                return RuleDecision::Redirect(cleaned);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if domains.blocks(&req.host) || managed.blocks(&req.host) {
+                RuleDecision::Block
+            } else {
+                RuleDecision::Allow
+            }
+        }))
+    }
+
+    fn snapshot_tab_open_filter(&self) -> Option<TabOpenFilter> {
+        let hooks = self.tab_open_hooks.clone();
+        Some(std::rc::Rc::new(move |tab: &TabSnapshot| {
+            let ctx = EvalContext::Tab(tab);
+            let mut all_actions = Vec::new();
+            for hook in &hooks {
+                all_actions.extend(vm::execute(&hook.chunk, &ctx).into_actions());
+            }
+            all_actions
+        }))
+    }
+
+    fn snapshot_cosmetic_filter(&self) -> Option<CosmeticFilter> {
+        let domains = Rc::clone(&self.domains);
+        let managed = Rc::clone(&self.managed_domains);
+        let has_request_blocking = !self.request_hooks.is_empty()
+            || domains.blocked_count() > 0
+            || managed.blocked_count() > 0;
+        Some(std::rc::Rc::new(move |host: &str| {
+            let mut combined = String::new();
+            if let Some(css) = domains.cosmetic_css(host, has_request_blocking) {
+                combined.push_str(&css);
+            }
+            if let Some(css) = managed.cosmetic_css(host, false) {
+                combined.push_str(&css);
+            }
+            (!combined.is_empty()).then_some(combined)
+        }))
+    }
+
+    fn load_managed_blocklists(&mut self, paths: &[PathBuf]) -> (usize, usize) {
+        let loaded = modules::load_managed_files(paths);
+        let counts = (loaded.blocked_count(), loaded.cosmetic_count());
+        self.managed_domains = Rc::new(loaded);
+        counts
+    }
+
+    fn blocklist_counts(&self) -> (usize, usize) {
+        (
+            self.domains.blocked_count() + self.managed_domains.blocked_count(),
+            self.domains.cosmetic_count() + self.managed_domains.cosmetic_count(),
+        )
+    }
+}
+
+fn strip_tracking(raw_url: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw_url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let query = url.query()?;
+    let kept: Vec<_> = query.split('&').filter(|pair| {
+        let key = url::form_urlencoded::parse(pair.as_bytes())
+            .next()
+            .map(|(key, _)| key.to_ascii_lowercase())
+            .unwrap_or_default();
+        !key.starts_with("utm_") && !matches!(key.as_str(), "fbclid" | "gclid" | "yclid")
+    }).collect();
+    let cleaned = kept.join("&");
+    if cleaned == query {
+        return None;
+    }
+    url.set_query((!cleaned.is_empty()).then_some(cleaned.as_str()));
+    Some(url.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::{Span, TokenKind, tokenize};
+    use crate::vm::{Chunk, OpCode, VmOutcome, execute_with_fuel};
+    use wooble_types::{Color, TabLayout, TopbarStyle};
+
+    const REAL_WOOBLE_WBL: &str = include_str!("../../../wooble.wbl");
+
+    #[test]
+    fn resolves_config_files_and_applies_tracking_cleanup_to_live_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("wooble.wbl");
+        std::fs::write(directory.path().join("site.wbl"),
+            r#"on tab.open where host == "example.org" { tab.set_zoom(125) }
+               status_bar { shield: false }"#,
+        ).unwrap();
+        std::fs::write(directory.path().join("domains.txt"),
+            "||tracker.example^\n@@||allowed.tracker.example^\n0.0.0.0 ads.example\n",
+        ).unwrap();
+        let source = r#"import "site.wbl"
+            blocklist "domains.txt"
+            memory { ram_budget: 0.5gb }
+            on request where resource_type == "document" { url.strip_tracking() }"#;
+        let mut runtime = WoobleRuntime::compile_at(source, &root).unwrap();
+        assert!(!runtime.status_bar().shield);
+        assert_eq!(runtime.memory_policy().ram_budget_mib, Some(512));
+        assert_eq!(runtime.eval_tab_open(&sample_tab("example.org", 0, false, false, true)), vec![Action::SetZoom(125)]);
+        let filter = runtime.snapshot_request_filter().unwrap();
+        let tracking = sample_req("example.org", "/?keep=a%20b&UTM_source=test&gclid=123#anchor", "document", false);
+        let cleaned = RuleDecision::Redirect("https://example.org/?keep=a%20b#anchor".into());
+        assert_eq!(filter(&tracking), cleaned);
+        assert_eq!(runtime.eval_request(&tracking).0, cleaned);
+        assert_eq!(filter(&sample_req("sub.tracker.example", "/", "image", true)), RuleDecision::Block);
+        assert_eq!(filter(&sample_req("allowed.tracker.example", "/", "image", true)), RuleDecision::Allow);
+        assert_eq!(filter(&sample_req("ads.example", "/", "image", true)), RuleDecision::Block);
+        std::fs::write(directory.path().join("site.wbl"), r#"import "site.wbl""#).unwrap();
+        assert!(runtime.reload(source).is_err());
+        assert!(!runtime.status_bar().shield);
+    }
+
+    #[test]
+    fn cosmetic_hiding_rules_cache_and_managed_blocklists_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("easylist-mini.txt");
+        std::fs::write(
+            &list,
+            concat!(
+                "! Title: Mini EasyList\n",
+                "||ad.blocked.example^\n",
+                "##.global-ad-banner\n",
+                "##div:has-text(unsafe-procedural)\n",
+                "news.example.org##.sponsored-card\n",
+                "safe.example.org#@#.global-ad-banner\n",
+            ),
+        )
+        .unwrap();
+
+        let mut rt = WoobleRuntime::default_runtime();
+        let (domains, cosmetic) = rt.load_managed_blocklists(&[list.clone()]);
+        assert_eq!(domains, 1);
+        assert_eq!(cosmetic, 3);
+        assert_eq!(
+            rt.eval_request(&sample_req("sub.ad.blocked.example", "/a.js", "script", true)).0,
+            RuleDecision::Block
+        );
+
+        let cosmetic_fn = rt.snapshot_cosmetic_filter().unwrap();
+        let news_css = cosmetic_fn("www.news.example.org").unwrap();
+        assert!(news_css.contains(".global-ad-banner"));
+        assert!(news_css.contains(".sponsored-card"));
+        assert!(!news_css.contains("has-text"));
+
+        let safe_css = cosmetic_fn("safe.example.org").unwrap();
+        assert!(!safe_css.contains(".global-ad-banner"));
+
+        // Reloading user script preserves managed blocklists AND warm .wooble-cache v3 works.
+        rt.reload(DEFAULT_SCRIPT).unwrap();
+        assert_eq!(rt.blocklist_counts(), (1, 3));
+        let mut rt2 = WoobleRuntime::default_runtime();
+        assert_eq!(rt2.load_managed_blocklists(&[list]), (1, 3));
+    }
+
+    fn sample_req(host: &str, path: &str, resource_type: &str, third_party: bool) -> RequestInfo {
+        RequestInfo {
+            url: format!("https://{host}{path}"),
+            host: host.to_string(),
+            path: path.to_string(),
+            resource_type: resource_type.to_string(),
+            is_third_party: third_party,
+        }
+    }
+
+    fn sample_tab(
+        host: &str,
+        idle_secs: u64,
+        has_audio: bool,
+        pinned: bool,
+        js_enabled: bool,
+    ) -> TabSnapshot {
+        TabSnapshot {
+            id: 7,
+            url: format!("https://{host}/article/42"),
+            host: host.to_string(),
+            title: "Sample Tab".to_string(),
+            idle_secs,
+            has_audio,
+            pinned,
+            js_enabled,
+        }
+    }
+
+    #[test]
+    fn parses_and_executes_real_wooble_wbl() {
+        let rt = WoobleRuntime::compile(REAL_WOOBLE_WBL).expect("wooble.wbl must compile cleanly");
+
+        // Theme matches ThemeConfig::default()
+        assert_eq!(rt.theme(), &ThemeConfig::default());
+
+        // Memory policy matches MemoryPolicy::default()
+        assert_eq!(rt.memory_policy(), &MemoryPolicy::default());
+
+        // 10 key bindings
+        assert_eq!(rt.bindings().len(), 10);
+        assert_eq!(
+            rt.bindings()[0],
+            KeyBinding {
+                chord: "Ctrl+K".into(),
+                action: Action::TogglePalette
+            }
+        );
+        assert_eq!(
+            rt.bindings()[1],
+            KeyBinding {
+                chord: "Ctrl+Shift+H".into(),
+                action: Action::HibernateOthers
+            }
+        );
+        assert_eq!(
+            rt.bindings()[8],
+            KeyBinding {
+                chord: "Ctrl+E".into(),
+                action: Action::ToggleConfigEditor
+            }
+        );
+        assert_eq!(
+            rt.bindings()[9],
+            KeyBinding {
+                chord: "Shift+Esc".into(),
+                action: Action::ToggleTaskManager
+            }
+        );
+
+        // 5 compiled hooks with compact bytecode (includes GPU renderer for video sites)
+        assert_eq!(rt.rule_count(), 5);
+        assert!(rt.bytecode_bytes() > 65 && rt.bytecode_bytes() < 512);
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("www.youtube.com", 0, false, false, true)),
+            vec![Action::SetRenderer(wooble_types::RendererMode::Gpu)]
+        );
+
+        // Request hook: tracker & ads blocked, clean host allowed
+        let (dec, actions) = rt.eval_request(&sample_req(
+            "stats.g.doubleclick.net",
+            "/pixel.gif",
+            "image",
+            true,
+        ));
+        assert_eq!(dec, RuleDecision::Block);
+        assert_eq!(actions, vec![Action::BlockRequest]);
+
+        let (dec, actions) = rt.eval_request(&sample_req("ads.example.org", "/ad.js", "script", true));
+        assert_eq!(dec, RuleDecision::Block);
+        assert_eq!(actions, vec![Action::BlockRequest]);
+
+        let (dec, actions) = rt.eval_request(&sample_req("rust-lang.org", "/", "document", false));
+        assert_eq!(dec, RuleDecision::Allow);
+        assert_eq!(actions, vec![Action::StripTracking]);
+
+        let (dec, _) = rt.eval_request(&sample_req(
+            "rust-lang.org",
+            "/?utm_source=x&fbclid=1&keep=yes",
+            "document",
+            false,
+        ));
+        assert_eq!(
+            dec,
+            RuleDecision::Redirect("https://rust-lang.org/?keep=yes".into())
+        );
+
+        // Tab open hook: *.news.* disables JS and notifies
+        let news_actions = rt.eval_tab_open(&sample_tab("world.news.example", 0, false, false, true));
+        assert_eq!(
+            news_actions,
+            vec![
+                Action::SetJs(false),
+                Action::Notify("JS disabled on heavy news domain".into()),
+            ]
+        );
+        assert!(rt.eval_tab_open(&sample_tab("docs.rs", 0, false, false, true)).is_empty());
+
+        // Tab idle hook: 3m = 180s threshold, skips audio & pinned tabs
+        assert!(rt.eval_tab_idle(&sample_tab("example.com", 179, false, false, true)).is_empty());
+        assert_eq!(
+            rt.eval_tab_idle(&sample_tab("example.com", 180, false, false, true)),
+            vec![Action::HibernateTab]
+        );
+        assert!(rt.eval_tab_idle(&sample_tab("example.com", 500, true, false, true)).is_empty());
+        assert!(rt.eval_tab_idle(&sample_tab("example.com", 500, false, true, true)).is_empty());
+    }
+
+    #[test]
+    fn default_runtime_works() {
+        let rt = WoobleRuntime::default_runtime();
+        assert_eq!(rt.theme(), &ThemeConfig::default());
+        assert_eq!(rt.memory_policy(), &MemoryPolicy::default());
+        assert_eq!(rt.rule_count(), 5);
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("www.youtube.com", 0, false, false, true)),
+            vec![Action::SetRenderer(wooble_types::RendererMode::Gpu)]
+        );
+        assert!(rt.eval_tab_open(&sample_tab("example.com", 0, false, false, true)).is_empty());
+        assert!(rt.bytecode_bytes() > 0);
+        assert!(!rt.source().is_empty());
+    }
+
+    #[test]
+    fn lexer_tracks_spans_comments_literals_and_escapes() {
+        let src = r#"// line comment
+/* multi-line
+   block comment */
+let col = #11223344
+let dur_ms = 500ms
+let dur_h = 1h
+let msg = "hi \"wooble\"\n\t\\"
+"#;
+        let tokens = tokenize(src).expect("should lex cleanly");
+        assert_eq!(tokens[0].kind, TokenKind::Let);
+        assert_eq!(tokens[0].span, Span::new(4, 1));
+
+        assert_eq!(tokens[3].kind, TokenKind::Color(Color::rgba(0x11, 0x22, 0x33, 0x44)));
+        assert_eq!(tokens[3].span, Span::new(4, 11));
+
+        assert_eq!(tokens[7].kind, TokenKind::Duration(0.5));
+        assert_eq!(tokens[7].span, Span::new(5, 14));
+
+        assert_eq!(tokens[11].kind, TokenKind::Duration(3600.0));
+        assert_eq!(tokens[11].span, Span::new(6, 13));
+
+        assert_eq!(tokens[15].kind, TokenKind::Str("hi \"wooble\"\n\t\\".into()));
+        assert_eq!(tokens[15].span, Span::new(7, 11));
+    }
+
+    #[test]
+    fn let_constants_work_across_theme_memory_binds_and_hooks() {
+        let src = r#"
+let theme_name = "solar"
+let bg_hex = #102030
+let accent_hex = #ff8800aa
+let sidebar_w = 260
+let auto_hide = true
+let bar_mode = "hidden"
+let idle_limit = 45s
+let max_tabs = 6
+let kept = ["localhost", "music.*"]
+let ad_pat = "*.tracker.test"
+let redir = "https://safe.local/blank"
+let alert_msg = "Redirected!"
+let key_reload = "Ctrl+R"
+
+theme theme_name {
+    bg: bg_hex,
+    accent: accent_hex,
+    radius: 12.5,
+    font_size: 15,
+    tabs: vertical(width: sidebar_w, autohide: auto_hide),
+    topbar: bar_mode,
+}
+
+memory {
+    hibernate_after: idle_limit,
+    max_active_tabs: max_tabs,
+    keep_alive: kept,
+    suspend_media_in_bg: false,
+}
+
+on request where host.matches(ad_pat) and is_third_party {
+    redirect(redir)
+    notify(alert_msg)
+}
+
+on tab.idle(idle_limit) where tab.idle_secs >= idle_limit and not tab.pinned {
+    tab.hibernate()
+}
+
+bind key_reload => nav.reload()
+bind "Alt+N" => notify(alert_msg)
+"#;
+        let rt = WoobleRuntime::compile(src).expect("constants script must compile");
+        assert_eq!(rt.theme().name, "solar");
+        assert_eq!(rt.theme().bg, Color::rgb(0x10, 0x20, 0x30));
+        assert_eq!(rt.theme().accent, Color::rgba(0xff, 0x88, 0x00, 0xaa));
+        assert_eq!(rt.theme().radius, 12.5);
+        assert_eq!(rt.theme().font_size, 15.0);
+        assert_eq!(
+            rt.theme().tabs,
+            TabLayout::Vertical {
+                width: 260.0,
+                autohide: true
+            }
+        );
+        assert_eq!(rt.theme().topbar, TopbarStyle::Hidden);
+
+        assert_eq!(rt.memory_policy().hibernate_after_secs, 45);
+        assert_eq!(rt.memory_policy().max_active_tabs, 6);
+        assert_eq!(
+            rt.memory_policy().keep_alive,
+            vec!["localhost".to_string(), "music.*".to_string()]
+        );
+        assert!(!rt.memory_policy().suspend_media_in_bg);
+
+        assert_eq!(
+            rt.bindings(),
+            &[
+                KeyBinding {
+                    chord: "Ctrl+R".into(),
+                    action: Action::Reload,
+                },
+                KeyBinding {
+                    chord: "Alt+N".into(),
+                    action: Action::Notify("Redirected!".into()),
+                },
+            ]
+        );
+
+        let (dec, actions) =
+            rt.eval_request(&sample_req("x.tracker.test", "/p", "script", true));
+        assert_eq!(dec, RuleDecision::Redirect("https://safe.local/blank".into()));
+        assert_eq!(
+            actions,
+            vec![
+                Action::Redirect("https://safe.local/blank".into()),
+                Action::Notify("Redirected!".into()),
+            ]
+        );
+
+        // First-party does not match `and is_third_party`
+        let (dec, actions) =
+            rt.eval_request(&sample_req("x.tracker.test", "/p", "script", false));
+        assert_eq!(dec, RuleDecision::Allow);
+        assert!(actions.is_empty());
+
+        // Tab idle at 44s vs 45s
+        assert!(rt.eval_tab_idle(&sample_tab("a.com", 44, false, false, true)).is_empty());
+        assert_eq!(
+            rt.eval_tab_idle(&sample_tab("a.com", 45, false, false, true)),
+            vec![Action::HibernateTab]
+        );
+    }
+
+    #[test]
+    fn supports_all_bind_actions_and_horizontal_theme() {
+        let src = r#"
+theme "flat" {
+    tabs: horizontal
+    topbar: normal
+}
+bind "1"  => palette.toggle()
+bind "2"  => tabs.hibernate_others()
+bind "3"  => tabs.hibernate()
+bind "4"  => tabs.new()
+bind "5"  => tabs.close()
+bind "6"  => tabs.next()
+bind "7"  => tabs.prev()
+bind "8"  => view.split_toggle()
+bind "9"  => view.sidebar_toggle()
+bind "10" => view.zen_toggle()
+bind "11" => config.toggle()
+bind "12" => nav.reload()
+bind "13" => nav.back()
+bind "14" => nav.forward()
+bind "15" => nav.focus_url()
+bind "16" => notify("hello")
+"#;
+        let rt = WoobleRuntime::compile(src).expect("all actions must compile");
+        assert_eq!(rt.theme().tabs, TabLayout::Horizontal);
+        assert_eq!(rt.theme().topbar, TopbarStyle::Normal);
+        let actions: Vec<Action> = rt.bindings().iter().map(|b| b.action.clone()).collect();
+        assert_eq!(
+            actions,
+            vec![
+                Action::TogglePalette,
+                Action::HibernateOthers,
+                Action::HibernateCurrent,
+                Action::NewTab,
+                Action::CloseTab,
+                Action::NextTab,
+                Action::PrevTab,
+                Action::ToggleSplitView,
+                Action::ToggleSidebar,
+                Action::ToggleZenMode,
+                Action::ToggleConfigEditor,
+                Action::Reload,
+                Action::Back,
+                Action::Forward,
+                Action::FocusAddressBar,
+                Action::Notify("hello".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn evaluates_all_expression_methods_operators_and_properties() {
+        let src = r#"
+on request where url.host == "allow.doubleclick.net" {
+    allow()
+    notify("allowlisted")
+}
+
+on request where (path.starts_with("/track") or url.contains("utm_source=") or host.ends_with(".ads")) and resource_type != "document" {
+    block()
+}
+
+on tab.open where tab.title.contains("Breaking") and tab.url.starts_with("https://") and tab.js == true and tab.host.ends_with(".org") {
+    tab.set_js(false)
+}
+
+on tab.idle where tab.idle_secs > 10 and tab.idle_secs <= 60 and not tab.audio {
+    notify("warming down")
+}
+"#;
+        let rt = WoobleRuntime::compile(src).expect("expression showcase must compile");
+
+        // Allowlist beats later rules
+        let (dec, actions) = rt.eval_request(&sample_req(
+            "allow.doubleclick.net",
+            "/track/x",
+            "script",
+            true,
+        ));
+        assert_eq!(dec, RuleDecision::Allow);
+        assert_eq!(
+            actions,
+            vec![Action::AllowRequest, Action::Notify("allowlisted".into())]
+        );
+
+        // Path starts_with + resource_type != "document"
+        let (dec, _) = rt.eval_request(&sample_req("site.com", "/track/pixel", "xhr", true));
+        assert_eq!(dec, RuleDecision::Block);
+
+        // Document resource_type excluded
+        let (dec, _) = rt.eval_request(&sample_req("site.com", "/track/page", "document", false));
+        assert_eq!(dec, RuleDecision::Allow);
+
+        // url.contains + host.ends_with
+        let (dec, _) = rt.eval_request(&sample_req("site.com", "/p?utm_source=x", "script", true));
+        assert_eq!(dec, RuleDecision::Block);
+        let (dec, _) = rt.eval_request(&sample_req("banner.ads", "/img.png", "image", true));
+        assert_eq!(dec, RuleDecision::Block);
+
+        // tab.open properties
+        let mut tab = sample_tab("daily.org", 0, false, false, true);
+        tab.title = "Breaking News".into();
+        assert_eq!(rt.eval_tab_open(&tab), vec![Action::SetJs(false)]);
+
+        // tab.idle without explicit duration (defaults to 0s)
+        let idle_tab = sample_tab("example.com", 30, false, false, true);
+        assert_eq!(
+            rt.eval_tab_idle(&idle_tab),
+            vec![Action::Notify("warming down".into())]
+        );
+        let too_old_tab = sample_tab("example.com", 61, false, false, true);
+        assert!(rt.eval_tab_idle(&too_old_tab).is_empty());
+    }
+
+    #[test]
+    fn reports_clear_diagnostics_with_line_and_column() {
+        // Invalid hex color
+        let errs = WoobleRuntime::compile("theme \"bad\" {\n    bg: #12345\n}").unwrap_err();
+        assert_eq!(errs[0].line, 2);
+        assert_eq!(errs[0].col, 9);
+
+        // Unknown duration unit
+        let errs = WoobleRuntime::compile("memory {\n  hibernate_after: 5w\n}").unwrap_err();
+        assert_eq!(errs[0].line, 2);
+        assert_eq!(errs[0].col, 20);
+
+        // Syntax error recovery reports multiple errors across items
+        let errs = WoobleRuntime::compile(
+            "theme \"a\" { bg: #000000 }\nbind \"Ctrl+K\" palette.toggle()\non bad.event { block() }",
+        )
+        .unwrap_err();
+        assert!(errs.len() >= 2, "expected multiple diagnostics, got {errs:?}");
+        assert_eq!(errs[0].line, 2);
+        assert_eq!(errs[1].line, 3);
+
+        // Type & context errors in hooks
+        let errs = WoobleRuntime::compile("on request where tab.audio { block() }").unwrap_err();
+        assert!(errs[0].message.contains("tab.audio"));
+
+        let errs = WoobleRuntime::compile("on tab.open where host { tab.hibernate() }").unwrap_err();
+        assert!(errs[0].message.contains("boolean"));
+
+        let errs = WoobleRuntime::compile("on tab.open { block() }").unwrap_err();
+        assert!(errs[0].message.contains("on request"));
+    }
+
+    #[test]
+    fn reload_preserves_previous_state_on_compile_error() {
+        let mut rt = WoobleRuntime::compile(REAL_WOOBLE_WBL).expect("initial compile");
+        let prev_theme = rt.theme().clone();
+        let prev_memory = rt.memory_policy().clone();
+        let prev_bindings = rt.bindings().to_vec();
+        let prev_rules = rt.rule_count();
+        let prev_bytes = rt.bytecode_bytes();
+        let prev_source = rt.source().to_string();
+
+        let err = rt.reload("theme \"broken\" { bg: #nope }\non request where 123 { block() }");
+        assert!(err.is_err());
+
+        assert_eq!(rt.theme(), &prev_theme);
+        assert_eq!(rt.memory_policy(), &prev_memory);
+        assert_eq!(rt.bindings(), prev_bindings.as_slice());
+        assert_eq!(rt.rule_count(), prev_rules);
+        assert_eq!(rt.bytecode_bytes(), prev_bytes);
+        assert_eq!(rt.source(), prev_source);
+
+        // Valid reload updates state
+        rt.reload("theme \"light\" { bg: #ffffff }\nmemory { max_active_tabs: 8 }")
+            .expect("valid reload");
+        assert_eq!(rt.theme().name, "light");
+        assert_eq!(rt.theme().bg, Color::rgb(0xff, 0xff, 0xff));
+        assert_eq!(rt.memory_policy().max_active_tabs, 8);
+        assert_eq!(rt.rule_count(), 0);
+        assert_eq!(rt.bytecode_bytes(), 0);
+    }
+
+    #[test]
+    fn vm_enforces_fuel_limit_on_infinite_loop() {
+        let mut chunk = Chunk::new();
+        // Infinite self-jump at IP 0: `Jump 0`
+        chunk.emit_op(OpCode::Jump);
+        chunk.emit_u16(0);
+
+        let req = sample_req("example.com", "/", "document", false);
+        let outcome = execute_with_fuel(&chunk, &EvalContext::Request(&req), 64);
+        assert_eq!(outcome, VmOutcome::FuelExhausted { actions: vec![] });
+    }
+
+    #[test]
+    fn empty_and_comment_only_scripts_compile_to_defaults() {
+        let rt = WoobleRuntime::compile("  // empty script\n  /* nothing here */\n")
+            .expect("comment-only script must compile");
+        assert_eq!(rt.theme(), &ThemeConfig::default());
+        assert_eq!(rt.memory_policy(), &MemoryPolicy::default());
+        assert!(rt.bindings().is_empty());
+        assert_eq!(rt.rule_count(), 0);
+        assert_eq!(rt.bytecode_bytes(), 0);
+    }
+
+    #[test]
+    fn unconditional_hooks_and_subsecond_durations_work() {
+        let src = r#"
+memory {
+    hibernate_after: 500ms
+}
+
+on request {
+    notify("audit")
+}
+
+on tab.idle(500ms) {
+    tab.hibernate()
+}
+"#;
+        let rt = WoobleRuntime::compile(src).expect("subsecond script must compile");
+        assert_eq!(rt.memory_policy().hibernate_after_secs, 1);
+
+        let (dec, actions) = rt.eval_request(&sample_req("example.com", "/", "document", false));
+        assert_eq!(dec, RuleDecision::Allow);
+        assert_eq!(actions, vec![Action::Notify("audit".into())]);
+
+        // 0s < 0.5s => no hibernate; 1s >= 0.5s => hibernate
+        assert!(rt.eval_tab_idle(&sample_tab("a.com", 0, false, false, true)).is_empty());
+        assert_eq!(
+            rt.eval_tab_idle(&sample_tab("a.com", 1, false, false, true)),
+            vec![Action::HibernateTab]
+        );
+    }
+
+    #[test]
+    fn operator_precedence_and_short_circuit_evaluation() {
+        let src = r#"
+on request where host == "a.com" or host == "b.com" and is_third_party {
+    block()
+}
+
+on tab.open where not host == "trusted.dev" and !tab.pinned {
+    tab.set_js(false)
+}
+"#;
+        let rt = WoobleRuntime::compile(src).expect("precedence script must compile");
+
+        // `host == "a.com"` short-circuits true even when `is_third_party` is false
+        let (dec, _) = rt.eval_request(&sample_req("a.com", "/", "document", false));
+        assert_eq!(dec, RuleDecision::Block);
+
+        // `and` binds tighter than `or`, so `b.com` + first-party does NOT block
+        let (dec, _) = rt.eval_request(&sample_req("b.com", "/", "document", false));
+        assert_eq!(dec, RuleDecision::Allow);
+        let (dec, _) = rt.eval_request(&sample_req("b.com", "/", "script", true));
+        assert_eq!(dec, RuleDecision::Block);
+
+        // `not host == "trusted.dev"` parses as `!(host == "trusted.dev")`
+        assert!(rt.eval_tab_open(&sample_tab("trusted.dev", 0, false, false, true)).is_empty());
+        assert!(rt.eval_tab_open(&sample_tab("other.dev", 0, false, true, true)).is_empty());
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("other.dev", 0, false, false, true)),
+            vec![Action::SetJs(false)]
+        );
+    }
+
+    #[test]
+    fn lexer_errors_for_unterminated_tokens_and_invalid_escapes() {
+        let errs = tokenize("/* unclosed").unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].message.contains("unterminated block comment"));
+
+        let errs = tokenize("\"unclosed string").unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].message.contains("unterminated string"));
+
+        let errs = tokenize("\"bad \\q escape\"").unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].message.contains("escape"));
+    }
+
+    #[test]
+    fn parser_recovers_after_missing_closing_brace() {
+        let src = "theme \"a\" {\n    bg: #000000\nmemory {\n    bad_field: 1\n}\n";
+        let errs = WoobleRuntime::compile(src).unwrap_err();
+        // Should report the missing `}` at line 3 (before `memory`)
+        assert!(errs.iter().any(|d| d.line == 3 && d.message.contains("`}`")));
+    }
+
+    #[test]
+    fn url_host_extracts_from_url_when_host_empty() {
+        let rt = WoobleRuntime::compile(
+            "on request where url.host.is_tracker() { block() }",
+        )
+        .expect("compile");
+        let req = RequestInfo {
+            url: "https://mc.yandex.ru/watch/123".into(),
+            host: String::new(),
+            path: "/watch/123".into(),
+            resource_type: "script".into(),
+            is_third_party: true,
+        };
+        let (dec, actions) = rt.eval_request(&req);
+        assert_eq!(dec, RuleDecision::Block);
+        assert_eq!(actions, vec![Action::BlockRequest]);
+    }
+
+    #[test]
+    fn tab_set_user_agent_compiles_evaluates_and_validates() {
+        let rt = WoobleRuntime::compile(
+            r#"
+            on tab.open where host.matches("*.mobile.example") {
+                tab.set_user_agent("WoobleMobile/1.0")
+            }
+            "#,
+        )
+        .expect("tab.set_user_agent must compile");
+
+        let tab_filter = rt.snapshot_tab_open_filter().expect("tab_open_filter");
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("m.mobile.example", 0, false, false, true)),
+            vec![Action::SetUserAgent("WoobleMobile/1.0".into())]
+        );
+        assert_eq!(
+            tab_filter(&sample_tab("m.mobile.example", 0, false, false, true)),
+            vec![Action::SetUserAgent("WoobleMobile/1.0".into())]
+        );
+        assert!(rt.eval_tab_open(&sample_tab("desktop.example", 0, false, false, true)).is_empty());
+
+        let err = WoobleRuntime::compile(r#"on request { tab.set_user_agent("x") }"#).unwrap_err();
+        assert!(err[0].message.contains("on tab.open"));
+
+        let err = WoobleRuntime::compile(r#"on tab.open { tab.set_user_agent(123) }"#).unwrap_err();
+        assert!(err[0].message.contains("string"));
+    }
+
+    #[test]
+    fn tab_set_renderer_supports_gpu_and_software_modes() {
+        let rt = WoobleRuntime::compile(
+            r#"
+            let heavy = "gpu"
+            on tab.open where host.matches("*.webgl.example") {
+                tab.set_renderer(gpu)
+            }
+            on tab.open where host == "canvas.example" {
+                tab.set_renderer(heavy)
+            }
+            on tab.open where host == "docs.example" {
+                tab.set_renderer(software)
+            }
+            "#,
+        )
+        .expect("tab.set_renderer must compile");
+
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("demo.webgl.example", 0, false, false, true)),
+            vec![Action::SetRenderer(wooble_types::RendererMode::Gpu)]
+        );
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("canvas.example", 0, false, false, true)),
+            vec![Action::SetRenderer(wooble_types::RendererMode::Gpu)]
+        );
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("docs.example", 0, false, false, true)),
+            vec![Action::SetRenderer(wooble_types::RendererMode::Software)]
+        );
+
+        assert!(WoobleRuntime::compile("on tab.open { tab.set_renderer(vulkan) }").is_err());
+        assert!(WoobleRuntime::compile("on request { tab.set_renderer(gpu) }").is_err());
+    }
+
+    #[test]
+    fn compact_blocklist_reuses_disk_cache_and_stays_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let list_path = dir.path().join("full-sample.txt");
+        let mut list = String::with_capacity(256 * 1024);
+        list.push_str("! Title: Sample EasyList + Hosts\n");
+        for i in 0..5_000 {
+            list.push_str(&format!("||tracker-{i:05}.adnet.example^\n"));
+        }
+        for i in 0..250 {
+            list.push_str(&format!("@@||safe-{i:04}.tracker-00001.adnet.example^\n"));
+        }
+        std::fs::write(&list_path, &list).unwrap();
+
+        let root = dir.path().join("wooble.wbl");
+        let source = r#"blocklist "full-sample.txt""#;
+
+        let cold = WoobleRuntime::compile_at(source, &root).unwrap();
+        let stats = cold.blocklist_stats();
+        assert_eq!(stats.blocked_domains, 5_000);
+        assert_eq!(stats.allowed_domains, 250);
+        // Compact arena: ~35 bytes/domain instead of ~100 bytes/domain for BTreeSet<String>.
+        assert!(
+            stats.heap_bytes < 220 * 1024,
+            "expected compact heap footprint < 220 KiB, got {} bytes",
+            stats.heap_bytes
+        );
+
+        let cache_dir = dir.path().join(".wooble-cache");
+        assert!(cache_dir.exists(), ".wooble-cache must be written on cold load");
+
+        let warm = WoobleRuntime::compile_at(source, &root).unwrap();
+        assert_eq!(warm.blocklist_stats(), stats);
+        assert_eq!(
+            warm.eval_request(&sample_req("sub.tracker-00001.adnet.example", "/", "script", true)).0,
+            RuleDecision::Block
+        );
+        assert_eq!(
+            warm.eval_request(&sample_req("safe-0005.tracker-00001.adnet.example", "/", "script", true)).0,
+            RuleDecision::Allow
+        );
+        assert_eq!(
+            warm.eval_request(&sample_req("clean.example.org", "/", "document", false)).0,
+            RuleDecision::Allow
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmarks memory and lookup speed on full real filter lists in WOOBLE_BLOCKLIST_DIR"]
+    fn benchmark_full_blocklists_memory_and_lookup() {
+        use std::time::Instant;
+
+        let dir = PathBuf::from(
+            std::env::var("WOOBLE_BLOCKLIST_DIR")
+                .expect("set WOOBLE_BLOCKLIST_DIR to a folder with .txt filter lists"),
+        );
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.is_file() && path.extension().is_some_and(|e| e == "txt") {
+                    path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "no .txt filter lists found in {}", dir.display());
+
+        let cache_dir = dir.join(".wooble-cache");
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let mut source = String::new();
+        let mut total_input_bytes = 0u64;
+        for name in &files {
+            total_input_bytes += std::fs::metadata(dir.join(name)).unwrap().len();
+            source.push_str(&format!("blocklist \"{name}\"\n"));
+        }
+        let root = dir.join("bench.wbl");
+
+        let cold_start = Instant::now();
+        let cold_rt = WoobleRuntime::compile_at(&source, &root).unwrap();
+        let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        drop(cold_rt);
+
+        let warm_start = Instant::now();
+        let warm_rt = WoobleRuntime::compile_at(&source, &root).unwrap();
+        let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
+        let stats = warm_rt.blocklist_stats();
+
+        let filter = warm_rt.snapshot_request_filter().unwrap();
+        let probes = [
+            sample_req("stats.g.doubleclick.net", "/pixel.gif", "image", true),
+            sample_req("pagead2.googlesyndication.com", "/pagead/js/adsbygoogle.js", "script", true),
+            sample_req("www.google-analytics.com", "/g/collect", "xhr", true),
+            sample_req("docs.rs", "/servo/latest/servo/", "document", false),
+            sample_req("github.com", "/servo/servo", "document", false),
+            sample_req("en.wikipedia.org", "/wiki/Rust", "document", false),
+        ];
+        let iters = 100_000usize;
+        let lookup_start = Instant::now();
+        let mut blocked_hits = 0usize;
+        for i in 0..iters {
+            if matches!(filter(&probes[i % probes.len()]), RuleDecision::Block) {
+                blocked_hits += 1;
+            }
+        }
+        let lookup_ns = lookup_start.elapsed().as_nanos() as f64 / iters as f64;
+
+        let bytes_per_domain = stats.heap_bytes as f64
+            / (stats.blocked_domains + stats.allowed_domains).max(1) as f64;
+        println!(
+            "BLOCKLIST_BENCH files={} input_kib={:.1} blocked={} allowed={} heap_kib={:.1} heap_mib={:.2} bytes_per_domain={:.1} cold_ms={:.1} warm_ms={:.1} lookup_ns={:.0} blocked_hits={}",
+            files.len(),
+            total_input_bytes as f64 / 1024.0,
+            stats.blocked_domains,
+            stats.allowed_domains,
+            stats.heap_bytes as f64 / 1024.0,
+            stats.heap_bytes as f64 / (1024.0 * 1024.0),
+            bytes_per_domain,
+            cold_ms,
+            warm_ms,
+            lookup_ns,
+            blocked_hits,
+        );
+    }
+}

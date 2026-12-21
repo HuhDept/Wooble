@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/wooble-types",
+    "crates/wooble-lang",
+    "crates/wooble-core",
+    "crates/wooble-engine",
+    "crates/wooble-ui",
+    "crates/wooble-storage",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[package]
+name = "wooble"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["media-gstreamer"]
+servo-backend = ["wooble-engine/servo-backend", "dep:surfman"]
+media-gstreamer = ["servo-backend", "wooble-engine/media-gstreamer"]
+
+[dependencies]
+wooble-types = { path = "crates/wooble-types" }
+wooble-lang = { path = "crates/wooble-lang" }
+wooble-core = { path = "crates/wooble-core" }
+wooble-engine = { path = "crates/wooble-engine" }
+wooble-ui = { path = "crates/wooble-ui" }
+
+[target.'cfg(windows)'.dependencies]
+surfman = { version = "0.14.0", optional = true, default-features = false }
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
+
+[patch.crates-io]
+servo-paint = { path = "vendor/tmp-servo-paint" }
+servo-fonts = { path = "vendor/servo-fonts" }
+servo = { path = "vendor/servo-mse/components/servo" }
+servo-config = { path = "vendor/servo-mse/components/config" }
+servo-media = { path = "vendor/servo-mse/components/media/servo-media" }
+servo-media-gstreamer = { path = "vendor/servo-mse/components/media/backends/gstreamer" }
+servo-media-player = { path = "vendor/servo-mse/components/media/player" }
+servo-script = { path = "vendor/servo-mse/components/script" }
+servo-script-bindings = { path = "vendor/servo-mse/components/script_bindings" }

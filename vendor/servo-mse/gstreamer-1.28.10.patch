@@ -1,0 +1,37 @@
+--- a/gstmsesrc.c
++++ b/gstmsesrc.c
+@@ -787,13 +787,13 @@
+ {
+   GstMseSrcPad *pad = GST_MSE_SRC_PAD (stream->pad);
+   gst_pad_push_event (GST_PAD (pad), gst_event_new_flush_start ());
++  set_flushing_and_signal (pad);
++  gst_media_source_track_flush (stream->track);
++  gst_pad_stop_task (GST_PAD (pad));
+ 
+   if (is_seek) {
+     GST_DEBUG_OBJECT (pad, "flushing for seek to %" GST_TIMEP_FORMAT,
+         &self->start_time);
+-    set_flushing_and_signal (pad);
+-    gst_media_source_track_flush (stream->track);
+-    gst_pad_stop_task (GST_PAD (pad));
+     GST_DEBUG_OBJECT (pad, "stopped task");
+     GstSegment *segment = &(pad->segment);
+     segment->base = 0;
+@@ -801,8 +801,6 @@
+     segment->position = self->start_time;
+     segment->time = self->start_time;
+     segment->rate = self->rate;
+-  } else {
+-    gst_media_source_track_flush (stream->track);
+   }
+ 
+   g_atomic_int_set (&pad->does_need_segment, TRUE);
+@@ -1360,7 +1358,7 @@
+     gst_object_unref (buf);
+   }
+   if (!all_received_init_segment) {
+-    return;
++    goto done;
+   }
+   set_ready_state (self, MAX (self->ready_state,
+           GST_MSE_SRC_READY_STATE_HAVE_METADATA));

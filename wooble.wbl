@@ -1,0 +1,55 @@
+// Wooble Browser Customization Script (.wbl)
+// Edit live inside the browser (Ctrl+E) or save this file for instant hot-reload.
+
+theme "midnight" {
+    bg: #0e1017
+    surface: #161a24
+    fg: #e6ebf5
+    muted: #8b95ad
+    accent: #6c8cff
+    border: #252b3b
+    radius: 8
+    font_size: 14
+    tabs: vertical(width: 224, autohide: false)
+    topbar: compact
+}
+
+memory {
+    hibernate_after: 3m
+    ram_budget: 512mb
+    max_active_tabs: 4
+    keep_alive: ["music.*", "web.telegram.org", "localhost"]
+    suspend_media_in_bg: true
+}
+
+on request where host.is_tracker() or host.matches("ads.*") or host.matches("*.doubleclick.net") {
+    block()
+}
+
+on request where resource_type == "document" {
+    url.strip_tracking()
+}
+
+on tab.open where host.matches("*.news.*") {
+    tab.set_js(false)
+    notify("JS disabled on heavy news domain")
+}
+
+on tab.open where host.matches("*.youtube.com") or host.matches("youtube.com") or host.matches("youtu.be") or host.matches("*.twitch.tv") or host.matches("twitch.tv") or host.matches("*.vimeo.com") or host.matches("vimeo.com") {
+    tab.set_renderer(gpu)
+}
+
+on tab.idle(3m) where !tab.audio and !tab.pinned {
+    tab.hibernate()
+}
+
+bind "Ctrl+K"       => palette.toggle()
+bind "Ctrl+Shift+H" => tabs.hibernate_others()
+bind "Ctrl+T"       => tabs.new()
+bind "Ctrl+W"       => tabs.close()
+bind "Ctrl+Shift+T" => tabs.reopen()
+bind "Alt+S"        => view.split_toggle()
+bind "Ctrl+B"       => view.sidebar_toggle()
+bind "Ctrl+Shift+Z" => view.zen_toggle()
+bind "Ctrl+E"       => config.toggle()
+bind "Shift+Esc"    => view.task_manager()

@@ -1,0 +1,7 @@
+/target/
+/dist/
+/bottles/
+__pycache__/
+*.log
+.env
+.claude/settings.local.json
