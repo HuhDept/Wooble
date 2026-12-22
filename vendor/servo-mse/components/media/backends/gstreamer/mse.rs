@@ -6,6 +6,7 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use glib::object::ObjectExt;
 use gstreamer::ClockTime;
 use gstreamer_mse::{
     MediaSourceEOSError, MediaSourceError, MediaSourceReadyState, SourceBufferAppendMode,
@@ -40,14 +41,37 @@ fn to_seconds(time: Option<ClockTime>, none: f64) -> f64 {
     time.map_or(none, ClockTime::seconds_f64)
 }
 
-#[derive(MallocSizeOf)]
-pub struct GStreamerMediaSource(
-    #[ignore_malloc_size_of = "External Type"] gstreamer_mse::MediaSource,
-);
+/// Emptied by `release_buffer`, so that a page holding on to a removed `SourceBuffer` does not keep
+/// its media data and threads.
+type SharedBuffer = Arc<Mutex<Option<gstreamer_mse::SourceBuffer>>>;
+
+#[derive(Clone, MallocSizeOf)]
+pub struct GStreamerMediaSource {
+    #[ignore_malloc_size_of = "External Type"]
+    source: gstreamer_mse::MediaSource,
+    #[ignore_malloc_size_of = "External Type"]
+    buffers: Arc<Mutex<Vec<SharedBuffer>>>,
+    #[ignore_malloc_size_of = "External Type"]
+    handlers: Arc<Mutex<Vec<glib::SignalHandlerId>>>,
+}
+
+/// Joins the buffer's threads, frees its data and drops its callbacks. The callbacks own the DOM
+/// object that owns the buffer, so without this neither of them would ever be freed.
+fn release_buffer(buffer: &SharedBuffer) {
+    let buffer = buffer.lock().unwrap().take();
+    if let Some(buffer) = buffer {
+        // SAFETY: no `GStreamerSourceBuffer` can reach the object any more.
+        unsafe { buffer.run_dispose() };
+    }
+}
 
 impl GStreamerMediaSource {
     pub fn new() -> Self {
-        Self(gstreamer_mse::MediaSource::new())
+        Self {
+            source: gstreamer_mse::MediaSource::new(),
+            buffers: Default::default(),
+            handlers: Default::default(),
+        }
     }
 
     pub fn is_type_supported(mime: &str) -> bool {
@@ -55,17 +79,30 @@ impl GStreamerMediaSource {
     }
 
     pub(crate) fn attach(&self, src: &gstreamer_mse::MseSrc) {
-        self.0.attach(src);
+        self.source.attach(src);
     }
 
-    pub(crate) fn source(&self) -> gstreamer_mse::MediaSource {
-        self.0.clone()
+    /// Must only be called once the pipeline of the attached element has been shut down.
+    pub(crate) fn detach(&self) {
+        for handler in self.handlers.lock().unwrap().drain(..) {
+            self.source.disconnect(handler);
+        }
+        for buffer in self.buffers.lock().unwrap().drain(..) {
+            release_buffer(&buffer);
+        }
+        self.source.detach();
+    }
+
+    pub(crate) fn buffered(&self) -> Vec<Range<f64>> {
+        media_source_ranges(&self.source)
     }
 }
 
 impl MediaSource for GStreamerMediaSource {
     fn add_source_buffer(&self, mime: &str) -> Result<Box<dyn SourceBuffer>, MseError> {
-        let buffer = self.0.add_source_buffer(mime).map_err(to_mse_error)?;
+        let buffer = self.source.add_source_buffer(mime).map_err(to_mse_error)?;
+        let buffer = Arc::new(Mutex::new(Some(buffer)));
+        self.buffers.lock().unwrap().push(buffer.clone());
         Ok(Box::new(GStreamerSourceBuffer(buffer)))
     }
 
@@ -74,25 +111,33 @@ impl MediaSource for GStreamerMediaSource {
             .as_any()
             .downcast_ref::<GStreamerSourceBuffer>()
             .ok_or(MseError::NotFound)?;
-        self.0.remove_source_buffer(&buffer.0).map_err(to_mse_error)
+        self.source
+            .remove_source_buffer(&buffer.get()?)
+            .map_err(to_mse_error)?;
+        self.buffers
+            .lock()
+            .unwrap()
+            .retain(|other| !Arc::ptr_eq(other, &buffer.0));
+        release_buffer(&buffer.0);
+        Ok(())
     }
 
     fn set_live_seekable_range(&self, start: f64, end: f64) -> Result<(), MseError> {
-        self.0
+        self.source
             .set_live_seekable_range(to_clock_time(start)?, to_clock_time(end)?)
             .map_err(to_mse_error)
     }
 
     fn clear_live_seekable_range(&self) -> Result<(), MseError> {
-        self.0.clear_live_seekable_range().map_err(to_mse_error)
+        self.source.clear_live_seekable_range().map_err(to_mse_error)
     }
 
     fn duration(&self) -> f64 {
-        to_seconds(self.0.duration(), f64::NAN)
+        to_seconds(self.source.duration(), f64::NAN)
     }
 
     fn set_duration(&self, duration: f64) -> Result<(), MseError> {
-        self.0
+        self.source
             .set_duration(to_clock_time(duration)?)
             .map_err(to_mse_error)
     }
@@ -103,11 +148,11 @@ impl MediaSource for GStreamerMediaSource {
             Some(EndOfStreamError::Network) => MediaSourceEOSError::Network,
             Some(EndOfStreamError::Decode) => MediaSourceEOSError::Decode,
         };
-        self.0.end_of_stream(error).map_err(to_mse_error)
+        self.source.end_of_stream(error).map_err(to_mse_error)
     }
 
     fn ready_state(&self) -> ReadyState {
-        match self.0.ready_state() {
+        match self.source.ready_state() {
             MediaSourceReadyState::Open => ReadyState::Open,
             MediaSourceReadyState::Ended => ReadyState::Ended,
             _ => ReadyState::Closed,
@@ -116,20 +161,18 @@ impl MediaSource for GStreamerMediaSource {
 
     fn on_source_open(&self, callback: MseCallback) {
         let callback = Mutex::new(callback);
-        self.0
+        let handler = self
+            .source
             .connect_on_source_open(move |_| callback.lock().unwrap()());
+        self.handlers.lock().unwrap().push(handler);
     }
 
     fn on_source_ended(&self, callback: MseCallback) {
         let callback = Mutex::new(callback);
-        self.0
+        let handler = self
+            .source
             .connect_on_source_ended(move |_| callback.lock().unwrap()());
-    }
-
-    fn on_source_close(&self, callback: MseCallback) {
-        let callback = Mutex::new(callback);
-        self.0
-            .connect_on_source_close(move |_| callback.lock().unwrap()());
+        self.handlers.lock().unwrap().push(handler);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -138,17 +181,21 @@ impl MediaSource for GStreamerMediaSource {
 }
 
 #[derive(MallocSizeOf)]
-pub struct GStreamerSourceBuffer(
-    #[ignore_malloc_size_of = "External Type"] gstreamer_mse::SourceBuffer,
-);
+pub struct GStreamerSourceBuffer(#[ignore_malloc_size_of = "External Type"] SharedBuffer);
+
+impl GStreamerSourceBuffer {
+    fn get(&self) -> Result<gstreamer_mse::SourceBuffer, MseError> {
+        self.0.lock().unwrap().clone().ok_or(MseError::InvalidState)
+    }
+}
 
 impl SourceBuffer for GStreamerSourceBuffer {
     fn buffered(&self) -> Vec<Range<f64>> {
-        source_buffer_ranges(&self.0)
+        self.get().map_or_else(|_| Vec::new(), |buffer| source_buffer_ranges(&buffer))
     }
     fn append_mode(&self) -> AppendMode {
-        match self.0.append_mode() {
-            SourceBufferAppendMode::Sequence => AppendMode::Sequence,
+        match self.get().map(|buffer| buffer.append_mode()) {
+            Ok(SourceBufferAppendMode::Sequence) => AppendMode::Sequence,
             _ => AppendMode::Segments,
         }
     }
@@ -158,21 +205,21 @@ impl SourceBuffer for GStreamerSourceBuffer {
             AppendMode::Segments => SourceBufferAppendMode::Segments,
             AppendMode::Sequence => SourceBufferAppendMode::Sequence,
         };
-        self.0.set_append_mode(mode).map_err(to_mse_error)
+        self.get()?.set_append_mode(mode).map_err(to_mse_error)
     }
 
     fn timestamp_offset(&self) -> f64 {
-        to_seconds(self.0.timestamp_offset(), 0.)
+        to_seconds(self.get().ok().and_then(|buffer| buffer.timestamp_offset()), 0.)
     }
 
     fn set_timestamp_offset(&self, offset: f64) -> Result<(), MseError> {
-        self.0
+        self.get()?
             .set_timestamp_offset(to_clock_time(offset)?)
             .map_err(to_mse_error)
     }
 
     fn append_window_start(&self) -> f64 {
-        to_seconds(self.0.append_window_start(), 0.)
+        to_seconds(self.get().ok().and_then(|buffer| buffer.append_window_start()), 0.)
     }
 
     fn set_append_window_start(&self, start: f64) -> Result<(), MseError> {
@@ -181,23 +228,23 @@ impl SourceBuffer for GStreamerSourceBuffer {
         if start == self.append_window_start() {
             return Ok(());
         }
-        self.0
+        self.get()?
             .set_append_window_start(to_clock_time(start)?)
             .map_err(to_mse_error)
     }
 
     fn append_window_end(&self) -> f64 {
-        to_seconds(self.0.append_window_end(), f64::INFINITY)
+        to_seconds(self.get().ok().and_then(|buffer| buffer.append_window_end()), f64::INFINITY)
     }
 
     fn set_append_window_end(&self, end: f64) -> Result<(), MseError> {
-        self.0
+        self.get()?
             .set_append_window_end(to_clock_time(end)?)
             .map_err(to_mse_error)
     }
 
     fn append_buffer(&self, data: Vec<u8>) -> Result<(), MseError> {
-        self.0
+        self.get()?
             .append_buffer(gstreamer::Buffer::from_mut_slice(data))
             .map_err(to_mse_error)
     }
@@ -209,11 +256,11 @@ impl SourceBuffer for GStreamerSourceBuffer {
     }
 
     fn change_type(&self, mime: &str) -> Result<(), MseError> {
-        self.0.change_content_type(mime).map_err(to_mse_error)
+        self.get()?.change_content_type(mime).map_err(to_mse_error)
     }
 
     fn remove(&self, start: f64, end: f64) -> Result<(), MseError> {
-        self.0
+        self.get()?
             .remove(to_clock_time(start)?, to_clock_time(end)?)
             .map_err(to_mse_error)
     }
@@ -222,19 +269,22 @@ impl SourceBuffer for GStreamerSourceBuffer {
         // The append task of GstSourceBuffer also emits `on-update` and `on-update-end` each
         // time it wakes up without pending data, so only report the end of an append once its
         // `on-update-start` has been seen. Signals are emitted in order from a single task.
+        let Ok(buffer) = self.get() else {
+            return;
+        };
         let state = Arc::new(Mutex::new((false, callback)));
         let started = state.clone();
-        self.0.connect_on_update_start(move |_| {
+        buffer.connect_on_update_start(move |_| {
             started.lock().unwrap().0 = true;
         });
         let errored = state.clone();
-        self.0.connect_on_error(move |_| {
+        buffer.connect_on_error(move |_| {
             let (appending, callback) = &mut *errored.lock().unwrap();
             if std::mem::take(appending) {
                 callback(false);
             }
         });
-        self.0.connect_on_update_end(move |_| {
+        buffer.connect_on_update_end(move |_| {
             let (appending, callback) = &mut *state.lock().unwrap();
             if std::mem::take(appending) {
                 callback(true);
@@ -270,7 +320,7 @@ fn source_buffer_ranges(buffer: &gstreamer_mse::SourceBuffer) -> Vec<Range<f64>>
     }
 }
 
-pub(crate) fn media_source_ranges(source: &gstreamer_mse::MediaSource) -> Vec<Range<f64>> {
+fn media_source_ranges(source: &gstreamer_mse::MediaSource) -> Vec<Range<f64>> {
     let active = source.active_source_buffers();
     let mut buffers = (0..active.length()).filter_map(|index| active.index(index));
     let Some(first) = buffers.next() else {

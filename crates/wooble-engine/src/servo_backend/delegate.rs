@@ -15,6 +15,82 @@ impl WoobleWebViewDelegate {
         self.state.borrow().webview_to_tab.get(&webview.id()).copied()
     }
 
+    /// Apply the `.wbl` tab-open rules to the document the main frame is about to load. Done here
+    /// because redirects and form submissions pass through it too, and only the document request
+    /// tells the main frame apart from iframes.
+    fn apply_page_rules(&self, webview: &WebView, url: &str, host: &str, page_host: &str) {
+        let Some(tab_id) = self.tab_id_for(webview) else { return };
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
+        let mut js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
+        // A new site starts from its own JavaScript setting, not from the one of the page before it.
+        let new_site = !page_host.is_empty() && host != page_host;
+        if new_site {
+            js_enabled = true;
+        }
+        let content = state.tab_content.entry(tab_id).or_default();
+        let mut user_agent = content.user_agent.clone();
+        let mut injections = None;
+        if let Some(filter) = &state.tab_open_filter {
+            user_agent = None;
+            let injections = injections.insert(Vec::new());
+            for action in filter(&TabSnapshot {
+                id: tab_id,
+                url: url.to_string(),
+                host: host.to_string(),
+                title: String::new(),
+                idle_secs: 0,
+                has_audio: false,
+                pinned: false,
+                js_enabled,
+            }) {
+                match action {
+                    Action::SetJs(enabled) if new_site => js_enabled = enabled,
+                    Action::SetUserAgent(ua) => user_agent = Some(ua),
+                    Action::SetRenderer(mode) => {
+                        state.tab_renderers.insert(tab_id, mode);
+                    }
+                    Action::InjectCss(css) => injections.push(PageInjection::Css(css)),
+                    Action::InjectJs(js) => injections.push(PageInjection::JavaScript(js)),
+                    _ => {}
+                }
+            }
+        }
+        let injections = injections.unwrap_or_else(|| content.injections.clone());
+        if content.host != host
+            || content.js_enabled != js_enabled
+            || content.user_agent != user_agent
+            || content.injections != injections
+        {
+            content.host = host.to_string();
+            content.user_agent = user_agent;
+            content.injections = injections;
+            content.sync_to_manager(js_enabled, state.cosmetic_filter.as_ref());
+        }
+        webview.set_user_agent(content.user_agent.as_deref());
+        state.tab_js_enabled.insert(tab_id, js_enabled);
+        webview.set_scripting_enabled(js_enabled);
+        state.gate.update_page(webview.id(), |page| {
+            page.hosts = [page_host.to_string(), host.to_string()];
+            page.js_blocked = !js_enabled;
+        });
+    }
+
+    /// After Enter the page may have sent the typed text; ask it instead of guessing, because
+    /// hibernation would lose what is still there.
+    pub(super) fn check_typed_text(&self, tab_id: u64, webview: &WebView) {
+        let state = Rc::clone(&self.state);
+        let webview_id = webview.id();
+        webview.evaluate_javascript(include_str!("../typed_text.js"), move |result| {
+            let mut state = state.borrow_mut();
+            if let Ok(JSValue::Boolean(false)) = result
+                && state.webview_to_tab.get(&webview_id) == Some(&tab_id)
+            {
+                state.events.push(EngineEvent::FormDirtyChanged { tab_id, dirty: false });
+            }
+        });
+    }
+
     pub(super) fn capture_scroll_y(&self, tab_id: u64, webview: &WebView, force: bool) {
         let mut state = self.state.borrow_mut();
         let now = Instant::now();
@@ -177,6 +253,11 @@ impl WebViewDelegate for WoobleWebViewDelegate {
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
         if let Some(opener_id) = self.tab_id_for(&parent) {
             let mut state = self.state.borrow_mut();
+            // Dropping the request tells the page that no window was opened.
+            if !state.activations.entry(opener_id).or_default().allows_new_view() {
+                state.events.push(EngineEvent::AutoActionBlocked { tab_id: opener_id, download: false });
+                return;
+            }
             let background = state
                 .pending_clicks
                 .get(&opener_id)
@@ -211,110 +292,18 @@ impl WebViewDelegate for WoobleWebViewDelegate {
         }
     }
 
-    fn request_navigation(&self, webview: WebView, request: NavigationRequest) {
-        let Some(tab_id) = self.tab_id_for(&webview) else {
-            request.allow();
-            return;
-        };
-        let url_str = request.url.as_str().to_string();
-        if url_str == "about:blank" || is_internal_url(&url_str) {
-            request.allow();
-            return;
-        }
-
-        let mut custom_ua_redirect: Option<(Url, String)> = None;
+    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+        if let Some(tab_id) = self.tab_id_for(&webview)
+            && let Some(url) = entries.get(current)
         {
             let mut state = self.state.borrow_mut();
-            if state
-                .allowed_ua_navigations
-                .get(&tab_id)
-                .is_some_and(|allowed| allowed == &url_str)
-            {
-                state.allowed_ua_navigations.remove(&tab_id);
-                request.allow();
-                return;
-            }
-            if let Some(filter) = state.tab_open_filter.clone() {
-                let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
-                let snapshot = TabSnapshot {
-                    id: tab_id,
-                    url: url_str.clone(),
-                    host: extract_host(&url_str),
-                    title: String::new(),
-                    idle_secs: 0,
-                    has_audio: false,
-                    pinned: false,
-                    js_enabled,
-                };
-                let actions = filter(&snapshot);
-                let mut next_js = js_enabled;
-                let mut next_ua: Option<String> = None;
-                let mut next_injections = Vec::new();
-                for action in actions {
-                    match action {
-                        Action::SetJs(enabled) => next_js = enabled,
-                        Action::SetUserAgent(ua) => next_ua = Some(ua),
-                        Action::SetRenderer(mode) => {
-                            state.tab_renderers.insert(tab_id, mode);
-                        }
-                        Action::InjectCss(css) => next_injections.push(PageInjection::Css(css)),
-                        Action::InjectJs(js) => next_injections.push(PageInjection::JavaScript(js)),
-                        _ => {}
-                    }
-                }
-                state.tab_js_enabled.insert(tab_id, next_js);
-                let cosmetic = state.cosmetic_filter.clone();
-                let content = state.tab_content.entry(tab_id).or_default();
-                content.host = extract_host(&url_str);
-                content.injections = next_injections;
-                content.user_agent = next_ua.clone();
-                content.sync_to_manager(next_js, cosmetic.as_ref());
-                if let Some(ua) = next_ua
-                    && matches!(request.url.scheme(), "http" | "https")
-                {
-                    state.allowed_ua_navigations.insert(tab_id, url_str);
-                    custom_ua_redirect = Some((request.url.clone(), ua));
-                }
-            }
-        }
-
-        if let Some((target_url, ua)) = custom_ua_redirect {
-            request.deny();
-            load_url_with_user_agent(&webview, target_url, Some(&ua));
-        } else {
-            request.allow();
-        }
-    }
-
-    fn notify_url_changed(&self, webview: WebView, url: Url) {
-        if let Some(tab_id) = self.tab_id_for(&webview) {
-            let pending = {
-                let mut state = self.state.borrow_mut();
-                if url.as_str() == "about:blank" {
-                    if let Some((target_url, ua)) = state.pending_initial_loads.remove(&tab_id) {
-                        let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
-                        let cosmetic = state.cosmetic_filter.clone();
-                        if let Some(content) = state.tab_content.get_mut(&tab_id) {
-                            content.sync_to_manager(js_enabled, cosmetic.as_ref());
-                        }
-                        state
-                            .allowed_ua_navigations
-                            .insert(tab_id, target_url.as_str().to_string());
-                        Some((target_url, ua))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((target_url, ua)) = pending {
-                load_url_with_user_agent(&webview, target_url, Some(&ua));
-                return;
-            }
-            self.state.borrow_mut().events.push(EngineEvent::UrlChanged {
+            let previous = state.history_positions.insert(tab_id, current);
+            let host = extract_host(url.as_str());
+            state.gate.update_page(webview.id(), |page| page.hosts = [host.clone(), host]);
+            state.events.push(EngineEvent::UrlChanged {
                 tab_id,
                 url: url.to_string(),
+                replaced: previous.is_none_or(|previous| previous == current),
             });
         }
     }
@@ -333,9 +322,6 @@ impl WebViewDelegate for WoobleWebViewDelegate {
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         if let Some(tab_id) = self.tab_id_for(&webview) {
-            if self.state.borrow().pending_initial_loads.contains_key(&tab_id) {
-                return;
-            }
             let loading = !matches!(status, LoadStatus::Complete | LoadStatus::Stopped);
             let mut state = self.state.borrow_mut();
             state.logs.entry(tab_id).or_default().push("Load", &format!("{status:?}"));
@@ -343,6 +329,15 @@ impl WebViewDelegate for WoobleWebViewDelegate {
             if status == LoadStatus::Started {
                 state.scroll_positions.remove(&tab_id);
                 state.events.push(EngineEvent::FormDirtyChanged { tab_id, dirty: false });
+            }
+            if status == LoadStatus::Complete {
+                if !servo::take_broken_document(webview.id()) {
+                    state.reloaded_after_break.remove(&tab_id);
+                } else if state.reloaded_after_break.insert(tab_id) {
+                    drop(state);
+                    webview.reload();
+                    return;
+                }
             }
             if status == LoadStatus::Complete
                 && let Some(url) = webview.url()
@@ -478,73 +473,13 @@ impl WebViewDelegate for WoobleWebViewDelegate {
     }
 
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
-        let url_str = load.request.url.as_str().to_string();
-        let host = extract_host(&url_str);
-        let path = extract_path(&url_str);
-        let resource_type = format!("{:?}", load.request.destination).to_lowercase();
-
-        let page_host = webview
-            .url()
-            .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-            .unwrap_or_default();
-        let is_third_party = !load.request.is_for_main_frame
-            && !page_host.is_empty()
-            && !host.is_empty()
-            && host != page_host
-            && !host.ends_with(&format!(".{page_host}"));
-
-        let req_info = RequestInfo {
-            url: url_str.clone(),
-            host: host.clone(),
-            path,
-            resource_type: resource_type.clone(),
-            is_third_party,
-        };
-
-        let (js_enabled, filter) = {
-            let state = self.state.borrow();
-            let js_on = state
-                .webview_to_tab
-                .get(&webview.id())
-                .and_then(|tid| state.tab_js_enabled.get(tid).copied())
-                .unwrap_or(true);
-            (js_on, state.request_filter.clone())
-        };
-
-        // Per-tab JS toggle blocks external script sub-resources immediately.
-        let decision = if !js_enabled && resource_type.contains("script") {
-            RuleDecision::Block
-        } else if let Some(filter_fn) = filter {
-            filter_fn(&req_info)
-        } else {
-            RuleDecision::Allow
-        };
-
-        // The dummy player never sends metadata or an error, so letting these
-        // requests through with that backend can leave the page loading forever.
-        let unsupported_media = !cfg!(feature = "media-gstreamer")
-            && !load.request.is_for_main_frame
-            && matches!(resource_type.as_str(), "video" | "audio");
-
-        if let Some(id) = self.tab_id_for(&webview) {
-            let action = match &decision {
-                RuleDecision::Block if !js_enabled && resource_type.contains("script") => "JS disabled",
-                RuleDecision::Block => "Shield blocked",
-                _ if unsupported_media => "Media cancelled (no backend)",
-                RuleDecision::Redirect(_) => "Redirect rule",
-                _ => "Request",
-            };
-            // Never include credentials, query parameters or fragments.
-            let url = &load.request.url;
-            let target = if matches!(url.scheme(), "http" | "https") {
-                format!("{}{}", url.origin().ascii_serialization(), url.path())
-            } else {
-                format!("{}:", url.scheme())
-            };
-            self.state.borrow_mut().logs.entry(id).or_default().push(action, &format!(
-                "{} {} {}", load.request.method, resource_type, target
-            ));
-        }
+        let gate = self.state.borrow().gate.clone();
+        let checked = gate.check(webview.id(), &load.request);
+        let decision = checked.decision.clone();
+        let unsupported_media = checked.unsupported_media;
+        let url_str = checked.info.url.clone();
+        let host = checked.info.host.clone();
+        self.state.borrow_mut().observe_request(webview.id(), checked);
 
         if matches!(decision, RuleDecision::Block) {
             if let Ok(parsed) = Url::parse(&url_str) {
@@ -568,40 +503,30 @@ impl WebViewDelegate for WoobleWebViewDelegate {
             && load.request.method.as_str() == "GET"
             && let Some(filename) = is_likely_download_url(&url_str)
             && let Some(tab_id) = self.tab_id_for(&webview)
+            && !self.state.borrow_mut().not_downloads.remove(&url_str)
             && let Ok(parsed) = Url::parse(&url_str)
         {
+            let referer = load.request.referrer_url.as_ref().map(ToString::to_string);
             load.intercept(WebResourceResponse::new(parsed)).cancel();
-            let user_agent = self
-                .state
-                .borrow()
-                .tab_content
-                .get(&tab_id)
-                .and_then(|c| c.user_agent.clone());
-            let referer = webview.url().map(|u| u.to_string());
-            self.state
-                .borrow_mut()
-                .events
-                .push(EngineEvent::DownloadRequested {
+            let mut state = self.state.borrow_mut();
+            let event = if state.activations.entry(tab_id).or_default().allows_download() {
+                EngineEvent::DownloadRequested {
                     tab_id,
                     url: url_str.clone(),
                     suggested_filename: Some(filename),
                     headers: DownloadHeaders {
                         cookie: None,
-                        user_agent,
+                        user_agent: state.tab_content.get(&tab_id).and_then(|c| c.user_agent.clone()),
                         referer,
                     },
-                });
+                }
+            } else {
+                EngineEvent::AutoActionBlocked { tab_id, download: true }
+            };
+            state.events.push(event);
+        } else if load.request.is_for_main_frame {
+            let page_host = webview.url().map(|url| extract_host(url.as_str())).unwrap_or_default();
+            self.apply_page_rules(&webview, &url_str, &host, &page_host);
         }
-
-        self.state
-            .borrow_mut()
-            .events
-            .push(EngineEvent::NetworkObserved {
-                url: url_str,
-                host,
-                resource_type,
-                is_third_party,
-                decision,
-            });
     }
 }

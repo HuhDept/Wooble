@@ -12,14 +12,15 @@ use wooble_core::BrowserCore;
 use wooble_types::{Action, LangDiagnostic, ScriptEngine, TopbarStyle};
 
 use crate::presets::PRESETS;
-use crate::theme::{UiPalette, with_alpha};
+use crate::icons::{self, Icon};
+use crate::tabs::paint_favicon;
+use crate::theme::{UiPalette, semibold, text_line, with_alpha};
 
 #[derive(Clone)]
 enum PaletteItemAction {
     ActivateTab(u64),
     BrowserAction(Action),
     SwapSplit,
-    RunShieldProbe,
     SwitchWorkspace(usize),
     NavigateQuery(String),
     ImportBookmarks,
@@ -34,6 +35,8 @@ enum PaletteItemAction {
 }
 
 struct PaletteEntry {
+    section: &'static str,
+    icon: Icon,
     title: String,
     subtitle: String,
     badge: String,
@@ -59,10 +62,15 @@ pub fn render_command_palette(
     let (history, pending) = core.history_matches(query);
     for entry in history {
         if !entries.iter().any(|item| item.subtitle == entry.url) {
-            entries.insert(entries.len().saturating_sub(1), PaletteEntry {
+            // Before the search row, unless that row comes first.
+            let last_is_search = entries.len() > 1 && entries.last().is_some_and(|last| last.section == "Поиск");
+            let at = entries.len() - usize::from(last_is_search);
+            entries.insert(at, PaletteEntry {
+                section: "История и закладки",
+                icon: if entry.bookmarked { Icon::Star } else { Icon::Clock },
                 title: entry.title.clone(),
                 subtitle: entry.url.clone(),
-                badge: if entry.bookmarked { "BOOKMARK" } else { "HISTORY" }.into(),
+                badge: String::new(),
                 action: PaletteItemAction::NavigateQuery(entry.url.clone()),
             });
         }
@@ -76,10 +84,13 @@ pub fn render_command_palette(
         *selected_idx = entries.len() - 1;
     }
 
+    let mut moved = false;
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) && !entries.is_empty() {
+        moved = true;
         *selected_idx = (*selected_idx + 1) % entries.len();
     }
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) && !entries.is_empty() {
+        moved = true;
         *selected_idx = (*selected_idx + entries.len() - 1) % entries.len();
     }
 
@@ -88,28 +99,26 @@ pub fn render_command_palette(
 
     let modal_frame = Frame::NONE
         .fill(palette.surface)
-        .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(palette.corner_radius())
-        .inner_margin(Margin::same(14));
+        .corner_radius(palette.pill_radius())
+        .inner_margin(Margin::same(8));
 
     let modal_resp = Modal::new(Id::unique("wooble_command_palette"))
         .backdrop_color(Color32::from_black_alpha(135))
         .frame(modal_frame)
         .show(ctx, |ui| {
-            ui.set_width(540.0);
+            ui.set_width(620.0_f32.min(ctx.content_rect().width() - 48.0));
+            ui.spacing_mut().item_spacing.y = 0.0;
 
             Frame::NONE
-                .fill(palette.bg_deep)
-                .stroke(Stroke::new(1.2, palette.accent))
-                .corner_radius(palette.small_radius())
-                .inner_margin(Margin::symmetric(10, 7))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     let edit = ui.add_sized(
-                        Vec2::new(ui.available_width(), 22.0),
+                        Vec2::new(ui.available_width(), 26.0),
                         TextEdit::singleline(query)
                             .id(Id::unique("wooble_palette_input"))
                             .frame(Frame::NONE)
-                            .hint_text("Type a command, switch/wake a tab, or enter a URL..."),
+                            .font(egui::FontId::proportional(palette.font_size + 3.0))
+                            .hint_text("Адрес, вкладка или команда"),
                     );
                     if *just_opened {
                         edit.request_focus();
@@ -121,99 +130,35 @@ pub fn render_command_palette(
                     }
                 });
 
-            ui.add_space(10.0);
-
+            ui.separator();
             ScrollArea::vertical()
-                .max_height(320.0)
+                .max_height(440.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
+                    let mut section = "";
                     for (idx, entry) in entries.iter().enumerate() {
-                        let is_selected = idx == *selected_idx;
-                        let fill = if is_selected {
-                            palette.surface_active
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let stroke = if is_selected {
-                            Stroke::new(1.0, with_alpha(palette.accent, 170))
-                        } else {
-                            Stroke::NONE
-                        };
-
-                        let row = Frame::NONE
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(palette.small_radius())
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&entry.title)
-                                                .strong()
-                                                .color(palette.fg),
-                                        );
-                                        if !entry.subtitle.is_empty() {
-                                            ui.label(
-                                                RichText::new(&entry.subtitle)
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(palette.muted),
-                                            );
-                                        }
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        Frame::NONE
-                                            .fill(if is_selected {
-                                                palette.accent_soft
-                                            } else {
-                                                palette.bg_deep
-                                            })
-                                            .corner_radius(palette.small_radius())
-                                            .inner_margin(Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&entry.badge)
-                                                        .monospace()
-                                                        .size(10.0)
-                                                        .strong()
-                                                        .color(if is_selected {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.muted
-                                                        }),
-                                                );
-                                            });
-                                    });
-                                });
-                            })
-                            .response;
-
-                        let click = ui.interact(
-                            row.rect,
-                            ui.scope_id().with(("palette_row", idx)),
-                            egui::Sense::click(),
-                        );
-                        if click.hovered() {
+                        if entry.section != section {
+                            section = entry.section;
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new(section).font(semibold(ui.ctx(), palette.font_size - 1.5)).color(palette.muted));
+                            });
+                            ui.add_space(4.0);
+                        }
+                        let response = palette_row(ui, core, entry, idx == *selected_idx, palette);
+                        // A resting pointer must not take the selection back from the arrow keys.
+                        if response.hovered() && ui.input(|i| i.pointer.is_moving()) {
                             *selected_idx = idx;
                         }
-                        if click.clicked() {
+                        if moved && idx == *selected_idx {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
                             chosen = Some(entry.action.clone());
                         }
-                        ui.add_space(2.0);
                     }
                 });
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Up/Down Navigate   Enter Run   Esc Close")
-                        .monospace()
-                        .size(10.5)
-                        .color(palette.muted),
-                );
-            });
         });
 
     if enter_pressed && chosen.is_none() && let Some(entry) = entries.get(*selected_idx) {
@@ -234,12 +179,48 @@ pub fn render_command_palette(
     }
 }
 
+fn palette_row(
+    ui: &mut Ui,
+    core: &BrowserCore,
+    entry: &PaletteEntry,
+    selected: bool,
+    palette: &UiPalette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if selected {
+        ui.painter().rect_filled(rect, palette.small_radius(), palette.surface_active);
+    }
+    let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 21.0, rect.center().y), Vec2::splat(17.0));
+    let tab = match entry.action {
+        PaletteItemAction::ActivateTab(id) => core.tab(id),
+        _ => None,
+    };
+    match tab {
+        Some(tab) => paint_favicon(ui, icon, tab, tab.state.is_hibernated()),
+        None => icons::paint(ui.painter(), entry.icon, icon.center(), 17.0, palette.muted),
+    }
+    let mut area = egui::Rect::from_min_max(egui::pos2(rect.left() + 40.0, rect.top()), rect.right_bottom() - Vec2::new(12.0, 0.0));
+    let small = egui::FontId::proportional((palette.font_size - 1.5).max(10.5));
+    area.max.x -= text_line(ui.painter(), area, Align::Max, &entry.badge, small.clone(), palette.muted) + 12.0;
+    let font = egui::FontId::proportional(palette.font_size);
+    area.min.x += text_line(ui.painter(), area, Align::Min, &entry.title, font, palette.fg) + 10.0;
+    text_line(ui.painter(), area, Align::Min, &entry.subtitle, small, palette.muted);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, &entry.title)
+    });
+    response
+}
+
 fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
     let q = query.trim().to_lowercase();
     let mut items = Vec::new();
 
-    // 1. Open & hibernated tabs across all workspaces
-    for tab in &core.tabs {
+    // 1. Open & hibernated tabs across all workspaces; private ones only inside the private workspace
+    let in_private = core.is_workspace_private(core.active_workspace);
+    for tab in core.tabs.iter().filter(|tab| in_private || !core.is_tab_private(tab.id)) {
         let ws_name = core
             .workspaces
             .get(tab.workspace_id)
@@ -248,13 +229,15 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
         let hay = format!("{} {} {}", tab.title, tab.url, ws_name).to_lowercase();
         if q.is_empty() || hay.contains(&q) {
             let badge = if tab.state.is_hibernated() {
-                format!("{ws_name} · zzz")
+                format!("{ws_name}, спит")
             } else if core.active_tab_id == Some(tab.id) {
-                format!("{ws_name} · ACTIVE")
+                format!("{ws_name}, открыта")
             } else {
                 ws_name.to_string()
             };
             items.push(PaletteEntry {
+                section: "Вкладки",
+                icon: Icon::Globe,
                 title: tab.title.clone(),
                 subtitle: tab.url.clone(),
                 badge,
@@ -264,55 +247,63 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
     }
 
     // 2. Built-in browser commands
-    let commands: &[(&str, &str, &str, PaletteItemAction)] = &[
-        ("New Tab", "Open a fresh tab in current workspace", "Ctrl+T", PaletteItemAction::BrowserAction(Action::NewTab)),
-        ("Reopen Closed Tab", "Restore the most recently closed tab", "Ctrl+Shift+T", PaletteItemAction::BrowserAction(Action::ReopenClosedTab)),
-        ("Browsing History", "Search and manage visited pages (zero-RAM wooble://history)", "Ctrl+H", PaletteItemAction::BrowserAction(Action::OpenHistory)),
-        ("Bookmarks Manager", "Manage bookmark folders, tags & Chrome import (wooble://bookmarks)", "Ctrl+Shift+O", PaletteItemAction::BrowserAction(Action::OpenBookmarks)),
-        ("Toggle Reader Mode", "Clean distraction-free reading view on current article", "Alt+R", PaletteItemAction::BrowserAction(Action::ToggleReaderMode)),
-        ("Import from Chrome / Edge / Brave…", "Select a Chromium profile folder to import bookmarks & history", "IMPORT", PaletteItemAction::ImportFromChromium),
-        ("Set Wooble as Default Browser", "Register Wooble in Windows (HKCU, no admin) & open Default Apps", "WINDOWS", PaletteItemAction::RegisterDefaultBrowser),
-        ("Task Manager & Memory", "Inspect live Servo memory breakdown & manage tabs", "Shift+Esc", PaletteItemAction::BrowserAction(Action::ToggleTaskManager)),
-        ("Trigger Servo GC & Trim OS RAM", "Force SpiderMonkey GC, purge caches & reclaim resident OS pages", "RAM", PaletteItemAction::TrimMemory),
-        ("Update Adblock Lists", "Download EasyList, EasyPrivacy & Peter Lowe (domain + cosmetic rules)", "SHIELD", PaletteItemAction::UpdateFilterLists),
-        ("Hibernate Other Tabs", "Destroy engine views for all background unpinned tabs", "Ctrl+Shift+H", PaletteItemAction::BrowserAction(Action::HibernateOthers)),
-        ("Hibernate Current Tab", "Put current tab to sleep and switch away", "SLEEP", PaletteItemAction::BrowserAction(Action::HibernateCurrent)),
-        ("Toggle Split View", "Show two tabs side-by-side", "Alt+S", PaletteItemAction::BrowserAction(Action::ToggleSplitView)),
-        ("Swap Split Panes", "Exchange primary and split tabs", "SPLIT", PaletteItemAction::SwapSplit),
-        ("Toggle Live .wbl Editor", "Edit theme, memory policy, rules, and bindings live", "Ctrl+E", PaletteItemAction::BrowserAction(Action::ToggleConfigEditor)),
-        ("Run Shield Tracker Probe", "Test .wbl network rules against sample trackers & assets", "SHIELD", PaletteItemAction::RunShieldProbe),
-        ("Toggle Zen Mode", "Hide all chrome for distraction-free reading", "Ctrl+Shift+Z", PaletteItemAction::BrowserAction(Action::ToggleZenMode)),
-        ("Toggle Sidebar", "Show or hide vertical tab sidebar", "Ctrl+B", PaletteItemAction::BrowserAction(Action::ToggleSidebar)),
-        ("Close Current Tab", "Close active tab and free its engine view", "Ctrl+W", PaletteItemAction::BrowserAction(Action::CloseTab)),
-        ("Switch Workspace: Main", "Focus Main workspace tabs", "WS 1", PaletteItemAction::SwitchWorkspace(0)),
-        ("Switch Workspace: Dev", "Focus Dev workspace tabs", "WS 2", PaletteItemAction::SwitchWorkspace(1)),
-        ("Switch Workspace: Media", "Focus Media workspace tabs", "WS 3", PaletteItemAction::SwitchWorkspace(2)),
-        ("Import Bookmarks", "Open a JSON or Netscape HTML bookmark file", "BOOKMARK", PaletteItemAction::ImportBookmarks),
-        ("Open Private Workspace", "Isolated private workspace inside this window", "PRIVATE", PaletteItemAction::OpenPrivateWorkspace),
-        ("Close & Clear Private Workspace", "Erase isolated private tabs, cookies, and storage", "PRIVATE", PaletteItemAction::ClosePrivateWorkspace),
-        ("New Private Window", "Browse with a temporary profile in a separate window", "PRIVATE", PaletteItemAction::OpenPrivateWindow),
-        ("Export Bookmarks as JSON", "Save bookmarks with folders and tags", "BOOKMARK", PaletteItemAction::ExportBookmarks("json")),
-        ("Export Bookmarks as HTML", "Save a Netscape bookmark file", "BOOKMARK", PaletteItemAction::ExportBookmarks("html")),
+    // Title, English words that also find it, shortcut.
+    let commands: &[(&str, &str, &str, Icon, PaletteItemAction)] = &[
+        ("Новая вкладка", "New Tab Open a fresh tab in current workspace", "Ctrl+T", Icon::Plus, PaletteItemAction::BrowserAction(Action::NewTab)),
+        ("Вернуть закрытую вкладку", "Reopen Closed Tab Restore the most recently closed tab", "Ctrl+Shift+T", Icon::Reload, PaletteItemAction::BrowserAction(Action::ReopenClosedTab)),
+        ("История", "Browsing History Search and manage visited pages (zero-RAM wooble://history)", "Ctrl+H", Icon::Clock, PaletteItemAction::BrowserAction(Action::OpenHistory)),
+        ("Удалить cookies и данные сайтов…", "Clear Site Data Opens the history page, which has the button", "", Icon::Clock, PaletteItemAction::BrowserAction(Action::OpenHistory)),
+        ("Закладки", "Bookmarks Manager Manage bookmark folders, tags & Chrome import (wooble://bookmarks)", "Ctrl+Shift+O", Icon::Star, PaletteItemAction::BrowserAction(Action::OpenBookmarks)),
+        ("Режим чтения", "Toggle Reader Mode Clean distraction-free reading view on current article", "Alt+R", Icon::Reader, PaletteItemAction::BrowserAction(Action::ToggleReaderMode)),
+        ("Импорт из Chrome, Edge, Brave…", "Import from Chrome / Edge / Brave… Select a Chromium profile folder to import bookmarks & history", "", Icon::Download, PaletteItemAction::ImportFromChromium),
+        ("Сделать Wooble браузером по умолчанию", "Set Wooble as Default Browser Register Wooble in Windows (HKCU, no admin) & open Default Apps", "", Icon::Globe, PaletteItemAction::RegisterDefaultBrowser),
+        ("Память и вкладки", "Task Manager & Memory Inspect live Servo memory breakdown & manage tabs", "Shift+Esc", Icon::Memory, PaletteItemAction::BrowserAction(Action::ToggleTaskManager)),
+        ("Освободить память", "Trigger Servo GC & Trim OS RAM Force SpiderMonkey GC, purge caches & reclaim resident OS pages", "", Icon::Memory, PaletteItemAction::TrimMemory),
+        ("Обновить списки блокировки", "Update Adblock Lists Download EasyList, EasyPrivacy & Peter Lowe (domain + cosmetic rules)", "", Icon::Shield, PaletteItemAction::UpdateFilterLists),
+        ("Усыпить остальные вкладки", "Hibernate Other Tabs Destroy engine views for all background unpinned tabs", "Ctrl+Shift+H", Icon::Moon, PaletteItemAction::BrowserAction(Action::HibernateOthers)),
+        ("Усыпить текущую вкладку", "Hibernate Current Tab Put current tab to sleep and switch away", "", Icon::Moon, PaletteItemAction::BrowserAction(Action::HibernateCurrent)),
+        ("Split View: две вкладки рядом", "Toggle Split View Show two tabs side-by-side", "Alt+S", Icon::Split, PaletteItemAction::BrowserAction(Action::ToggleSplitView)),
+        ("Поменять половины Split View", "Swap Split Panes Exchange primary and split tabs", "", Icon::Split, PaletteItemAction::SwapSplit),
+        ("Редактор .wbl", "Toggle Live .wbl Editor Edit theme, memory policy, rules, and bindings live", "Ctrl+E", Icon::Code, PaletteItemAction::BrowserAction(Action::ToggleConfigEditor)),
+        ("Дзен-режим", "Toggle Zen Mode Hide all chrome for distraction-free reading", "Ctrl+Shift+Z", Icon::Reader, PaletteItemAction::BrowserAction(Action::ToggleZenMode)),
+        ("Боковая панель", "Toggle Sidebar Show or hide vertical tab sidebar", "Ctrl+B", Icon::Sidebar, PaletteItemAction::BrowserAction(Action::ToggleSidebar)),
+        ("Закрыть вкладку", "Close Current Tab Close active tab and free its engine view", "Ctrl+W", Icon::Close, PaletteItemAction::BrowserAction(Action::CloseTab)),
+        ("Пространство Main", "Switch Workspace: Main Focus Main workspace tabs", "", Icon::Globe, PaletteItemAction::SwitchWorkspace(0)),
+        ("Пространство Dev", "Switch Workspace: Dev Focus Dev workspace tabs", "", Icon::Globe, PaletteItemAction::SwitchWorkspace(1)),
+        ("Пространство Media", "Switch Workspace: Media Focus Media workspace tabs", "", Icon::Globe, PaletteItemAction::SwitchWorkspace(2)),
+        ("Импорт закладок из файла…", "Import Bookmarks Open a JSON or Netscape HTML bookmark file", "", Icon::Star, PaletteItemAction::ImportBookmarks),
+        ("Открыть приватное пространство", "Open Private Workspace Isolated private workspace inside this window", "", Icon::Lock, PaletteItemAction::OpenPrivateWorkspace),
+        ("Закрыть и стереть приватное пространство", "Close & Clear Private Workspace Erase isolated private tabs, cookies, and storage", "", Icon::Lock, PaletteItemAction::ClosePrivateWorkspace),
+        ("Новое приватное окно", "New Private Window Browse with a temporary profile in a separate window", "", Icon::Lock, PaletteItemAction::OpenPrivateWindow),
+        ("Экспорт закладок в JSON", "Export Bookmarks as JSON Save bookmarks with folders and tags", "", Icon::Star, PaletteItemAction::ExportBookmarks("json")),
+        ("Экспорт закладок в HTML", "Export Bookmarks as HTML Save a Netscape bookmark file", "", Icon::Star, PaletteItemAction::ExportBookmarks("html")),
     ];
 
-    for (title, sub, badge, act) in commands {
-        let hay = format!("{title} {sub} {badge}").to_lowercase();
+    let mut names_command = false;
+    for (title, english, badge, icon, act) in commands {
+        names_command |= [title, english].iter().any(|name| name.to_lowercase().starts_with(&q));
+        let hay = format!("{title} {english} {badge}").to_lowercase();
         if q.is_empty() || hay.contains(&q) {
             items.push(PaletteEntry {
+                section: "Команды",
+                icon: *icon,
                 title: (*title).to_string(),
-                subtitle: (*sub).to_string(),
+                subtitle: String::new(),
                 badge: (*badge).to_string(),
                 action: act.clone(),
             });
         }
     }
 
-    // 3. Direct URL / search fallback when user typed a query
+    // 3. Direct URL / search. Enter runs the first row, so a command goes first only when the query
+    // starts its name: "cookies" is a search, not "close the private workspace".
     if !q.is_empty() {
-        items.push(PaletteEntry {
-            title: format!("Open / Search \"{query}\""),
-            subtitle: "Navigate active tab or run search".to_string(),
-            badge: "GO".to_string(),
+        items.insert(if names_command { items.len() } else { 0 }, PaletteEntry {
+            section: "Поиск",
+            icon: Icon::Search,
+            title: format!("Открыть или искать «{}»", query.trim()),
+            subtitle: String::new(),
+            badge: String::new(),
             action: PaletteItemAction::NavigateQuery(query.trim().to_string()),
         });
     }
@@ -329,16 +320,13 @@ fn execute_palette_action(
         PaletteItemAction::ActivateTab(id) => core.activate_tab(id),
         PaletteItemAction::BrowserAction(act) => core.apply_action(act, script),
         PaletteItemAction::SwapSplit => core.swap_split_tabs(),
-        PaletteItemAction::RunShieldProbe => {
-            core.simulate_tracker_probe(script);
-        }
         PaletteItemAction::SwitchWorkspace(ws) => core.switch_workspace(ws),
         PaletteItemAction::OpenPrivateWorkspace => {
             core.open_private_workspace(script);
         }
         PaletteItemAction::ClosePrivateWorkspace => {
             if !core.close_private_workspace() {
-                core.push_toast("No in-window private workspace is open");
+                core.push_toast("Приватное пространство не открыто");
             }
         }
         PaletteItemAction::OpenPrivateWindow => {
@@ -346,7 +334,7 @@ fn execute_palette_action(
                 std::process::Command::new(exe).arg("--private").spawn()
             });
             if let Err(error) = result {
-                core.push_toast(format!("Could not open private window: {error}"));
+                core.push_toast(format!("Не удалось открыть приватное окно: {error}"));
             }
         }
         PaletteItemAction::TrimMemory => {
@@ -354,7 +342,7 @@ fn execute_palette_action(
             core.trim_memory_now();
             let after = core.ram_monitor.process_ram_mb();
             core.push_toast(format!(
-                "Servo GC triggered & OS RAM trimmed ({before:.1} -> {after:.1} MiB)"
+                "Память освобождена: было {before:.0}, стало {after:.0} МБ"
             ));
         }
         PaletteItemAction::UpdateFilterLists => {
@@ -443,7 +431,7 @@ pub fn render_config_drawer(
             // Header
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Live .wbl Script")
+                    RichText::new("Настройки .wbl")
                         .strong()
                         .size(palette.font_size + 1.0)
                         .color(palette.fg),
@@ -454,7 +442,7 @@ pub fn render_config_drawer(
                             egui::Button::new(RichText::new("x").monospace().color(palette.muted))
                                 .frame(false),
                         )
-                        .on_hover_text("Close Drawer (Ctrl+E)")
+                        .on_hover_text("Закрыть (Ctrl+E)")
                         .clicked()
                     {
                         close_clicked = true;
@@ -469,21 +457,21 @@ pub fn render_config_drawer(
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                 small_stat(
                     ui,
-                    &format!("Bytecode: {} B", script.bytecode_bytes()),
+                    &format!("Байткод: {} Б", script.bytecode_bytes()),
                     palette.accent,
                     palette.accent_soft,
                     palette,
                 );
                 small_stat(
                     ui,
-                    &format!("Rules: {}", script.rule_count()),
+                    &format!("Правил: {}", script.rule_count()),
                     palette.success,
                     palette.success_soft,
                     palette,
                 );
                 small_stat(
                     ui,
-                    &format!("Bindings: {}", script.bindings().len()),
+                    &format!("Клавиш: {}", script.bindings().len()),
                     palette.muted,
                     palette.surface,
                     palette,
@@ -492,7 +480,7 @@ pub fn render_config_drawer(
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new("INSTANT PRESETS")
+                RichText::new("Готовые темы")
                     .monospace()
                     .size(10.0)
                     .strong()
@@ -536,7 +524,7 @@ pub fn render_config_drawer(
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "Script Diagnostics ({})",
+                                "Ошибки ({})",
                                 diagnostics.len()
                             ))
                             .small()
@@ -588,7 +576,7 @@ pub fn render_config_drawer(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Apply")
+                            RichText::new("Применить")
                                 .strong()
                                 .color(palette.accent_fg),
                         )
@@ -603,12 +591,12 @@ pub fn render_config_drawer(
 
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Apply & Save").color(palette.fg))
+                        egui::Button::new(RichText::new("Применить и сохранить").color(palette.fg))
                             .fill(palette.surface)
                             .stroke(Stroke::new(1.0, palette.border))
                             .corner_radius(palette.small_radius()),
                     )
-                    .on_hover_text(format!("Save to {}", config_path.display()))
+                    .on_hover_text(format!("Записать в {}", config_path.display()))
                     .clicked()
                 {
                     save_clicked = true;
@@ -617,7 +605,7 @@ pub fn render_config_drawer(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Revert").color(palette.muted))
+                            egui::Button::new(RichText::new("Вернуть").color(palette.muted))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::new(1.0, palette.border))
                                 .corner_radius(palette.small_radius()),
@@ -641,18 +629,21 @@ pub fn render_config_drawer(
     }
 
     if let Some((preset_name, preset_src)) = chosen_preset {
-        *editor_buf = preset_src.to_string();
-        match script.reload(editor_buf) {
+        let applied = wooble_lang::edit::with_theme(editor_buf, preset_src).and_then(|source| {
+            *editor_buf = source;
+            script.reload(editor_buf)
+        });
+        match applied {
             Ok(()) => {
                 diagnostics.clear();
                 core.sync_request_filter(script);
                 core.sync_script_context(script, Some(config_path));
                 core.enforce_memory_policy(script);
-                core.push_toast(format!("Loaded preset: {preset_name}"));
+                core.push_toast(format!("Загружена тема {preset_name}"));
             }
             Err(errs) => {
                 *diagnostics = errs;
-                core.push_toast(format!("Preset {preset_name} failed to compile"));
+                core.push_toast(format!("Тема {preset_name} не собралась"));
             }
         }
     }
@@ -665,14 +656,14 @@ pub fn render_config_drawer(
                 core.sync_script_context(script, Some(config_path));
                 core.enforce_memory_policy(script);
                 core.push_toast(format!(
-                    "Applied .wbl ({} B bytecode, {} rules)",
+                    "Применено. Байткод: {} Б, правил: {}",
                     script.bytecode_bytes(),
                     script.rule_count()
                 ));
             }
             Err(errs) => {
                 *diagnostics = errs;
-                core.push_toast("Fix .wbl diagnostics before applying");
+                core.push_toast("Сначала исправьте ошибки в .wbl");
             }
         }
     }
@@ -689,16 +680,16 @@ pub fn render_config_drawer(
                         *last_file_mtime = std::fs::metadata(config_path)
                             .and_then(|m| m.modified())
                             .ok();
-                        core.push_toast(format!("Saved & applied {}", config_path.display()));
+                        core.push_toast(format!("Сохранено и применено: {}", config_path.display()));
                     }
                     Err(e) => {
-                        core.push_toast(format!("Applied in memory (save failed: {e})"));
+                        core.push_toast(format!("Применено, но файл не сохранён: {e}"));
                     }
                 }
             }
             Err(errs) => {
                 *diagnostics = errs;
-                core.push_toast("Not saved: .wbl script has syntax errors");
+                core.push_toast("Не сохранено: в .wbl есть ошибки");
             }
         }
     }
@@ -706,7 +697,7 @@ pub fn render_config_drawer(
     if revert_clicked {
         *editor_buf = script.source().to_string();
         diagnostics.clear();
-        core.push_toast("Reverted editor to active .wbl script");
+        core.push_toast("Возвращён действующий .wbl");
     }
 }
 
@@ -772,7 +763,7 @@ pub fn render_chrome_escape_pill(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Zen Mode · Exit (Ctrl+Shift+Z)")
+                                        RichText::new("Выйти из дзен-режима (Ctrl+Shift+Z)")
                                             .small()
                                             .color(palette.accent),
                                     )
@@ -785,7 +776,7 @@ pub fn render_chrome_escape_pill(
                         } else if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("WBL Editor (Ctrl+E)")
+                                    RichText::new("Редактор .wbl (Ctrl+E)")
                                         .small()
                                         .color(palette.accent),
                                 )
@@ -808,4 +799,40 @@ fn small_stat(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, palette: &UiPal
         .show(ui, |ui| {
             ui.label(RichText::new(text).monospace().size(10.0).strong().color(fg));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn palette_finds_commands_in_russian_and_english() {
+        let core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        for query in ["Усыпить тек", "hibernate current"] {
+            let entries = super::build_palette_entries(&core, query);
+            assert_eq!(entries[0].title, "Усыпить текущую вкладку");
+            assert_eq!(entries.last().unwrap().section, "Поиск");
+        }
+    }
+
+    #[test]
+    fn enter_searches_for_words_that_commands_only_mention() {
+        let core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        for query in ["windows", "cookies", "chrome", "storage", "json", "rust", "погода"] {
+            assert_eq!(super::build_palette_entries(&core, query)[0].section, "Поиск", "{query}");
+        }
+    }
+
+    #[test]
+    fn private_tabs_are_listed_only_in_the_private_workspace() {
+        let script = wooble_lang::WoobleRuntime::default_runtime();
+        let mut core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        core.open_tab("https://normal.test/", &script);
+        core.open_private_workspace(&script);
+        core.open_tab("https://secret.test/", &script);
+        let listed = |core: &wooble_core::BrowserCore| {
+            super::build_palette_entries(core, "secret").iter().any(|entry| entry.section == "Вкладки")
+        };
+        assert!(listed(&core));
+        core.switch_workspace(0);
+        assert!(!listed(&core));
+    }
 }

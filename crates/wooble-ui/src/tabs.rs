@@ -4,14 +4,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
-    Vec2,
-};
+use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Ui, Vec2};
 use wooble_core::{BrowserCore, BrowserMetrics, Tab};
 use wooble_types::{ScriptEngine, TabLayout};
 
-use crate::theme::{UiPalette, mix, with_alpha};
+use crate::icons::{self, Icon};
+use crate::theme::{UiPalette, mix, semibold, text_line, with_alpha};
 
 enum TabAction {
     SwitchWorkspace(usize),
@@ -30,9 +28,10 @@ enum TabAction {
     HibernateOthers,
     OpenPrivateWorkspace,
     ClosePrivateWorkspace,
+    ToggleTaskManager,
 }
 
-const PRIVATE_ACCENT: Color32 = Color32::from_rgb(0xa7, 0x77, 0xff);
+pub(crate) const PRIVATE_ACCENT: Color32 = Color32::from_rgb(0xa7, 0x77, 0xff);
 
 pub(crate) struct DraggedTab(pub u64);
 
@@ -65,6 +64,9 @@ pub fn render_tabs(
     apply_tab_actions(core, script, actions);
 }
 
+const ROW_HEIGHT: f32 = 34.0;
+const RAIL_WIDTH: f32 = 48.0;
+
 fn render_vertical_sidebar(
     ui: &mut Ui,
     core: &BrowserCore,
@@ -76,598 +78,471 @@ fn render_vertical_sidebar(
     actions: &mut Vec<TabAction>,
 ) {
     let target_width = configured_width.clamp(176.0, 360.0);
-    let pointer_near_left = ui
-        .ctx()
-        .pointer_hover_pos()
-        .is_some_and(|p| p.x <= target_width + 24.0);
-    let collapsed = autohide && !pointer_near_left;
-
-    let panel_frame = Frame::NONE
-        .fill(palette.bg_deep)
-        .inner_margin(Margin::symmetric(if collapsed { 6 } else { 10 }, 10));
-
-    if collapsed {
-        let resp = egui::Panel::left("wooble_sidebar_collapsed")
-            .resizable(false)
-            .exact_size(48.0)
-            .show_separator_line(false)
-            .frame(panel_frame)
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    // Brand dot
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 7.0, palette.accent);
-                    ui.add_space(8.0);
-
-                    for ws in &core.workspaces {
-                        let selected = ws.id == core.active_workspace;
-                        let workspace_button = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(&ws.badge).strong().color(if selected {
-                                        palette.accent_fg
-                                    } else {
-                                        palette.muted
-                                    }),
-                                )
-                                .min_size(Vec2::splat(28.0))
-                                .fill(if selected {
-                                    palette.accent
-                                } else {
-                                    palette.surface
-                                })
-                                .corner_radius(palette.small_radius()),
-                            )
-                            .on_hover_text(&ws.name);
-                        handle_workspace_button(&workspace_button, ws.id, actions);
-                        ui.add_space(3.0);
-                    }
-
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    for tab in workspace_tabs_ordered(core) {
-                        let is_active = core.active_tab_id == Some(tab.id);
-                        let is_sleep = tab.state.is_hibernated();
-                        let label = if is_sleep { "z" } else { "●" };
-                        let color = if is_active {
-                            palette.accent
-                        } else if is_sleep {
-                            with_alpha(palette.muted, 110)
-                        } else {
-                            palette.fg
-                        };
-                        let tab_button = ui
-                            .add(
-                                egui::Button::new(RichText::new(label).color(color))
-                                    .sense(Sense::click_and_drag())
-                                    .min_size(Vec2::splat(28.0))
-                                    .fill(if is_active {
-                                        palette.accent_soft
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .corner_radius(palette.small_radius()),
-                            )
-                            .on_hover_text(&tab.title);
-                        handle_tab_drag(&tab_button, tab.id, false, actions);
-                        if tab_button.clicked() {
-                            actions.push(TabAction::Activate(tab.id));
-                        }
-                    }
-
-                    ui.add_space(6.0);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("+").strong().color(palette.fg))
-                                .min_size(Vec2::splat(28.0))
-                                .fill(palette.surface)
-                                .corner_radius(palette.small_radius()),
-                        )
-                        .on_hover_text("New Tab (Ctrl+T)")
-                        .clicked()
-                    {
-                        actions.push(TabAction::NewTab);
-                    }
-                });
-            });
-
-        let r = resp.response.rect;
-        ui.painter().line_segment(
-            [r.right_top(), r.right_bottom()],
-            Stroke::new(1.0, palette.border),
-        );
+    // The folded rail opens under the pointer; the open sidebar folds a bit past its own edge.
+    let width_id = egui::Id::unique("wooble_autohide_width");
+    let shown_width = ui.data(|data| data.get_temp::<f32>(width_id)).unwrap_or(RAIL_WIDTH);
+    let pointer_near_left = ui.ctx().pointer_hover_pos().is_some_and(|p| p.x <= shown_width);
+    if autohide && !pointer_near_left {
+        ui.data_mut(|data| data.insert_temp(width_id, RAIL_WIDTH));
+        render_collapsed_rail(ui, core, palette, actions);
         return;
     }
 
-    let resp = egui::Panel::left("wooble_sidebar")
+    let sidebar = egui::Panel::left("wooble_sidebar")
         .resizable(true)
         .default_size(target_width)
         .min_size(176.0)
         .max_size(360.0)
         .show_separator_line(false)
-        .frame(panel_frame)
+        .frame(Frame::NONE.fill(palette.bg_deep).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 10 }))
         .show(ui, |ui| {
-            // Brand header
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 5.0, palette.accent);
-                ui.label(
-                    RichText::new("Wooble")
-                        .strong()
-                        .size(palette.font_size + 1.0)
-                        .color(palette.fg),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    Frame::NONE
-                        .fill(palette.surface)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(palette.small_radius())
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&script.theme().name)
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(palette.muted),
-                            );
-                        });
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // Workspace switcher pills
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for ws in &core.workspaces {
-                    let selected = ws.id == core.active_workspace;
-                    let count = core.workspace_tab_count(ws.id);
-                    let accent = if ws.private { PRIVATE_ACCENT } else { palette.accent };
-                    let fill = if selected {
-                        with_alpha(accent, 42)
-                    } else {
-                        palette.surface
-                    };
-                    let stroke = if selected {
-                        Stroke::new(1.0, accent)
-                    } else if ws.private {
-                        Stroke::new(1.0, with_alpha(PRIVATE_ACCENT, 140))
-                    } else {
-                        Stroke::new(1.0, palette.border)
-                    };
-                    let fg = if selected || ws.private {
-                        accent
-                    } else {
-                        palette.muted
-                    };
-
-                    let workspace_button = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{} {}", ws.name, count))
-                                    .size((palette.font_size - 2.0).max(10.5))
-                                    .strong()
-                                    .color(fg),
-                            )
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(palette.pill_radius()),
-                        );
-                    handle_workspace_button(&workspace_button, ws.id, actions);
-                }
-
-                if core.private_workspace_id().is_none() {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+ Private")
-                                    .size((palette.font_size - 2.0).max(10.5))
-                                    .strong()
-                                    .color(PRIVATE_ACCENT),
-                            )
-                            .fill(palette.surface)
-                            .stroke(Stroke::new(1.0, with_alpha(PRIVATE_ACCENT, 120)))
-                            .corner_radius(palette.pill_radius()),
-                        )
-                        .on_hover_text("Open an isolated in-window Private Workspace (no history/cookies saved)")
-                        .clicked()
-                    {
-                        actions.push(TabAction::OpenPrivateWorkspace);
-                    }
-                }
-            });
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let width = ui.available_width();
+            workspace_segments(ui, core, width, palette, actions);
+            ui.add_space(6.0);
 
             if core.is_workspace_private(core.active_workspace)
                 && core.workspaces.iter().any(|w| !w.private)
             {
-                ui.add_space(6.0);
-                Frame::NONE
-                    .fill(with_alpha(PRIVATE_ACCENT, 28))
-                    .stroke(Stroke::new(1.0, with_alpha(PRIVATE_ACCENT, 120)))
-                    .corner_radius(palette.small_radius())
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Isolated Private")
-                                    .small()
-                                    .strong()
-                                    .color(PRIVATE_ACCENT),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if mini_chip_button(
-                                    ui,
-                                    "Clear",
-                                    palette.danger,
-                                    palette.danger_soft,
-                                    palette,
-                                )
-                                .on_hover_text("Close private workspace & erase all isolated cookies/storage")
-                                .clicked()
-                                {
-                                    actions.push(TabAction::ClosePrivateWorkspace);
-                                }
-                            });
-                        });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Без истории и cookies").small().color(PRIVATE_ACCENT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Очистить")
+                            .on_hover_text("Закрыть приватное пространство и стереть его cookies и данные")
+                            .clicked()
+                        {
+                            actions.push(TabAction::ClosePrivateWorkspace);
+                        }
                     });
+                });
+                ui.add_space(4.0);
             }
 
-            ui.add_space(8.0);
+            let tabs = workspace_tabs_ordered(core);
+            let (pinned, rest): (Vec<_>, Vec<_>) = tabs.into_iter().partition(|tab| tab.pinned);
+            let (asleep, awake): (Vec<_>, Vec<_>) = rest.into_iter().partition(|tab| {
+                tab.state.is_hibernated() && core.active_tab_id != Some(tab.id)
+            });
+            if !pinned.is_empty() {
+                pinned_tiles(ui, core, &pinned, width, palette, actions);
+                ui.add_space(6.0);
+            }
 
-            // Footer pinned to bottom, scrollable tab list above it.
-            let footer_height = 68.0;
-            let list_height = (ui.available_height() - footer_height).max(80.0);
-
+            let footer = if script.status_bar().memory { 84.0 } else { 38.0 };
             ScrollArea::vertical()
                 .id_salt("wooble_vertical_tabs_scroll")
-                .max_height(list_height)
+                .max_height((ui.available_height() - footer).max(80.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let ordered = workspace_tabs_ordered(core);
-                    if ordered.is_empty() {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new("No tabs in this workspace")
-                                .small()
-                                .color(palette.muted),
-                        );
-                    } else {
-                        for tab in ordered {
-                            render_vertical_tab_card(ui, core, tab, palette, actions);
-                            ui.add_space(4.0);
+                    let size = Vec2::new(ui.available_width(), ROW_HEIGHT);
+                    for tab in awake {
+                        tab_row(ui, core, tab, size, false, palette, actions);
+                    }
+                    if asleep.is_empty() {
+                        return;
+                    }
+                    ui.add_space(6.0);
+                    let folded_id = egui::Id::unique("wooble_sleeping_folded");
+                    let mut folded = ui.data(|data| data.get_temp::<bool>(folded_id).unwrap_or(false));
+                    let icon = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
+                    let label = format!("{} {}", asleep.len(), sleeping_word(asleep.len()));
+                    if menu_row(ui, icon, &label, 30.0, palette.muted, palette).clicked() {
+                        folded = !folded;
+                        ui.data_mut(|data| data.insert_temp(folded_id, folded));
+                    }
+                    if !folded {
+                        for tab in asleep {
+                            tab_row(ui, core, tab, size, false, palette, actions);
                         }
                     }
                 });
 
-            ui.add_space(6.0);
-            ui.separator();
             ui.add_space(4.0);
-
-            // Bottom quick actions
             ui.horizontal(|ui| {
-                let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
-                if ui
-                    .add_sized(
-                        Vec2::new(half_w, 28.0),
-                        egui::Button::new(
-                            RichText::new("+ New Tab")
-                                .size((palette.font_size - 1.5).max(11.0))
-                                .strong()
-                                .color(palette.accent_fg),
-                        )
-                        .fill(palette.accent)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(palette.small_radius()),
-                    )
-                    .clicked()
-                {
-                    actions.push(TabAction::NewTab);
-                }
-
-                if ui
-                    .add_sized(
-                        Vec2::new(half_w, 28.0),
-                        egui::Button::new(
-                            RichText::new("Sleep Others")
-                                .size((palette.font_size - 1.5).max(11.0))
-                                .color(palette.fg),
-                        )
-                        .fill(palette.surface)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(palette.small_radius()),
-                    )
-                    .on_hover_text("Hibernate all non-active, unpinned tabs (Ctrl+Shift+H)")
-                    .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.allocate_ui(Vec2::new(width - ROW_HEIGHT - 2.0, ROW_HEIGHT), |ui| {
+                    if menu_row(ui, Icon::Plus, "Новая вкладка", ROW_HEIGHT, palette.fg, palette).on_hover_text("Ctrl+T").clicked() {
+                        actions.push(TabAction::NewTab);
+                    }
+                });
+                if icons::button(ui, Icon::Moon, ROW_HEIGHT, true, false, palette, "Усыпить остальные вкладки (Ctrl+Shift+H)").clicked() {
                     actions.push(TabAction::HibernateOthers);
                 }
             });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Saved ~{:.0} MB ({} sleeping)",
-                        stats.estimated_ram_saved_mb, stats.hibernated_tabs
-                    ))
-                    .monospace()
-                    .size(10.5)
-                    .color(if stats.hibernated_tabs > 0 {
-                        palette.success
-                    } else {
-                        palette.muted
-                    }),
-                );
-            });
+            if script.status_bar().memory {
+                memory_meter(ui, script, stats, width, palette, actions);
+            }
         });
-
-    let r = resp.response.rect;
-    ui.painter().line_segment(
-        [r.right_top(), r.right_bottom()],
-        Stroke::new(1.0, palette.border),
-    );
+    ui.data_mut(|data| data.insert_temp(width_id, sidebar.response.rect.width() + 24.0));
 }
 
-fn render_vertical_tab_card(
+/// Russian plural of "is asleep" for `count` tabs.
+fn sleeping_word(count: usize) -> &'static str {
+    if count % 10 == 1 && count % 100 != 11 { "спит" } else { "спят" }
+}
+
+fn render_collapsed_rail(
     ui: &mut Ui,
     core: &BrowserCore,
-    tab: &Tab,
     palette: &UiPalette,
     actions: &mut Vec<TabAction>,
 ) {
-    let is_active = core.active_tab_id == Some(tab.id);
-    let is_split = core.split_tab_id == Some(tab.id);
-    let is_sleep = tab.state.is_hibernated();
-
-    let bg = if is_active {
-        palette.surface_active
-    } else if is_split {
-        mix(palette.surface, palette.accent, 0.08)
-    } else if is_sleep {
-        mix(palette.bg_deep, palette.surface, 0.45)
-    } else {
-        palette.surface
-    };
-
-    let border = if is_active {
-        Stroke::new(1.0, with_alpha(palette.accent, 180))
-    } else if is_split {
-        Stroke::new(1.0, with_alpha(palette.accent, 100))
-    } else {
-        Stroke::new(1.0, with_alpha(palette.border, 150))
-    };
-
-    let frame_resp = Frame::NONE
-        .fill(bg)
-        .stroke(border)
-        .corner_radius(palette.small_radius())
-        .inner_margin(Margin {
-            left: 10,
-            right: 6,
-            top: 6,
-            bottom: 6,
-        })
+    egui::Panel::left("wooble_sidebar_collapsed")
+        .resizable(false)
+        .exact_size(RAIL_WIDTH)
+        .show_separator_line(false)
+        .frame(Frame::NONE.fill(palette.bg_deep).inner_margin(Margin::symmetric(7, 8)))
         .show(ui, |ui| {
-            ui.set_width((ui.available_width()).max(120.0));
-
-            // Row 1: Title + Close button
-            ui.horizontal(|ui| {
-                let title_color = if is_active {
-                    palette.fg
-                } else if is_sleep {
-                    palette.muted
-                } else {
-                    mix(palette.fg, palette.muted, 0.15)
-                };
-
-                let title_text = truncate_str(&tab.title, 22);
-                render_tab_favicon(ui, tab);
-                let title_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(title_text)
-                            .strong()
-                            .size((palette.font_size - 1.0).max(11.5))
-                            .color(title_color),
-                    )
-                    .sense(Sense::click()),
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if let Some(ws) = core.workspaces.iter().find(|ws| ws.id == core.active_workspace) {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(ROW_HEIGHT), Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &ws.badge,
+                    semibold(ui.ctx(), palette.font_size),
+                    if ws.private { PRIVATE_ACCENT } else { palette.muted },
                 );
-                if title_resp.clicked() {
-                    actions.push(TabAction::Activate(tab.id));
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("x").monospace().size(10.5).color(palette.muted))
-                                .frame(false)
-                                .min_size(Vec2::splat(16.0)),
-                        )
-                        .on_hover_text("Close tab")
-                        .clicked()
-                    {
-                        actions.push(TabAction::Close(tab.id));
-                    }
-
-                    // One-click Sleep / Wake button
-                    if is_sleep {
-                        if mini_chip_button(ui, "Wake", palette.accent, palette.accent_soft, palette)
-                            .on_hover_text("Wake hibernated tab")
-                            .clicked()
-                        {
-                            actions.push(TabAction::Wake(tab.id));
-                        }
-                    } else if !is_active && !is_split {
-                        if mini_chip_button(
-                            ui,
-                            "Sleep",
-                            palette.muted,
-                            with_alpha(palette.border, 110),
-                            palette,
-                        )
-                        .on_hover_text("Destroy engine view & hibernate (~42 MB freed)")
-                        .clicked()
-                        {
-                            actions.push(TabAction::Hibernate(tab.id));
-                        }
+                response.on_hover_text(&ws.name);
+            }
+            ScrollArea::vertical()
+                .id_salt("wooble_rail_scroll")
+                .max_height((ui.available_height() - ROW_HEIGHT - 6.0).max(80.0))
+                .show(ui, |ui| {
+                    for tab in workspace_tabs_ordered(core) {
+                        let active = core.active_tab_id == Some(tab.id);
+                        tile(ui, core, tab, Vec2::splat(ROW_HEIGHT), active, Color32::TRANSPARENT, palette, actions);
                     }
                 });
-            });
+            if icons::button(ui, Icon::Plus, ROW_HEIGHT, true, false, palette, "Новая вкладка (Ctrl+T)").clicked() {
+                actions.push(TabAction::NewTab);
+            }
+        });
+}
 
-            // Row 2: Host + status pills (PIN / zzz / JS OFF / AUD / SPLIT)
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let host = tab.host();
-                let host_label = truncate_str(&host, 18);
-                let host_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(host_label)
-                            .monospace()
-                            .size(10.0)
-                            .color(with_alpha(palette.muted, 195)),
-                    )
-                    .sense(Sense::click()),
-                );
-                if host_resp.clicked() {
-                    actions.push(TabAction::Activate(tab.id));
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-
-                    if is_sleep {
-                        mini_badge(ui, "zzz", palette.muted, with_alpha(palette.border, 120), palette);
-                    }
-                    if is_split {
-                        mini_badge(ui, "SPLIT", palette.accent, palette.accent_soft, palette);
-                    }
-                    if core.is_workspace_private(tab.workspace_id) {
-                        mini_badge(ui, "PRIV", PRIVATE_ACCENT, with_alpha(PRIVATE_ACCENT, 36), palette);
-                    }
-                    if tab.renderer == wooble_engine::RendererMode::Gpu {
-                        mini_badge(ui, "GPU", palette.accent, palette.accent_soft, palette);
-                    }
-                    if !tab.js_enabled {
-                        mini_badge(ui, "JS OFF", palette.warning, palette.warning_soft, palette);
-                    }
-                    if tab.pinned {
-                        mini_badge(ui, "PIN", palette.accent, palette.accent_soft, palette);
-                    }
-
-                    let aud_fg = if tab.has_audio {
-                        palette.success
-                    } else {
-                        with_alpha(palette.muted, 120)
-                    };
-                    let aud_bg = if tab.has_audio {
-                        palette.success_soft
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    if mini_chip_button(ui, "AUD", aud_fg, aud_bg, palette)
-                        .on_hover_text(if tab.has_audio {
-                            "Audio active (click to mute flag)"
-                        } else {
-                            "Mark tab as playing audio"
-                        })
-                        .clicked()
-                    {
-                        actions.push(TabAction::ToggleAudio(tab.id));
-                    }
-                });
-            });
-        })
-        .response;
-
-    // Paint sleek 3px vertical accent indicator bar on the left edge for active or split tab.
-    if is_active || is_split {
-        let r = frame_resp.rect;
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(r.left() + 1.0, r.top() + 5.0),
-            egui::pos2(r.left() + 4.0, r.bottom() - 5.0),
-        );
-        let bar_color = if is_active {
-            palette.accent
-        } else {
-            with_alpha(palette.accent, 150)
-        };
-        ui.painter()
-            .rect_filled(bar, CornerRadius::same(2), bar_color);
+/// Equal segments for the workspaces, with a lock at the end for the private one.
+fn workspace_segments(
+    ui: &mut Ui,
+    core: &BrowserCore,
+    width: f32,
+    palette: &UiPalette,
+    actions: &mut Vec<TabAction>,
+) {
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    ui.painter().rect_filled(bar, palette.corner_radius(), palette.surface);
+    let inner = bar.shrink(3.0);
+    let lock_width = 30.0;
+    let public = core.workspaces.iter().filter(|ws| !ws.private).count().max(1);
+    let has_public = core.workspaces.iter().any(|ws| !ws.private);
+    let each = if has_public { (inner.width() - lock_width) / public as f32 } else { 0.0 };
+    let mut x = inner.left();
+    for ws in core.workspaces.iter().filter(|ws| !ws.private) {
+        let rect = Rect::from_min_size(egui::pos2(x, inner.top()), Vec2::new(each, inner.height()));
+        x += each;
+        let response = ui.interact(rect, ui.scope_id().with(("workspace", ws.id)), Sense::click());
+        let selected = ws.id == core.active_workspace;
+        if selected || response.hovered() {
+            let fill = if selected { palette.surface_active } else { palette.surface_hover };
+            ui.painter().rect_filled(rect, palette.small_radius(), fill);
+        }
+        let color = if selected { palette.fg } else { palette.muted };
+        let font = egui::FontId::proportional(palette.font_size - 0.5);
+        text_line(ui.painter(), rect.shrink(4.0), Align::Center, &ws.name, font, color);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, &ws.name));
+        let response = response.on_hover_text(format!("{} · вкладок: {}", ws.name, core.workspace_tab_count(ws.id)));
+        handle_workspace_button(&response, ws.id, actions);
     }
 
-    // Whole card click & context menu.
-    let card_interact = ui.interact(
-        frame_resp.rect,
-        ui.scope_id().with(("wooble_tab_card", tab.id)),
-        Sense::click_and_drag(),
-    );
-    handle_tab_drag(&card_interact, tab.id, false, actions);
-    if card_interact.clicked() {
+    let private = core.private_workspace_id();
+    let rect = Rect::from_min_max(egui::pos2(x, inner.top()), inner.right_bottom());
+    let response = ui.interact(rect, ui.scope_id().with("workspace_private"), Sense::click());
+    let selected = private == Some(core.active_workspace);
+    if selected || response.hovered() {
+        let fill = if selected { with_alpha(PRIVATE_ACCENT, 42) } else { palette.surface_hover };
+        ui.painter().rect_filled(rect, palette.small_radius(), fill);
+    }
+    let color = if private.is_some() { PRIVATE_ACCENT } else { palette.muted };
+    icons::paint(ui.painter(), Icon::Lock, rect.center(), 15.0, color);
+    let label = "Приватное пространство: без истории и cookies";
+    response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, label));
+    let response = response.on_hover_text(label);
+    match private {
+        Some(id) => handle_workspace_button(&response, id, actions),
+        None if response.clicked() => actions.push(TabAction::OpenPrivateWorkspace),
+        None => {}
+    }
+}
+
+/// Pinned tabs as favicon tiles, wrapped into rows.
+fn pinned_tiles(
+    ui: &mut Ui,
+    core: &BrowserCore,
+    tabs: &[&Tab],
+    width: f32,
+    palette: &UiPalette,
+    actions: &mut Vec<TabAction>,
+) {
+    let gap = 6.0;
+    let columns = ((width + gap) / (44.0 + gap)).floor().max(1.0) as usize;
+    for row in tabs.chunks(columns) {
+        let each = (width - gap * (row.len() - 1) as f32) / row.len() as f32;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for tab in row {
+                let active = core.active_tab_id == Some(tab.id);
+                tile(ui, core, tab, Vec2::new(each, 36.0), active, palette.surface, palette, actions);
+            }
+        });
+        ui.add_space(gap - 2.0);
+    }
+}
+
+/// A tab shown by its favicon alone.
+fn tile(
+    ui: &mut Ui,
+    core: &BrowserCore,
+    tab: &Tab,
+    size: Vec2,
+    active: bool,
+    fill: Color32,
+    palette: &UiPalette,
+    actions: &mut Vec<TabAction>,
+) {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let fill = if active {
+        palette.surface_active
+    } else if response.hovered() {
+        palette.surface_hover
+    } else {
+        fill
+    };
+    // Hidden tiles must not push the visible icons out of the texture cache.
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.painter().rect_filled(rect, palette.small_radius(), fill);
+    let asleep = tab.state.is_hibernated();
+    paint_favicon(ui, Rect::from_center_size(rect.center(), Vec2::splat(18.0)), tab, asleep);
+    if tab.has_audio {
+        let at = rect.right_top() + Vec2::new(-9.0, 9.0);
+        icons::paint(ui.painter(), Icon::Audio, at, 11.0, palette.fg);
+    }
+    finish_tab(ui, core, tab, response, active, false, false, actions);
+}
+
+/// One tab as a single line, used by the sidebar and by the horizontal strip.
+fn tab_row(
+    ui: &mut Ui,
+    core: &BrowserCore,
+    tab: &Tab,
+    size: Vec2,
+    horizontal: bool,
+    palette: &UiPalette,
+    actions: &mut Vec<TabAction>,
+) {
+    let active = core.active_tab_id == Some(tab.id);
+    let split = core.split_tab_id == Some(tab.id);
+    let asleep = tab.state.is_hibernated();
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let hovered = ui.rect_contains_pointer(rect);
+    if active || hovered {
+        let fill = if active { palette.surface_active } else { palette.surface_hover };
+        ui.painter().rect_filled(rect, palette.small_radius(), fill);
+    }
+
+    let mut right = rect.right() - 3.0;
+    let mut small_button = |icon: Icon, label: &str, name: &str| {
+        let area = Rect::from_center_size(egui::pos2(right - 13.0, rect.center().y), Vec2::splat(26.0));
+        right -= 26.0;
+        let button = ui.interact(area, response.id.with(name), Sense::click());
+        let color = if button.hovered() { palette.fg } else { palette.muted };
+        icons::paint(ui.painter(), icon, area.center(), 14.0, color);
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label));
+        button.on_hover_text(label).clicked()
+    };
+    if active || hovered {
+        if small_button(Icon::Close, "Закрыть вкладку", "close") {
+            actions.push(TabAction::Close(tab.id));
+        }
+        if !asleep && !active && !split && small_button(Icon::Moon, "Усыпить вкладку", "sleep") {
+            actions.push(TabAction::Hibernate(tab.id));
+        }
+    }
+    let mut mark = |icon: Icon, color: Color32| {
+        icons::paint(ui.painter(), icon, egui::pos2(right - 10.0, rect.center().y), 14.0, color);
+        right -= 20.0;
+    };
+    if tab.has_audio {
+        mark(Icon::Audio, palette.fg);
+    }
+    if split {
+        mark(Icon::Split, palette.accent);
+    }
+    if !tab.js_enabled {
+        mark(Icon::Code, palette.warning);
+    }
+
+    let icon = Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
+    paint_favicon(ui, icon, tab, asleep);
+    let color = if active {
+        palette.fg
+    } else if asleep {
+        palette.muted
+    } else {
+        mix(palette.fg, palette.muted, 0.2)
+    };
+    let area = Rect::from_min_max(egui::pos2(rect.left() + 34.0, rect.top()), egui::pos2(right - 2.0, rect.bottom()));
+    let font = egui::FontId::proportional(palette.font_size - 0.5);
+    text_line(ui.painter(), area, Align::Min, &tab.title, font, color);
+    finish_tab(ui, core, tab, response, active, split, horizontal, actions);
+}
+
+/// Clicks, dragging, hover and the context menu shared by every tab widget.
+fn finish_tab(
+    ui: &Ui,
+    core: &BrowserCore,
+    tab: &Tab,
+    response: egui::Response,
+    active: bool,
+    split: bool,
+    horizontal: bool,
+    actions: &mut Vec<TabAction>,
+) {
+    let asleep = tab.state.is_hibernated();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::Tab, ui.is_enabled(), active, &tab.title)
+    });
+    handle_tab_drag(&response, tab.id, horizontal, actions);
+    if response.clicked() {
         actions.push(TabAction::Activate(tab.id));
     }
-    if is_sleep && tab.preview.is_some() {
-        card_interact.clone().on_hover_ui(|ui| render_tab_preview(ui, tab));
-    }
-    card_interact.context_menu(|ui| {
-        if ui
-            .button(if tab.pinned { "Unpin Tab" } else { "Pin Tab" })
-            .clicked()
-        {
-            actions.push(TabAction::TogglePin(tab.id));
-            ui.close();
-        }
-        if ui
-            .button(if tab.js_enabled {
-                "Disable JavaScript"
-            } else {
-                "Enable JavaScript"
-            })
-            .clicked()
-        {
-            actions.push(TabAction::ToggleJs(tab.id));
-            ui.close();
-        }
-        if ui
-            .button(if tab.has_audio {
-                "Clear Audio Flag"
-            } else {
-                "Mark Audio Playing"
-            })
-            .clicked()
-        {
-            actions.push(TabAction::ToggleAudio(tab.id));
-            ui.close();
-        }
-        if (tab.url.starts_with("https://") || tab.url.starts_with("http://"))
-            && ui.button(if core.site_keeps_alive(tab.id) {
-                "Allow auto-hibernation for this site"
-            } else {
-                "Keep this site awake"
-            }).clicked()
-        {
-            actions.push(TabAction::ToggleSiteKeepAlive(tab.id));
-            ui.close();
-        }
-        if !is_active && ui.button("Open in Split View").clicked() {
-            actions.push(TabAction::SetSplit(tab.id));
-            ui.close();
-        }
-        if is_sleep {
-            if ui.button("Wake Tab").clicked() {
-                actions.push(TabAction::Wake(tab.id));
-                ui.close();
-            }
-        } else if !is_active && !is_split && ui.button("Hibernate Tab").clicked() {
-            actions.push(TabAction::Hibernate(tab.id));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Close Tab").clicked() {
-            actions.push(TabAction::Close(tab.id));
-            ui.close();
+    let response = response.on_hover_ui(|ui| {
+        ui.label(&tab.title);
+        if asleep && tab.preview.is_some() {
+            render_tab_preview(ui, tab);
         }
     });
+    response.context_menu(|ui| tab_menu(ui, core, tab, active, split, actions));
+}
+
+fn tab_menu(
+    ui: &mut Ui,
+    core: &BrowserCore,
+    tab: &Tab,
+    active: bool,
+    split: bool,
+    actions: &mut Vec<TabAction>,
+) {
+    let mut item = |ui: &mut Ui, label: &str, action: TabAction| {
+        if ui.button(label).clicked() {
+            actions.push(action);
+            ui.close();
+        }
+    };
+    let asleep = tab.state.is_hibernated();
+    item(ui, if tab.pinned { "Открепить" } else { "Закрепить" }, TabAction::TogglePin(tab.id));
+    if !active {
+        item(ui, "Открыть в Split View", TabAction::SetSplit(tab.id));
+    }
+    if asleep {
+        item(ui, "Разбудить", TabAction::Wake(tab.id));
+    } else if !active && !split {
+        item(ui, "Усыпить", TabAction::Hibernate(tab.id));
+    }
+    if tab.url.starts_with("https://") || tab.url.starts_with("http://") {
+        let label = if core.site_keeps_alive(tab.id) { "Разрешить усыплять сайт" } else { "Не усыплять этот сайт" };
+        item(ui, label, TabAction::ToggleSiteKeepAlive(tab.id));
+    }
+    ui.separator();
+    item(ui, if tab.js_enabled { "Выключить JavaScript" } else { "Включить JavaScript" }, TabAction::ToggleJs(tab.id));
+    item(ui, if tab.has_audio { "Снять отметку звука" } else { "Отметить как играющую звук" }, TabAction::ToggleAudio(tab.id));
+    ui.separator();
+    item(ui, "Закрыть вкладку", TabAction::Close(tab.id));
+}
+
+/// A full-width text row with an icon.
+fn menu_row(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    height: f32,
+    color: Color32,
+    palette: &UiPalette,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, palette.small_radius(), palette.surface_hover);
+    }
+    icons::paint(ui.painter(), icon, egui::pos2(rect.left() + 18.0, rect.center().y), 15.0, color);
+    let area = Rect::from_min_max(egui::pos2(rect.left() + 34.0, rect.top()), rect.right_bottom() - Vec2::new(8.0, 0.0));
+    let font = egui::FontId::proportional(palette.font_size - 0.5);
+    text_line(ui.painter(), area, Align::Min, label, font, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label));
+    response
+}
+
+/// Memory in use against the budget; opens the task manager.
+fn memory_meter(
+    ui: &mut Ui,
+    script: &dyn ScriptEngine,
+    stats: &BrowserMetrics,
+    width: f32,
+    palette: &UiPalette,
+    actions: &mut Vec<TabAction>,
+) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, palette.small_radius(), palette.surface_hover);
+    }
+    let inner = rect.shrink2(Vec2::new(9.0, 7.0));
+    let text = inner.with_max_y(inner.top() + 18.0);
+    let font = egui::FontId::proportional((palette.font_size - 1.5).max(11.0));
+    let value = memory_text(script, stats);
+    let used = text_line(ui.painter(), text, Align::Max, &value, font.clone(), palette.muted);
+    text_line(ui.painter(), text.with_max_x(text.right() - used - 6.0), Align::Min, "Память", font, palette.muted);
+    if let Some(budget) = script.memory_policy().ram_budget_mib {
+        let share = stats.budget_ram_mb / budget.max(1) as f32;
+        let track = Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 5.0), inner.right_bottom());
+        ui.painter().rect_filled(track, CornerRadius::same(2), palette.surface_hover);
+        let filled = track.with_max_x(track.left() + track.width() * share.clamp(0.0, 1.0));
+        ui.painter().rect_filled(filled, CornerRadius::same(2), budget_color(share, palette));
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, format!("Память: {value}")));
+    let response = response.on_hover_ui(|ui| memory_details(ui, stats));
+    if response.clicked() {
+        actions.push(TabAction::ToggleTaskManager);
+    }
+}
+
+pub(crate) fn budget_color(share: f32, palette: &UiPalette) -> Color32 {
+    if share > 1.0 {
+        palette.danger
+    } else if share > 0.8 {
+        palette.warning
+    } else {
+        palette.accent
+    }
+}
+
+pub(crate) fn memory_text(script: &dyn ScriptEngine, stats: &BrowserMetrics) -> String {
+    match script.memory_policy().ram_budget_mib {
+        Some(budget) => format!("{:.0} из {budget} МБ", stats.budget_ram_mb),
+        None => format!("{:.0} МБ", stats.process_ram_mb),
+    }
+}
+
+pub(crate) fn memory_details(ui: &mut Ui, stats: &BrowserMetrics) {
+    ui.label(format!("Всего: {:.1} МБ", stats.process_ram_mb));
+    ui.label(format!("Основной процесс: {:.1} МБ", stats.main_ram_mb));
+    if stats.worker_ram_mb > 0.05 {
+        ui.label(format!("Приватный процесс: {:.1} МБ", stats.worker_ram_mb));
+    }
+    ui.label(format!("Живых страниц: {}, спит: {}", stats.active_views, stats.hibernated_tabs));
+    ui.label("Подробнее: Shift+Esc");
 }
 
 fn render_horizontal_strip(
@@ -676,143 +551,54 @@ fn render_horizontal_strip(
     palette: &UiPalette,
     actions: &mut Vec<TabAction>,
 ) {
-    let strip_frame = Frame::NONE
-        .fill(palette.bg)
-        .inner_margin(Margin::symmetric(10, 5));
-
-    let resp = egui::Panel::top("wooble_horizontal_tabs")
+    egui::Panel::top("wooble_horizontal_tabs")
         .resizable(false)
         .show_separator_line(false)
-        .frame(strip_frame)
+        .frame(Frame::NONE.fill(palette.bg_deep).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 2 }))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-
-                // Workspace switcher pills on left
-                for ws in &core.workspaces {
-                    let selected = ws.id == core.active_workspace;
-                    let accent = if ws.private { PRIVATE_ACCENT } else { palette.accent };
-                    let btn = egui::Button::new(
-                        RichText::new(&ws.name)
-                            .size((palette.font_size - 2.0).max(10.5))
-                            .strong()
-                            .color(if selected {
-                                palette.accent_fg
-                            } else if ws.private {
-                                PRIVATE_ACCENT
-                            } else {
-                                palette.muted
-                            }),
-                    )
-                    .fill(if selected {
-                        accent
-                    } else {
-                        palette.surface
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if ws.private {
-                            with_alpha(PRIVATE_ACCENT, 140)
-                        } else {
-                            palette.border
-                        },
-                    ))
-                    .corner_radius(palette.pill_radius());
-
-                    handle_workspace_button(&ui.add(btn), ws.id, actions);
-                }
-
-                if core.private_workspace_id().is_none() {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+ Private")
-                                    .size((palette.font_size - 2.0).max(10.5))
-                                    .strong()
-                                    .color(PRIVATE_ACCENT),
-                            )
-                            .fill(palette.surface)
-                            .stroke(Stroke::new(1.0, with_alpha(PRIVATE_ACCENT, 120)))
-                            .corner_radius(palette.pill_radius()),
-                        )
-                        .clicked()
-                    {
-                        actions.push(TabAction::OpenPrivateWorkspace);
-                    }
-                } else if core.is_workspace_private(core.active_workspace)
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let spaces = core.workspaces.iter().filter(|ws| !ws.private).count();
+                workspace_segments(ui, core, 36.0 + 64.0 * spaces as f32, palette, actions);
+                if core.is_workspace_private(core.active_workspace)
                     && core.workspaces.iter().any(|w| !w.private)
                     && ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Clear Private")
-                                    .size((palette.font_size - 2.0).max(10.5))
-                                    .strong()
-                                    .color(palette.danger),
-                            )
-                            .fill(palette.danger_soft)
-                            .stroke(Stroke::new(1.0, with_alpha(palette.danger, 140)))
-                            .corner_radius(palette.pill_radius()),
-                        )
+                        .button("Очистить")
+                        .on_hover_text("Закрыть приватное пространство и стереть его cookies и данные")
                         .clicked()
                 {
                     actions.push(TabAction::ClosePrivateWorkspace);
                 }
 
-                ui.separator();
-
-                // Right-side New Tab + Sleep Others
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Sleep Others")
-                                    .size((palette.font_size - 2.0).max(10.5))
-                                    .color(palette.muted),
-                            )
-                            .fill(palette.surface)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(palette.small_radius()),
-                        )
-                        .clicked()
-                    {
+                    if icons::button(ui, Icon::Moon, 30.0, true, false, palette, "Усыпить остальные вкладки (Ctrl+Shift+H)").clicked() {
                         actions.push(TabAction::HibernateOthers);
                     }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+")
-                                    .strong()
-                                    .color(palette.accent_fg),
-                            )
-                            .min_size(Vec2::new(26.0, 24.0))
-                            .fill(palette.accent)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(palette.small_radius()),
-                        )
-                        .on_hover_text("New Tab (Ctrl+T)")
-                        .clicked()
-                    {
+                    if icons::button(ui, Icon::Plus, 30.0, true, false, palette, "Новая вкладка (Ctrl+T)").clicked() {
                         actions.push(TabAction::NewTab);
                     }
 
-                    // Scrollable tab pills filling center width
-                    let strip_w = ui.available_width().max(120.0);
+                    // Tabs shrink to fit before the strip starts to scroll.
+                    let tabs = workspace_tabs_ordered(core);
+                    let strip = ui.available_width().max(120.0);
+                    let labelled = tabs.iter().filter(|tab| !tab.pinned).count().max(1) as f32;
+                    let pinned = tabs.iter().filter(|tab| tab.pinned).count() as f32 * 38.0;
+                    let each = ((strip - pinned) / labelled - 4.0).clamp(110.0, 200.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(strip_w, 28.0),
+                        Vec2::new(strip, 34.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ScrollArea::horizontal()
                                 .id_salt("wooble_horiz_tabs_scroll")
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        for tab in workspace_tabs_ordered(core) {
-                                            render_horizontal_tab_pill(
-                                                ui, core, tab, palette, actions,
-                                            );
+                                        for tab in tabs {
+                                            if tab.pinned {
+                                                let active = core.active_tab_id == Some(tab.id);
+                                                tile(ui, core, tab, Vec2::splat(34.0), active, Color32::TRANSPARENT, palette, actions);
+                                            } else {
+                                                tab_row(ui, core, tab, Vec2::new(each, 34.0), true, palette, actions);
+                                            }
                                         }
                                     });
                                 });
@@ -821,125 +607,6 @@ fn render_horizontal_strip(
                 });
             });
         });
-
-    let r = resp.response.rect;
-    ui.painter().line_segment(
-        [r.left_bottom(), r.right_bottom()],
-        Stroke::new(1.0, palette.border),
-    );
-}
-
-fn render_horizontal_tab_pill(
-    ui: &mut Ui,
-    core: &BrowserCore,
-    tab: &Tab,
-    palette: &UiPalette,
-    actions: &mut Vec<TabAction>,
-) {
-    let is_active = core.active_tab_id == Some(tab.id);
-    let is_split = core.split_tab_id == Some(tab.id);
-    let is_sleep = tab.state.is_hibernated();
-
-    let fill = if is_active {
-        palette.surface_active
-    } else if is_sleep {
-        mix(palette.bg, palette.surface, 0.5)
-    } else {
-        palette.surface
-    };
-    let stroke = if is_active {
-        Stroke::new(1.0, palette.accent)
-    } else {
-        Stroke::new(1.0, palette.border)
-    };
-
-    let pill_resp = Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(palette.small_radius())
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-
-                if tab.pinned {
-                    mini_badge(ui, "P", palette.accent, palette.accent_soft, palette);
-                }
-
-                render_tab_favicon(ui, tab);
-                let label_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(truncate_str(&tab.title, 18))
-                            .size((palette.font_size - 1.5).max(11.0))
-                            .strong()
-                            .color(if is_active {
-                                palette.fg
-                            } else {
-                                palette.muted
-                            }),
-                    )
-                    .sense(Sense::click_and_drag()),
-                );
-                handle_tab_drag(&label_resp, tab.id, true, actions);
-                if label_resp.clicked() {
-                    actions.push(TabAction::Activate(tab.id));
-                }
-                if is_sleep && tab.preview.is_some() {
-                    label_resp.on_hover_ui(|ui| render_tab_preview(ui, tab));
-                }
-
-                if !tab.js_enabled {
-                    mini_badge(ui, "JS OFF", palette.warning, palette.warning_soft, palette);
-                }
-                if tab.has_audio {
-                    mini_badge(ui, "AUD", palette.success, palette.success_soft, palette);
-                }
-                if is_sleep {
-                    if mini_chip_button(ui, "zzz", palette.accent, palette.accent_soft, palette)
-                        .on_hover_text("Click to wake hibernated tab")
-                        .clicked()
-                    {
-                        actions.push(TabAction::Wake(tab.id));
-                    }
-                } else if !is_active && !is_split {
-                    if mini_chip_button(
-                        ui,
-                        "z",
-                        palette.muted,
-                        with_alpha(palette.border, 100),
-                        palette,
-                    )
-                    .on_hover_text("Hibernate tab")
-                    .clicked()
-                    {
-                        actions.push(TabAction::Hibernate(tab.id));
-                    }
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("x").monospace().size(10.0).color(palette.muted))
-                            .frame(false)
-                            .min_size(Vec2::splat(14.0)),
-                    )
-                    .clicked()
-                {
-                    actions.push(TabAction::Close(tab.id));
-                }
-            });
-        })
-        .response;
-
-    if is_active {
-        let r = pill_resp.rect;
-        ui.painter().line_segment(
-            [
-                egui::pos2(r.left() + 6.0, r.bottom() - 1.0),
-                egui::pos2(r.right() - 6.0, r.bottom() - 1.0),
-            ],
-            Stroke::new(2.0, palette.accent),
-        );
-    }
 }
 
 fn workspace_tabs_ordered(core: &BrowserCore) -> Vec<&Tab> {
@@ -953,52 +620,91 @@ fn workspace_tabs_ordered(core: &BrowserCore) -> Vec<&Tab> {
 }
 
 #[derive(Clone)]
-struct HoverPreview {
-    rgba: Arc<[u8]>,
+struct CachedTexture {
+    source: Arc<[u8]>,
     texture: egui::TextureHandle,
 }
 
-fn render_tab_preview(ui: &mut Ui, tab: &Tab) {
-    let Some(preview) = &tab.preview else { return; };
-    let id = egui::Id::unique("wooble_hibernated_tab_hover_preview");
-    let cached = ui.ctx().data(|data| data.get_temp::<HoverPreview>(id));
-    let texture = if let Some(entry) = cached.filter(|entry| Arc::ptr_eq(&entry.rgba, &preview.rgb565)) {
-        entry.texture
-    } else {
-        let decoded = preview.to_rgba();
-        let pixels = egui::ColorImage::from_rgba_unmultiplied(
-            [preview.width, preview.height], &decoded,
-        );
-        let texture = ui.ctx().load_texture("Hibernated tab preview", pixels, egui::TextureOptions::LINEAR);
-        ui.ctx().data_mut(|data| data.insert_temp(id, HoverPreview {
-            rgba: Arc::clone(&preview.rgb565),
-            texture: texture.clone(),
-        }));
-        texture
-    };
-    ui.image((texture.id(), Vec2::new(preview.width as f32, preview.height as f32)));
+/// Texture for `source`, kept in the `name` cache of the `limit` most recently used ones.
+fn cached_texture(
+    ctx: &egui::Context,
+    name: &'static str,
+    limit: usize,
+    source: &Arc<[u8]>,
+    pixels: impl FnOnce() -> egui::ColorImage,
+) -> egui::TextureId {
+    let id = egui::Id::unique(name);
+    let mut cache = ctx.data_mut(|data| {
+        std::mem::take(data.get_temp_mut_or_default::<VecDeque<CachedTexture>>(id))
+    });
+    let cached = cache.iter().position(|entry| Arc::ptr_eq(&entry.source, source));
+    let entry = cached.and_then(|index| cache.remove(index)).unwrap_or_else(|| CachedTexture {
+        source: Arc::clone(source),
+        texture: ctx.load_texture(name, pixels(), egui::TextureOptions::LINEAR),
+    });
+    let texture = entry.texture.id();
+    cache.push_front(entry);
+    cache.truncate(limit);
+    ctx.data_mut(|data| data.insert_temp(id, cache));
+    texture
 }
 
-fn render_tab_favicon(ui: &mut Ui, tab: &Tab) {
-    let Some(rgba) = &tab.favicon else { return; };
-    let id = egui::Id::unique("wooble_favicon_textures");
-    let mut cache = ui.ctx().data_mut(|data| {
-        std::mem::take(data.get_temp_mut_or_default::<VecDeque<HoverPreview>>(id))
+/// The saved picture of a sleeping tab and its size.
+pub(crate) fn preview_texture(ctx: &egui::Context, tab: &Tab) -> Option<(egui::TextureId, Vec2)> {
+    let preview = tab.preview.as_ref()?;
+    let texture = cached_texture(ctx, "Hibernated tab preview", 4, &preview.rgb565, || {
+        egui::ColorImage::from_rgba_unmultiplied([preview.width, preview.height], &preview.to_rgba())
     });
-    let cached = cache.iter().position(|entry| Arc::ptr_eq(&entry.rgba, rgba));
-    let entry = if let Some(entry) = cached.and_then(|index| cache.remove(index)) {
-        entry
+    Some((texture, Vec2::new(preview.width as f32, preview.height as f32)))
+}
+
+fn render_tab_preview(ui: &mut Ui, tab: &Tab) {
+    if let Some(image) = preview_texture(ui.ctx(), tab) {
+        ui.image(image);
+    }
+}
+
+/// Paint the site icon, or a colored letter when the site has none.
+pub(crate) fn paint_favicon(ui: &Ui, rect: Rect, tab: &Tab, faded: bool) {
+    let alpha = if faded { 130 } else { 255 };
+    if let Some(rgba) = &tab.favicon {
+        let texture = cached_texture(ui.ctx(), "Tab favicon", 64, rgba, || {
+            egui::ColorImage::from_rgba_unmultiplied([16, 16], rgba)
+        });
+        let whole = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().image(texture, rect, whole, Color32::from_white_alpha(alpha));
     } else {
-        let pixels = egui::ColorImage::from_rgba_unmultiplied([16, 16], rgba);
-        HoverPreview {
-            rgba: Arc::clone(rgba),
-            texture: ui.ctx().load_texture("Tab favicon", pixels, egui::TextureOptions::LINEAR),
-        }
-    };
-    ui.image((entry.texture.id(), Vec2::splat(16.0)));
-    cache.push_front(entry);
-    cache.truncate(32);
-    ui.ctx().data_mut(|data| data.insert_temp(id, cache));
+        paint_letter(ui, rect, &tab.host(), &tab.title, alpha);
+    }
+}
+
+/// A letter tile whose color depends only on the host.
+pub(crate) fn paint_letter(ui: &Ui, rect: Rect, host: &str, title: &str, alpha: u8) {
+    const COLORS: [Color32; 7] = [
+        Color32::from_rgb(0x2f, 0x7f, 0xc0),
+        Color32::from_rgb(0x1a, 0x85, 0x78),
+        Color32::from_rgb(0xb0, 0x5a, 0x10),
+        Color32::from_rgb(0xb8, 0x3a, 0x64),
+        Color32::from_rgb(0x74, 0x4c, 0xc4),
+        Color32::from_rgb(0xb8, 0x40, 0x2f),
+        Color32::from_rgb(0x5b, 0x60, 0x70),
+    ];
+    let name = host.trim_start_matches("www.");
+    let letter = name
+        .chars()
+        .chain(title.chars())
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "W".to_owned(), |c| c.to_uppercase().to_string());
+    let sum = name.bytes().fold(6usize, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte as usize));
+    let radius = CornerRadius::same((rect.width() * 0.27) as u8);
+    ui.painter().rect_filled(rect, radius, with_alpha(COLORS[sum % COLORS.len()], alpha));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        semibold(ui.ctx(), rect.width() * 0.62),
+        Color32::from_white_alpha(alpha),
+    );
 }
 
 fn apply_tab_actions(core: &mut BrowserCore, script: &dyn ScriptEngine, actions: Vec<TabAction>) {
@@ -1007,11 +713,7 @@ fn apply_tab_actions(core: &mut BrowserCore, script: &dyn ScriptEngine, actions:
             TabAction::SwitchWorkspace(ws) => core.switch_workspace(ws),
             TabAction::Activate(id) | TabAction::Wake(id) => core.activate_tab(id),
             TabAction::Close(id) => core.close_tab(id),
-            TabAction::Hibernate(id) => {
-                if core.hibernate_tab(id) {
-                    core.push_toast("Tab hibernated — engine view freed (~42 MB)");
-                }
-            }
+            TabAction::Hibernate(id) => core.hibernate_tab_on_request(id),
             TabAction::TogglePin(id) => core.toggle_pin(id),
             TabAction::ToggleAudio(id) => core.toggle_audio(id),
             TabAction::ToggleJs(id) => core.toggle_js(id),
@@ -1031,6 +733,9 @@ fn apply_tab_actions(core: &mut BrowserCore, script: &dyn ScriptEngine, actions:
             }
             TabAction::ClosePrivateWorkspace => {
                 core.close_private_workspace();
+            }
+            TabAction::ToggleTaskManager => {
+                core.apply_action(wooble_types::Action::ToggleTaskManager, script);
             }
         }
     }
@@ -1056,38 +761,88 @@ fn handle_tab_drag(response: &egui::Response, id: u64, horizontal: bool, actions
     }
 }
 
-fn mini_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, palette: &UiPalette) {
-    Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(palette.radius.min(5).max(3)))
-        .inner_margin(Margin::symmetric(4, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).monospace().size(9.5).strong().color(fg));
-        });
-}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sleeping_word_follows_russian_plurals() {
+        for (count, word) in [(1, "спит"), (2, "спят"), (11, "спят"), (21, "спит")] {
+            assert_eq!(super::sleeping_word(count), word);
+        }
+    }
 
-fn mini_chip_button(
-    ui: &mut Ui,
-    text: &str,
-    fg: Color32,
-    bg: Color32,
-    palette: &UiPalette,
-) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).monospace().size(9.5).strong().color(fg))
-            .fill(bg)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(palette.radius.min(5).max(3)))
-            .min_size(Vec2::new(16.0, 16.0)),
-    )
-}
+    #[test]
+    fn sidebar_row_opens_its_menu_and_puts_the_tab_to_sleep() {
+        use egui::{Event, PointerButton, Pos2, Rect, Shape};
+        let script = wooble_lang::WoobleRuntime::default_runtime();
+        let mut core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        let first = core.open_tab("https://first.test/", &script);
+        core.open_tab("https://second.test/", &script);
+        let title = core.tab(first).unwrap().title.clone();
+        let palette = crate::theme::UiPalette::from_theme(wooble_types::ScriptEngine::theme(&script));
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{cut}...")
+        let mut frame = |core: &mut wooble_core::BrowserCore, events: Vec<Event>| {
+            let stats = core.stats();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| super::render_tabs(ui, core, &script, &stats, &palette));
+            output.textures_delta.clear();
+            output
+        };
+        let find = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+        let click = |pos, button| {
+            let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            vec![Event::PointerMoved(pos), press(true), press(false)]
+        };
+
+        frame(&mut core, vec![]);
+        let row = find(&frame(&mut core, vec![]), &title).expect("tab row");
+        frame(&mut core, click(row, PointerButton::Secondary));
+        frame(&mut core, vec![]);
+        let item = find(&frame(&mut core, vec![]), "Усыпить").expect("menu item");
+        frame(&mut core, click(item, PointerButton::Primary));
+        assert!(core.tab(first).unwrap().state.is_hibernated());
+    }
+
+    #[test]
+    fn an_autohide_sidebar_opens_at_the_edge_and_closes_past_its_own() {
+        let source = "theme \"t\" {\n tabs: vertical(width: 224, autohide: true)\n}\n";
+        let script = wooble_lang::WoobleRuntime::compile(source).unwrap();
+        let mut core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        core.open_tab("https://a.test/", &script);
+        let palette = crate::theme::UiPalette::from_theme(wooble_types::ScriptEngine::theme(&script));
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut is_open = |x: f32| {
+            let mut free = 0.0;
+            for _ in 0..3 {
+                let stats = core.stats();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0))),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(x, 300.0))],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    super::render_tabs(ui, &mut core, &script, &stats, &palette);
+                    free = ui.available_width();
+                });
+                out.textures_delta.clear();
+            }
+            free < 1100.0
+        };
+        let opened = [200.0, 20.0, 200.0, 400.0, 200.0].map(&mut is_open);
+        assert_eq!(opened, [false, true, true, false, false]);
     }
 }

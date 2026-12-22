@@ -86,6 +86,8 @@ impl ServoInternalsMethods<crate::DomTypeHolder> for ServoInternals {
         let global = &self.global();
 
         let script_to_constellation_chan = global.script_to_constellation_chan();
+        // The message only wakes the script threads up.
+        crate::request_memory_pressure_gc();
         let _ = script_to_constellation_chan
             .send(ScriptToConstellationMessage::TriggerGarbageCollection);
     }

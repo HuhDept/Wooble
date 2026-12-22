@@ -343,7 +343,7 @@ impl ServoInner {
                     },
                 }
             }
-            let n_ = messages.len(); let st_ = std::time::Instant::now(); paint.handle_messages(messages); if st_.elapsed().as_millis() > 30 { eprintln!("SERVO paint_batch {} msgs {}ms", n_, st_.elapsed().as_millis()); }
+            paint.handle_messages(messages);
         }
 
         let mut selector = EmbedderMessageSelector::new(
@@ -353,7 +353,6 @@ impl ServoInner {
         );
         // Only handle incoming embedder messages if `Paint` hasn't already started shutting down.
         while let Some(message) = selector.try_recv_one_message() {
-            let kind_ = match &message { Message::FromUnknown(_) => "unknown", Message::FromNet(_) => "net", Message::FromConstellation(_) => "constellation" }; let st_ = std::time::Instant::now();
             match message {
                 Message::FromUnknown(message) => self.handle_embedder_message(message),
                 Message::FromNet(message) => self.handle_net_embedder_message(message),
@@ -361,7 +360,6 @@ impl ServoInner {
                     self.handle_constellation_embedder_message(message)
                 },
             }
-            if st_.elapsed().as_millis() > 30 { eprintln!("SERVO embedder {} {}ms", kind_, st_.elapsed().as_millis()); }
             if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
                 break;
             }
@@ -393,11 +391,11 @@ impl ServoInner {
                 .notify_error(ServoError::LostConnectionWithBackend);
         }
 
-        let st_ = std::time::Instant::now(); self.paint.borrow_mut().perform_updates(); if st_.elapsed().as_millis() > 30 { eprintln!("SERVO perform_updates {}ms", st_.elapsed().as_millis()); }
+        self.paint.borrow_mut().perform_updates();
         self.resend_accessibility_root_nodes_for_viewport_changes();
-        let st_ = std::time::Instant::now(); self.send_new_frame_ready_messages(); if st_.elapsed().as_millis() > 30 { eprintln!("SERVO send_new_frame_ready_messages {}ms", st_.elapsed().as_millis()); }
+        self.send_new_frame_ready_messages();
         self.handle_delegate_errors();
-        let st_ = std::time::Instant::now(); self.clean_up_destroyed_webview_handles(); if st_.elapsed().as_millis() > 30 { eprintln!("SERVO clean_up_destroyed_webview_handles {}ms", st_.elapsed().as_millis()); }
+        self.clean_up_destroyed_webview_handles();
 
         if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
             return false;
@@ -1199,10 +1197,10 @@ impl Servo {
     }
 
     /// Signal memory pressure across Servo: triggers SpiderMonkey GC on script threads
-    /// and workers, purges inactive image caches, and clears the in-memory HTTP cache.
+    /// and workers, purges inactive image caches, and moves the in-memory HTTP cache to disk.
     pub fn trigger_memory_pressure(&self) {
         script::request_memory_pressure_gc();
-        self.network_manager().clear_cache();
+        self.network_manager().release_http_cache_memory();
     }
 
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {

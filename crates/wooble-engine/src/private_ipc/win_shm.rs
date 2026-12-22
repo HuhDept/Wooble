@@ -2,6 +2,7 @@
 //! streaming RGBA frames from `--private-engine` to the parent UI process with a lock-free
 //! sequence guard (prevents tearing without adding round-trip IPC latency).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,8 +15,6 @@ const FILE_MAP_READ: u32 = 0x0004;
 
 /// 16-byte seqlock header at offset 0 of every shared mapping: `[seq_begin, seq_end]`.
 pub const HEADER_BYTES: usize = 16;
-/// Triple-buffered rotating slots so Split View + 60fps updates never overwrite a slot mid-read.
-const SLOT_COUNT: usize = 3;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -113,10 +112,11 @@ impl Drop for ShmWriteSlot {
     }
 }
 
+/// One mapping per tab. A frame overwritten before the parent reads it is dropped there, and the
+/// message about the newer frame of the same tab is already on its way.
 pub struct ShmWriterPool {
     pid: u32,
-    slots: [Option<ShmWriteSlot>; SLOT_COUNT],
-    next_slot: usize,
+    slots: HashMap<u64, ShmWriteSlot>,
     epoch: u64,
     next_seq: u64,
 }
@@ -125,53 +125,39 @@ impl ShmWriterPool {
     pub fn new() -> Self {
         Self {
             pid: std::process::id(),
-            slots: [None, None, None],
-            next_slot: 0,
+            slots: HashMap::new(),
             epoch: 0,
             next_seq: 1,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+    /// Free the mappings of all other tabs. Returns whether there were any.
+    pub fn keep_only(&mut self, tab_ids: &[u64]) -> bool {
+        let before = self.slots.len();
+        self.slots.retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.slots.len() != before
     }
 
-    pub fn clear(&mut self) {
-        for slot in &mut self.slots {
-            *slot = None;
-        }
-    }
-
-    /// Write `rgba` into the next rotating shared-memory slot, growing on demand.
-    /// Returns `(slot_index, section_name, total_mapping_bytes, seq)`.
-    pub fn write(&mut self, rgba: &[u8]) -> Option<(u8, String, usize, u64)> {
+    /// Write `rgba` into the shared mapping of the tab, growing on demand.
+    /// Returns `(section_name, total_mapping_bytes, seq)`.
+    pub fn write(&mut self, tab_id: u64, rgba: &[u8]) -> Option<(String, usize, u64)> {
         let required = HEADER_BYTES.checked_add(rgba.len())?;
         if required > super::MAX_FRAME_BYTES {
             return None;
         }
-        let slot_idx = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % SLOT_COUNT;
-
-        let needs_alloc = self.slots[slot_idx]
-            .as_ref()
-            .is_none_or(|s| s.capacity < required);
-        if needs_alloc {
+        if self.slots.get(&tab_id).is_none_or(|slot| slot.capacity < required) {
             // Round up to 256 KiB granularity to avoid reallocating on tiny resizes.
             let alloc_bytes = ((required + 0x3_FFFF) & !0x3_FFFF).min(super::MAX_FRAME_BYTES);
             self.epoch = self.epoch.wrapping_add(1);
-            let name = format!(
-                "Local\\WooblePrivShm-{}-{}-{}",
-                self.pid, slot_idx, self.epoch
-            );
-            let new_slot = ShmWriteSlot::create(name, alloc_bytes)?;
-            self.slots[slot_idx] = Some(new_slot);
+            let name = format!("Local\\WooblePrivShm-{}-{}", self.pid, self.epoch);
+            self.slots.insert(tab_id, ShmWriteSlot::create(name, alloc_bytes)?);
         }
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        let slot = self.slots[slot_idx].as_mut()?;
+        let slot = self.slots.get_mut(&tab_id)?;
         slot.write_frame(seq, rgba);
-        Some((slot_idx as u8, slot.name.clone(), slot.capacity, seq))
+        Some((slot.name.clone(), slot.capacity, seq))
     }
 }
 

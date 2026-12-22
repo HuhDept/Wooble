@@ -153,6 +153,9 @@ impl Drop for WebViewInner {
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
+        script::stop_scripts_of_closed(self.id);
+        script::set_scripting_enabled(self.id, true);
+        net::set_user_agent(self.id, None);
         self.servo.paint_mut().remove_webview(self.id);
     }
 }
@@ -165,6 +168,7 @@ impl WebView {
             .register_rendering_context(builder.rendering_context.clone());
 
         let id = WebViewId::new(painter_id);
+        script::set_scripting_enabled(id, builder.scripting_enabled);
         let webview = Self(Rc::new(RefCell::new(WebViewInner {
             id,
             servo: servo.clone(),
@@ -664,6 +668,18 @@ impl WebView {
             .send(EmbedderToConstellationMessage::MediaSessionAction(event));
     }
 
+    /// Whether pages in this [`WebView`] may run their own scripts. Affects scripts that have not
+    /// started yet; reload the page to apply it fully.
+    pub fn set_scripting_enabled(&self, enabled: bool) {
+        script::set_scripting_enabled(self.id(), enabled);
+    }
+
+    /// Replace the `User-Agent` header of every request this [`WebView`] sends from now on;
+    /// `None` returns to the default one.
+    pub fn set_user_agent(&self, user_agent: Option<&str>) {
+        net::set_user_agent(self.id(), user_agent);
+    }
+
     /// Set the page zoom of the [`WebView`]. This sets the final page zoom value of the
     /// [`WebView`]. Unlike [`WebView::pinch_zoom`] *it is not* multiplied by the current
     /// page zoom value, but overrides it.
@@ -1141,6 +1157,7 @@ pub struct WebViewBuilder {
     #[cfg(feature = "gamepad")]
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
+    scripting_enabled: bool,
 }
 
 impl WebViewBuilder {
@@ -1161,6 +1178,7 @@ impl WebViewBuilder {
             #[cfg(feature = "gamepad")]
             gamepad_delegate: None,
             geolocation_delegate: None,
+            scripting_enabled: true,
         }
     }
 
@@ -1226,6 +1244,12 @@ impl WebViewBuilder {
         geolocation_delegate: Rc<dyn GeolocationDelegate>,
     ) -> Self {
         self.geolocation_delegate = Some(geolocation_delegate);
+        self
+    }
+
+    /// Whether pages in the `WebView` may run their own scripts. Enabled by default.
+    pub fn scripting_enabled(mut self, enabled: bool) -> Self {
+        self.scripting_enabled = enabled;
         self
     }
 

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Event, Frame, Key, Layout, Margin,
-    PointerButton, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align, Color32, CursorIcon, Event, Frame, Key, Layout, Margin,
+    PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
 use wooble_core::{
     BookmarkRecord, BrowserCore, BrowserMetrics, HistoryEntry, HistoryRecord, Tab,
@@ -19,7 +19,9 @@ use crate::internal_pages::{
     LibraryAction, LibraryPageState, apply_library_actions, render_bookmarks_page,
     render_chromium_import_menu, render_history_page,
 };
-use crate::theme::{UiPalette, mix, with_alpha};
+use crate::icons::{self, Icon};
+use crate::tabs::{paint_favicon, paint_letter, preview_texture};
+use crate::theme::{UiPalette, mix, semibold, text_line, with_alpha};
 use eframe::glow::{self, HasContext};
 use wooble_engine::WebEngineBackend;
 
@@ -29,6 +31,8 @@ pub struct CachedPageTexture {
     native: glow::Texture,
     size: (u32, u32),
     generation: u64,
+    /// Belongs to the engine, which also deletes it.
+    shared: bool,
 }
 
 pub(crate) fn sync_page_textures(
@@ -40,14 +44,31 @@ pub(crate) fn sync_page_textures(
     let Some(gl) = frame.gl().cloned() else { return };
     // egui keeps a stale id for a deleted texture, which is never drawn again.
     textures.retain(|&tab_id, cached| {
-        let keep = visible.contains(&Some(tab_id)) && engine.frame_buffer(tab_id).is_some();
-        if !keep {
+        let keep = visible.contains(&Some(tab_id))
+            && engine.frame_buffer(tab_id).is_some_and(|fb| match fb.texture {
+                Some(texture) => cached.shared && cached.native.0 == texture,
+                None => !cached.shared,
+            });
+        if !keep && !cached.shared {
             unsafe { gl.delete_texture(cached.native) };
         }
         keep
     });
     for tab_id in visible.into_iter().flatten() {
         let Some(fb) = engine.frame_buffer(tab_id) else { continue };
+        if let Some(texture) = fb.texture {
+            textures.entry(tab_id).or_insert_with(|| {
+                let native = glow::NativeTexture(texture);
+                CachedPageTexture {
+                    id: frame.register_native_glow_texture(native),
+                    native,
+                    size: (fb.width, fb.height),
+                    generation: fb.generation,
+                    shared: true,
+                }
+            });
+            continue;
+        }
         let size = (fb.width, fb.height);
         if fb.rgba.len() != fb.width as usize * fb.height as usize * 4 {
             continue;
@@ -59,6 +80,7 @@ pub(crate) fn sync_page_textures(
                 native,
                 size: (0, 0),
                 generation: fb.generation.wrapping_sub(1),
+                shared: false,
             });
         }
         let Some(cached) = textures.get_mut(&tab_id) else { continue };
@@ -111,15 +133,15 @@ enum ViewportAction {
     GoBack(u64),
     ToggleJs(u64),
     ToggleAudio(u64),
-    TogglePin(u64),
     FocusSplit(u64),
     SwapSplit,
     CloseSplit,
     OpenInSplit(u64),
     OpenNewTab,
-    SimulateProbe,
     OpenEditor,
     PreviewTheme(&'static str),
+    OpenPalette,
+    Activate(u64),
 }
 
 /// Convert Servo's physical pixels to points in the currently displayed frame.
@@ -129,52 +151,6 @@ pub(crate) fn surface_points_per_pixel(rect: egui::Rect, frame: &FrameBuffer) ->
         rect.height() / frame.height as f32,
     )
 }
-
-struct QuickSite {
-    title: &'static str,
-    url: &'static str,
-    tag: &'static str,
-    note: &'static str,
-}
-
-const QUICK_SITES: &[QuickSite] = &[
-    QuickSite {
-        title: "Example.com (Fast Test)",
-        url: "https://example.com",
-        tag: "LIVE WEB",
-        note: "Clean minimal HTML page for instant Servo verification",
-    },
-    QuickSite {
-        title: "Servo.org",
-        url: "https://servo.org",
-        tag: "ENGINE",
-        note: "Official Servo browser engine website",
-    },
-    QuickSite {
-        title: "Servo Engine Docs",
-        url: "https://docs.rs/servo",
-        tag: "DOCS",
-        note: "WebRender & embedding architecture",
-    },
-    QuickSite {
-        title: "World News Digest",
-        url: "https://world.news.example/today",
-        tag: "RULE: JS OFF",
-        note: "Triggers *.news.* tab.open rule -> disables JS",
-    },
-    QuickSite {
-        title: "Focus Lo-Fi Stream",
-        url: "https://music.example.com/focus",
-        tag: "KEEP-ALIVE",
-        note: "Protected from hibernation by music.* glob",
-    },
-    QuickSite {
-        title: "Tracker Stress Test",
-        url: "https://ads.example.com/banner",
-        tag: "RULE: BLOCK",
-        note: "Triggers on request ads.* -> blocked by Shield",
-    },
-];
 
 /// Render the central browser viewport (single pane or 2-pane Split View).
 #[allow(clippy::too_many_arguments)]
@@ -214,6 +190,21 @@ pub fn render_viewport(
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
+    let sleeping: Vec<Tab> = if has_start {
+        let mut tabs: Vec<&Tab> = core
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.workspace_id == core.active_workspace
+                    && tab.state.is_hibernated()
+                    && !is_internal_url(&tab.url)
+            })
+            .collect();
+        tabs.sort_by_key(|tab| tab.idle_secs());
+        tabs.into_iter().take(3).cloned().collect()
+    } else {
+        Vec::new()
+    };
     let mut history_records: Vec<HistoryRecord> = Vec::new();
     let mut history_pending = false;
     if has_history {
@@ -235,6 +226,9 @@ pub fn render_viewport(
         }
     }
     let importing_chromium = core.is_importing_chromium();
+    library_state.offer_filter_lists = core.active_tab().is_some_and(|tab| is_start_page(&tab.url))
+        && !core.filters.is_updating()
+        && core.filters.installed_files().is_empty();
     let mut actions = Vec::new();
     let mut library_actions = Vec::new();
     let mut resizes: Vec<(u64, u32, u32, f32)> = Vec::new();
@@ -252,13 +246,7 @@ pub fn render_viewport(
 
     let central_frame = Frame::NONE
         .fill(palette.bg)
-        .inner_margin(Margin::same(if core.page_fullscreen_tab.is_some() {
-            0
-        } else if core.zen_mode {
-            4
-        } else {
-            6
-        }));
+        .inner_margin(Margin::ZERO);
 
     egui::CentralPanel::default()
         .frame(central_frame)
@@ -273,7 +261,7 @@ pub fn render_viewport(
             match (primary, secondary) {
                 (Some(left_tab), Some(right_tab)) => {
                     let avail = ui.available_size();
-                    let gap = 10.0;
+                    let gap = 6.0;
                     let pane_w = ((avail.x - gap) * 0.5).max(200.0);
                     let pane_h = avail.y.max(200.0);
 
@@ -311,6 +299,7 @@ pub fn render_viewport(
                                     &mut library_actions,
                                     library_state,
                                     &start_bookmarks,
+                                    &sleeping,
                                     &history_records,
                                     history_pending,
                                     &bookmark_records,
@@ -353,6 +342,7 @@ pub fn render_viewport(
                                     &mut library_actions,
                                     library_state,
                                     &start_bookmarks,
+                                    &sleeping,
                                     &history_records,
                                     history_pending,
                                     &bookmark_records,
@@ -390,6 +380,7 @@ pub fn render_viewport(
                         &mut library_actions,
                         library_state,
                         &start_bookmarks,
+                                    &sleeping,
                         &history_records,
                         history_pending,
                         &bookmark_records,
@@ -454,9 +445,6 @@ pub fn render_viewport(
             ViewportAction::ToggleAudio(tab_id) => {
                 core.toggle_audio(tab_id);
             }
-            ViewportAction::TogglePin(tab_id) => {
-                core.toggle_pin(tab_id);
-            }
             ViewportAction::FocusSplit(tab_id) => {
                 core.swap_split_tabs();
                 if core.active_tab_id != Some(tab_id) {
@@ -473,16 +461,15 @@ pub fn render_viewport(
             ViewportAction::OpenNewTab => {
                 core.open_tab("wooble://start", script);
             }
-            ViewportAction::SimulateProbe => {
-                core.simulate_tracker_probe(script);
-            }
             ViewportAction::OpenEditor => {
                 core.config_editor_open = true;
             }
+            ViewportAction::OpenPalette => core.palette_open = true,
+            ViewportAction::Activate(id) => core.activate_tab(id),
             ViewportAction::PreviewTheme(source) => {
                 match script.preview_theme(source) {
                     Ok(()) => ui.ctx().request_repaint(),
-                    Err(_) => core.push_toast("Could not load the theme preview"),
+                    Err(_) => core.push_toast("Не удалось применить тему"),
                 }
             }
         }
@@ -517,6 +504,7 @@ fn render_pane(
     library_actions: &mut Vec<LibraryAction>,
     library_state: &mut LibraryPageState,
     start_bookmarks: &[HistoryEntry],
+    sleeping: &[Tab],
     history_records: &[HistoryRecord],
     history_pending: bool,
     bookmark_records: &[BookmarkRecord],
@@ -526,15 +514,14 @@ fn render_pane(
     let border_stroke = if in_split && is_primary {
         Stroke::new(1.5, palette.accent)
     } else {
-        Stroke::new(1.0, palette.border)
+        Stroke::NONE
     };
 
     let pane_height = ui.available_height().max(180.0);
 
     Frame::NONE
-        .fill(palette.surface)
+        .fill(if is_start_page(&tab.url) { palette.bg } else { palette.surface })
         .stroke(border_stroke)
-        .corner_radius(palette.corner_radius())
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
             ui.set_min_height(pane_height - 2.0);
@@ -548,16 +535,10 @@ fn render_pane(
                     } else {
                         palette.bg_deep
                     })
-                    .corner_radius(CornerRadius {
-                        nw: palette.radius,
-                        ne: palette.radius,
-                        sw: 0,
-                        se: 0,
-                    })
                     .inner_margin(Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let badge = if is_primary { "PRIMARY" } else { "SPLIT PANE" };
+                            let badge = if is_primary { "Основная" } else { "Вторая" };
                             let badge_fg = if is_primary {
                                 palette.accent
                             } else {
@@ -577,13 +558,13 @@ fn render_pane(
                             );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Close Split").clicked() {
+                                if ui.small_button("Закрыть Split").clicked() {
                                     actions.push(ViewportAction::CloseSplit);
                                 }
-                                if ui.small_button("Swap").clicked() {
+                                if ui.small_button("Поменять").clicked() {
                                     actions.push(ViewportAction::SwapSplit);
                                 }
-                                if !is_primary && ui.small_button("Focus").clicked() {
+                                if !is_primary && ui.small_button("Перейти").clicked() {
                                     actions.push(ViewportAction::FocusSplit(tab.id));
                                 }
                             });
@@ -740,11 +721,11 @@ fn render_pane(
                                         palette,
                                         library_actions,
                                     );
-                                } else {
-                                    render_page_surface(
+                                } else if is_start_page(&tab.url) {
+                                    render_start_page(
                                         ui,
                                         tab,
-                                        stats,
+                                        sleeping,
                                         palette,
                                         actions,
                                         library_actions,
@@ -752,6 +733,10 @@ fn render_pane(
                                         start_bookmarks,
                                         importing_chromium,
                                     );
+                                } else {
+                                    // Only the stub engine shows ordinary pages here.
+                                    ui.heading(&tab.title);
+                                    ui.label(RichText::new(&tab.url).color(palette.muted));
                                 }
                             });
                     });
@@ -885,6 +870,10 @@ fn render_live_servo_surface(
         *next_ime_tab = Some(tab.id);
     }
 
+    // The page must see the release of a button it saw pressed, even outside the page.
+    let held_id = egui::Id::unique(("wooble_page_press", tab.id));
+    let was_held = ui.data(|data| data.get_temp::<Option<PointerButton>>(held_id)).flatten();
+    let mut held = was_held;
     ui.input(|input_state| {
         if !popup_open
             && let Some(pos) = input_state.pointer.hover_pos()
@@ -917,7 +906,7 @@ fn render_live_servo_surface(
             let popup_button_release = matches!(
                 event,
                 Event::PointerButton { button, pressed: false, .. }
-                    if popup_opener == Some((tab.id, *button))
+                    if popup_opener == Some((tab.id, *button)) || held == Some(*button)
             );
             if popup_open && !popup_button_release {
                 continue;
@@ -944,6 +933,7 @@ fn render_live_servo_surface(
                         meta: modifiers.mac_cmd,
                     };
                     if *pressed {
+                        held = Some(*button);
                         inputs.push((
                             tab.id,
                             EngineInput::MouseDown {
@@ -954,6 +944,7 @@ fn render_live_servo_surface(
                             },
                         ));
                     } else {
+                        held = held.filter(|held| held != button);
                         inputs.push((
                             tab.id,
                             EngineInput::MouseUp {
@@ -1027,6 +1018,9 @@ fn render_live_servo_surface(
             }
         }
     });
+    if held != was_held {
+        ui.data_mut(|data| data.insert_temp(held_id, held));
+    }
 }
 
 fn map_cursor_icon(cursor: EngineCursor) -> CursorIcon {
@@ -1076,7 +1070,7 @@ fn render_blocked_interstitial(
         .inner_margin(Margin::same(20))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("BLOCKED BY WOOBLE SHIELD")
+                RichText::new("Заблокировано защитой Wooble")
                     .monospace()
                     .size(11.0)
                     .strong()
@@ -1084,7 +1078,7 @@ fn render_blocked_interstitial(
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("Connection to {blocked_host} was prevented"))
+                RichText::new(format!("Соединение с {blocked_host} не открыто"))
                     .heading()
                     .strong()
                     .color(palette.fg),
@@ -1092,7 +1086,7 @@ fn render_blocked_interstitial(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Your active .wbl script matched an `on request` rule and called `block()`. No document or script bytes were loaded into the engine.",
+                    "Правило `on request` в вашем .wbl запретило этот адрес. Со страницы ничего не загружено.",
                 )
                 .color(palette.muted),
             );
@@ -1102,7 +1096,7 @@ fn render_blocked_interstitial(
                     && ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Go Back").strong().color(palette.accent_fg),
+                                RichText::new("Назад").strong().color(palette.accent_fg),
                             )
                             .fill(palette.accent)
                             .stroke(Stroke::NONE)
@@ -1112,18 +1106,19 @@ fn render_blocked_interstitial(
                 {
                     actions.push(ViewportAction::GoBack(tab.id));
                 }
-                if ui.button("Edit .wbl Rules (Ctrl+E)").clicked() {
+                if ui.button("Изменить правила .wbl (Ctrl+E)").clicked() {
                     actions.push(ViewportAction::OpenEditor);
                 }
             });
         });
 }
 
+/// The new-tab page: a search field, bookmarks and the tabs left asleep.
 #[allow(clippy::too_many_arguments)]
-fn render_page_surface(
+fn render_start_page(
     ui: &mut Ui,
     tab: &Tab,
-    stats: &BrowserMetrics,
+    sleeping: &[Tab],
     palette: &UiPalette,
     actions: &mut Vec<ViewportAction>,
     library_actions: &mut Vec<LibraryAction>,
@@ -1131,286 +1126,157 @@ fn render_page_surface(
     start_bookmarks: &[HistoryEntry],
     importing_chromium: bool,
 ) {
-    // Hero domain header
+    let width = ui.available_width().min(760.0);
+    let side = ((ui.available_width() - width) * 0.5).max(0.0);
+    ui.add_space((ui.available_height() * 0.16).min(130.0));
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(&tab.title)
-                    .size(palette.font_size + 9.0)
-                    .strong()
-                    .color(palette.fg),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(&tab.url)
-                    .monospace()
-                    .size((palette.font_size - 1.5).max(11.0))
-                    .color(palette.accent),
-            );
-        });
-    });
-
-    ui.add_space(12.0);
-
-    if is_start_page(&tab.url) {
-        ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(side);
+        // Children inherit the direction, so ask for a column explicitly.
+        ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            ui.menu_button("Theme preview", |ui| {
-                for preset in crate::presets::PRESETS {
-                    if ui.button(preset.name).clicked() {
-                        actions.push(ViewportAction::PreviewTheme(preset.source));
-                        ui.close();
+
+            let (rect, search) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+            let fill = if search.hovered() || search.has_focus() { palette.surface_hover } else { palette.surface };
+            ui.painter().rect_filled(rect, palette.pill_radius(), fill);
+            icons::paint(ui.painter(), Icon::Search, egui::pos2(rect.left() + 26.0, rect.center().y), 19.0, palette.muted);
+            let text = Rect::from_min_max(egui::pos2(rect.left() + 48.0, rect.top()), rect.right_bottom() - Vec2::new(18.0, 0.0));
+            let label = "Поиск, адрес или команда";
+            text_line(ui.painter(), text, Align::Min, label, egui::FontId::proportional(palette.font_size + 3.0), palette.muted);
+            text_line(ui.painter(), text, Align::Max, "Ctrl+K", egui::FontId::proportional(palette.font_size - 1.0), palette.muted);
+            search.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label));
+            if search.clicked() {
+                actions.push(ViewportAction::OpenPalette);
+            }
+            ui.add_space(18.0);
+
+            if !start_bookmarks.is_empty() {
+                let columns = ((width / 92.0).floor() as usize).clamp(1, 8);
+                let cell = Vec2::new(width / columns as f32, 86.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for page in start_bookmarks.iter().take(columns) {
+                        let (rect, response) = ui.allocate_exact_size(cell, Sense::click());
+                        if response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(rect, palette.corner_radius(), palette.surface_hover);
+                        }
+                        let host = wooble_types::extract_host(&page.url);
+                        let title = if page.title.is_empty() { &host } else { &page.title };
+                        let icon = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 32.0), Vec2::splat(36.0));
+                        paint_letter(ui, icon, &host, title, 255);
+                        let line = Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.top() + 56.0), rect.right_bottom() - Vec2::new(6.0, 6.0));
+                        text_line(ui.painter(), line, Align::Center, title, egui::FontId::proportional(palette.font_size - 1.5), palette.fg);
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, title));
+                        if response.on_hover_text(&page.url).clicked() {
+                            actions.push(ViewportAction::Navigate { tab_id: tab.id, url: page.url.clone() });
+                        }
+                    }
+                });
+                ui.add_space(18.0);
+            }
+
+            if !sleeping.is_empty() {
+                ui.label(RichText::new("Продолжить").font(semibold(ui.ctx(), palette.font_size)).color(palette.fg));
+                ui.add_space(4.0);
+                let gap = 12.0;
+                let columns = if width >= 600.0 { 3 } else { 1 };
+                let card = Vec2::new((width - gap * (columns - 1) as f32) / columns as f32, 76.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for tab in sleeping.iter().take(columns) {
+                        let (rect, response) = ui.allocate_exact_size(card, Sense::click());
+                        let hot = response.hovered() || response.has_focus();
+                        ui.painter().rect_filled(rect, palette.corner_radius(), if hot { palette.surface_hover } else { palette.surface });
+                        let picture = Rect::from_min_size(rect.min + Vec2::splat(8.0), Vec2::new(96.0, 60.0));
+                        match preview_texture(ui.ctx(), tab) {
+                            Some((texture, _)) => {
+                                let whole = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                                ui.painter().image(texture, picture, whole, Color32::from_white_alpha(220));
+                            }
+                            None => {
+                                ui.painter().rect_filled(picture, palette.small_radius(), palette.bg_deep);
+                                paint_favicon(ui, Rect::from_center_size(picture.center(), Vec2::splat(24.0)), tab, false);
+                            }
+                        }
+                        let text = Rect::from_min_max(egui::pos2(picture.right() + 12.0, picture.top() + 6.0), rect.right_bottom() - Vec2::new(10.0, 14.0));
+                        let (top, bottom) = text.split_top_bottom_at_fraction(0.5);
+                        text_line(ui.painter(), top, Align::Min, &tab.title, egui::FontId::proportional(palette.font_size), palette.fg);
+                        text_line(ui.painter(), bottom, Align::Min, &tab.host(), egui::FontId::proportional(palette.font_size - 2.0), palette.muted);
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &tab.title));
+                        if response.on_hover_text(&tab.url).clicked() {
+                            actions.push(ViewportAction::Activate(tab.id));
+                        }
+                    }
+                });
+                ui.add_space(18.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                // Move a link that does not fit to the next row instead of breaking its words.
+                let fit = |ui: &mut Ui, text: &str| {
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let text = ui.painter().layout_no_wrap(text.to_owned(), font, palette.muted);
+                    let needed = text.size().x + 2.0 * ui.spacing().button_padding.x;
+                    if ui.available_size_before_wrap().x < needed {
+                        ui.end_row();
+                    }
+                };
+                let link = |text: &str| egui::Button::new(RichText::new(text).color(palette.muted)).fill(Color32::TRANSPARENT);
+                for (label, url) in [("История", "wooble://history"), ("Закладки", "wooble://bookmarks")] {
+                    fit(ui, label);
+                    if ui.add(link(label)).clicked() {
+                        actions.push(ViewportAction::Navigate { tab_id: tab.id, url: url.into() });
                     }
                 }
-            });
-            if ui
-                .button("History (Ctrl+H)")
-                .on_hover_text("Open native zero-RAM browsing history")
-                .clicked()
-            {
-                actions.push(ViewportAction::Navigate {
-                    tab_id: tab.id,
-                    url: "wooble://history".into(),
+                fit(ui, "Тема");
+                ui.menu_button(RichText::new("Тема").color(palette.muted), |ui| {
+                    for preset in crate::presets::PRESETS {
+                        if ui.button(preset.name).clicked() {
+                            actions.push(ViewportAction::PreviewTheme(preset.source));
+                            ui.close();
+                        }
+                    }
                 });
-            }
-            if ui
-                .button("Bookmarks (Ctrl+Shift+O)")
-                .on_hover_text("Open native zero-RAM bookmarks manager")
-                .clicked()
-            {
-                actions.push(ViewportAction::Navigate {
-                    tab_id: tab.id,
-                    url: "wooble://bookmarks".into(),
-                });
-            }
-            render_chromium_import_menu(
-                ui,
-                library_state,
-                importing_chromium,
-                palette,
-                library_actions,
-            );
-            #[cfg(windows)]
-            {
-                let reg_label = if library_state.is_windows_registered() {
-                    "Default Browser Settings"
-                } else {
-                    "Set as Default Browser"
-                };
+                fit(ui, "Настройки .wbl");
+                if ui.add(link("Настройки .wbl")).clicked() {
+                    actions.push(ViewportAction::OpenEditor);
+                }
+                fit(ui, "Импорт из Chrome или Edge");
+                render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
+                fit(ui, "Скачать списки блокировки");
+                if library_state.offer_filter_lists
+                    && ui
+                        .add(link("Скачать списки блокировки"))
+                        .on_hover_text("Сейчас работает только встроенный список. Скачать EasyList, EasyPrivacy и Peter Lowe")
+                        .clicked()
+                {
+                    library_actions.push(LibraryAction::DownloadFilterLists);
+                }
+                #[cfg(windows)]
+                fit(ui, "Сделать браузером по умолчанию");
+                #[cfg(windows)]
                 if ui
-                    .button(reg_label)
-                    .on_hover_text("Register Wooble in Windows (HKCU, no admin) & open Default Apps")
+                    .add(link(if library_state.is_windows_registered() {
+                        "Браузер по умолчанию"
+                    } else {
+                        "Сделать браузером по умолчанию"
+                    }))
+                    .on_hover_text("Откроет параметры Windows")
                     .clicked()
                 {
                     library_actions.push(LibraryAction::RegisterDefaultBrowser);
                 }
-            }
-        });
-        ui.add_space(6.0);
-        if !start_bookmarks.is_empty() {
-            ui.add_space(10.0);
-            ui.label(RichText::new("Bookmarks").strong());
-            ui.horizontal_wrapped(|ui| {
-                for page in start_bookmarks {
-                    let title = if page.title.is_empty() { &page.url } else { &page.title };
-                    if ui.button(title).on_hover_text(&page.url).clicked() {
-                        actions.push(ViewportAction::Navigate { tab_id: tab.id, url: page.url.clone() });
-                    }
+                let version = concat!("Wooble ", env!("CARGO_PKG_VERSION"));
+                fit(ui, version);
+                if ui.add(link(version)).on_hover_text("Открыть страницу выпусков").clicked() {
+                    let url = "https://github.com/HuhDept/Wooble/releases".into();
+                    actions.push(ViewportAction::Navigate { tab_id: tab.id, url });
                 }
             });
-        }
-    }
-
-    // Interactive action row
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Test .wbl Rules (Simulate Sub-Requests)")
-                        .strong()
-                        .color(palette.accent_fg),
-                )
-                .fill(palette.accent)
-                .stroke(Stroke::NONE)
-                .corner_radius(palette.small_radius()),
-            )
-            .on_hover_text("Run realistic tracker + asset sub-requests through your .wbl rules")
-            .clicked()
-        {
-            actions.push(ViewportAction::SimulateProbe);
-        }
-
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(if tab.pinned { "Unpin Tab" } else { "Pin Tab" })
-                        .color(palette.fg),
-                )
-                .fill(palette.bg_deep)
-                .stroke(Stroke::new(1.0, palette.border))
-                .corner_radius(palette.small_radius()),
-            )
-            .clicked()
-        {
-            actions.push(ViewportAction::TogglePin(tab.id));
-        }
-
-        if ui
-            .add(
-                egui::Button::new(RichText::new("Customize .wbl").color(palette.fg))
-                    .fill(palette.bg_deep)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(palette.small_radius()),
-            )
-            .clicked()
-        {
-            actions.push(ViewportAction::OpenEditor);
-        }
-    });
-
-    ui.add_space(16.0);
-
-    // 3-card live telemetry strip
-    let card_avail = ui.available_width();
-    let cols = if card_avail >= 560.0 { 3 } else { 1 };
-    let card_w = if cols == 3 {
-        ((card_avail - 20.0) / 3.0).max(150.0)
-    } else {
-        card_avail.max(180.0)
-    };
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-
-        metric_card(
-            ui,
-            card_w,
-            "LIVE ENGINE VIEWS",
-            &format!("{} active", stats.active_views),
-            &format!(
-                "Process RSS: {:.1} MB · Tab footprint ~{:.1} MB",
-                stats.process_ram_mb, tab.estimated_ram_mb
-            ),
-            palette.accent,
-            palette,
-        );
-        metric_card(
-            ui,
-            card_w,
-            "HIBERNATION SAVINGS",
-            &format!("~{:.0} MB saved", stats.estimated_ram_saved_mb),
-            &format!(
-                "{} sleeping tabs of {} total",
-                stats.hibernated_tabs, stats.total_tabs
-            ),
-            palette.success,
-            palette,
-        );
-        metric_card(
-            ui,
-            card_w,
-            "NETWORK SHIELD",
-            &format!("{} blocked", stats.blocked_requests),
-            &format!(
-                "{} allowed · History {}/{}",
-                stats.allowed_requests,
-                tab.history_index + 1,
-                tab.history.len()
-            ),
-            if stats.blocked_requests > 0 {
-                palette.success
-            } else {
-                palette.muted
-            },
-            palette,
-        );
-    });
-
-    ui.add_space(18.0);
-    ui.label(
-        RichText::new("QUICK LAUNCH & RULE PLAYGROUND")
-            .monospace()
-            .size(11.0)
-            .strong()
-            .color(palette.muted),
-    );
-    ui.add_space(8.0);
-
-    // Responsive Quick-Launch Site Cards
-    let grid_w = ui.available_width();
-    let site_cols = if grid_w >= 640.0 {
-        3
-    } else if grid_w >= 400.0 {
-        2
-    } else {
-        1
-    };
-    let site_card_w = ((grid_w - (site_cols as f32 - 1.0) * 10.0) / site_cols as f32).max(165.0);
-
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-        for site in QUICK_SITES {
-            let is_current = tab.url == site.url;
-            let frame_resp = Frame::NONE
-                .fill(if is_current {
-                    palette.surface_active
-                } else {
-                    palette.bg_deep
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if is_current {
-                        palette.accent
-                    } else {
-                        palette.border
-                    },
-                ))
-                .corner_radius(palette.corner_radius())
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width((site_card_w - 26.0).max(120.0));
-                    ui.horizontal(|ui| {
-                        let (tag_fg, tag_bg) = if site.tag.contains("BLOCK") {
-                            (palette.danger, palette.danger_soft)
-                        } else if site.tag.contains("JS OFF") {
-                            (palette.warning, palette.warning_soft)
-                        } else if site.tag.contains("KEEP") {
-                            (palette.success, palette.success_soft)
-                        } else {
-                            (palette.accent, palette.accent_soft)
-                        };
-                        chip_label(ui, site.tag, tag_fg, tag_bg, palette);
-                    });
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(site.title).strong().color(palette.fg));
-                    ui.label(
-                        RichText::new(site.url)
-                            .monospace()
-                            .size(10.5)
-                            .color(palette.accent),
-                    );
-                    ui.add_space(3.0);
-                    ui.label(RichText::new(site.note).small().color(palette.muted));
-                })
-                .response;
-
-            let click = ui.interact(
-                frame_resp.rect,
-                ui.scope_id().with(("quick_site", tab.id, site.url)),
-                egui::Sense::click(),
-            );
-            if click.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if click.clicked() {
-                actions.push(ViewportAction::Navigate {
-                    tab_id: tab.id,
-                    url: site.url.to_string(),
-                });
-            }
-        }
+        });
     });
 }
 
@@ -1432,21 +1298,21 @@ fn render_empty_state(ui: &mut Ui, palette: &UiPalette, actions: &mut Vec<Viewpo
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Wooble Browser")
+                        RichText::new("Пусто")
                             .size(palette.font_size + 8.0)
                             .strong()
                             .color(palette.fg),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("No active tabs in this workspace.")
+                        RichText::new("В этом пространстве нет вкладок.")
                             .color(palette.muted),
                     );
                     ui.add_space(14.0);
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("+ Open New Tab")
+                                RichText::new("Новая вкладка")
                                     .strong()
                                     .color(palette.accent_fg),
                             )
@@ -1461,41 +1327,6 @@ fn render_empty_state(ui: &mut Ui, palette: &UiPalette, actions: &mut Vec<Viewpo
                 });
             });
     });
-}
-
-fn metric_card(
-    ui: &mut Ui,
-    width: f32,
-    label: &str,
-    value: &str,
-    sub: &str,
-    accent: Color32,
-    palette: &UiPalette,
-) {
-    Frame::NONE
-        .fill(palette.bg_deep)
-        .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(palette.corner_radius())
-        .inner_margin(Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width((width - 26.0).max(120.0));
-            ui.label(
-                RichText::new(label)
-                    .monospace()
-                    .size(10.0)
-                    .strong()
-                    .color(palette.muted),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(value)
-                    .size(palette.font_size + 4.0)
-                    .strong()
-                    .color(accent),
-            );
-            ui.add_space(2.0);
-            ui.label(RichText::new(sub).small().color(palette.muted));
-        });
 }
 
 fn chip_label(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, palette: &UiPalette) {

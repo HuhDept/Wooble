@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 use wooble_engine::{EngineCursor, FrameBuffer, RendererMode};
-use wooble_types::{TabSnapshot, extract_host};
+use wooble_types::{Action, TabSnapshot, extract_host};
 
 /// Estimated RAM footprint (in MB) of an active web engine view.
 pub const ACTIVE_TAB_RAM_MB: f32 = 42.0;
@@ -157,6 +157,9 @@ pub struct ClosedTab {
     pub history_index: usize,
 }
 
+/// Back/forward entries kept (and saved to the session) per tab.
+const MAX_TAB_HISTORY: usize = 50;
+
 /// A browser tab managed by [`crate::BrowserCore`].
 #[derive(Debug, Clone)]
 pub struct Tab {
@@ -173,6 +176,11 @@ pub struct Tab {
     pub renderer: RendererMode,
     pub history: Vec<String>,
     pub history_index: usize,
+    /// The browser started the current load, so its final address (after redirects) replaces the
+    /// current history entry instead of adding one that "Back" could never get past.
+    pub(crate) own_load: bool,
+    /// `on tab.idle` actions already run for the current idle period.
+    pub(crate) idle_ran: Vec<Action>,
     pub last_active: Instant,
     /// Extra synthetic idle seconds added to elapsed time (useful for testing/simulation).
     pub extra_idle_secs: u64,
@@ -192,6 +200,8 @@ impl Tab {
             workspace_id,
             history: vec![url.clone()],
             history_index: 0,
+            own_load: true,
+            idle_ran: Vec::new(),
             url,
             title,
             state: TabState::Active,
@@ -211,6 +221,15 @@ impl Tab {
             preview: None,
             favicon: None,
         }
+    }
+
+    /// Record a navigation: drops forward entries and keeps the newest [`MAX_TAB_HISTORY`].
+    pub fn push_history(&mut self, url: String) {
+        self.history.truncate(self.history_index + 1);
+        self.history.push(url);
+        let excess = self.history.len().saturating_sub(MAX_TAB_HISTORY);
+        self.history.drain(..excess);
+        self.history_index = self.history.len() - 1;
     }
 
     /// Lowercase hostname extracted from the current URL.

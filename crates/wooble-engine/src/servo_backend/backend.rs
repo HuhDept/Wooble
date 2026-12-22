@@ -8,7 +8,7 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn name(&self) -> &'static str {
-        "Servo 0.9.0 · Software WebRender (0% GPU Idle)"
+        "Servo 0.9.0 · WebRender (OpenGL)"
     }
 
     fn create_view(&mut self, tab_id: u64, url: &str, width: u32, height: u32, js_enabled: bool) {
@@ -27,7 +27,7 @@ impl WebEngineBackend for ServoEngine {
         let is_private = self.private_tabs.contains(&tab_id);
         if !self.temporary_storage && is_private {
             let (ua, renderer, early_content) = self.tab_private_settings(tab_id);
-            if self.private_worker.create_view(
+            self.private_worker.create_view(
                 tab_id,
                 url,
                 width,
@@ -36,9 +36,8 @@ impl WebEngineBackend for ServoEngine {
                 ua,
                 renderer,
                 &early_content,
-            ) {
-                return;
-            }
+            );
+            return;
         }
 
         let w = width.max(64);
@@ -111,7 +110,7 @@ impl WebEngineBackend for ServoEngine {
             content.manager = Some(user_content_manager.clone());
             content.sync_to_manager(js_enabled, cosmetic.as_ref());
         }
-        let Some((rendering_context, actual_mode)) =
+        let Some((rendering_context, reader, actual_mode)) =
             Self::create_rendering_context(renderer, width, height)
         else {
             return false;
@@ -119,6 +118,7 @@ impl WebEngineBackend for ServoEngine {
         let webview = request
             .builder(rendering_context.clone())
             .user_content_manager(user_content_manager)
+            .scripting_enabled(js_enabled)
             .hidpi_scale_factor(Scale::new(scale_factor))
             .delegate(self.delegate.clone())
             .build();
@@ -132,6 +132,7 @@ impl WebEngineBackend for ServoEngine {
             let mut state = self.shared.borrow_mut();
             state.webview_to_tab.insert(webview.id(), tab_id);
             state.tab_js_enabled.insert(tab_id, js_enabled);
+            state.gate.update_page(webview.id(), |page| page.js_blocked = !js_enabled);
             state.is_tab_visible(tab_id)
         };
         if !is_visible {
@@ -153,7 +154,7 @@ impl WebEngineBackend for ServoEngine {
                 },
                 live: Some(LiveServoView {
                     webview,
-                    reader: FrameReader::new(rendering_context.clone()),
+                    reader,
                     rendering_context,
                     renderer_mode: actual_mode,
                     frame: None,
@@ -180,8 +181,14 @@ impl WebEngineBackend for ServoEngine {
         state.tab_js_enabled.remove(&tab_id);
         state.tab_renderers.remove(&tab_id);
         state.tab_content.remove(&tab_id);
-        state.pending_initial_loads.remove(&tab_id);
-        state.allowed_ua_navigations.remove(&tab_id);
+    }
+
+    fn open_as_page(&mut self, tab_id: u64, url: &str) {
+        if self.private_worker.has_tab(tab_id) {
+            self.private_worker.open_as_page(tab_id, url);
+        } else {
+            self.shared.borrow_mut().not_downloads.insert(url.to_string());
+        }
     }
 
     fn navigate(&mut self, tab_id: u64, url: &str) {
@@ -222,24 +229,16 @@ impl WebEngineBackend for ServoEngine {
 
         if !needs_respawn && let Some(live) = &slot.live {
             if let Ok(parsed) = Url::parse(url) {
-                let ua = {
-                    let mut state = self.shared.borrow_mut();
-                    state.pending_initial_loads.remove(&tab_id);
-                    let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
-                    let cosmetic = state.cosmetic_filter.clone();
-                    let content = state.tab_content.entry(tab_id).or_default();
-                    content.host = extract_host(url);
-                    content.sync_to_manager(js_enabled, cosmetic.as_ref());
-                    let ua = content.user_agent.clone();
-                    if ua.is_some() {
-                        state
-                            .allowed_ua_navigations
-                            .insert(tab_id, parsed.as_str().to_string());
-                    }
-                    ua
-                };
+                let mut state = self.shared.borrow_mut();
+                state.activations.remove(&tab_id);
+                let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
+                let cosmetic = state.cosmetic_filter.clone();
+                let content = state.tab_content.entry(tab_id).or_default();
+                content.host = extract_host(url);
+                content.sync_to_manager(js_enabled, cosmetic.as_ref());
+                drop(state);
                 slot.info.loaded = false;
-                load_url_with_user_agent(&live.webview, parsed, ua.as_deref());
+                live.webview.load(parsed);
             }
         } else {
             let (w, h, scale, page_zoom) = (
@@ -324,26 +323,13 @@ impl WebEngineBackend for ServoEngine {
                 self.navigate(tab_id, &target_url);
                 return;
             }
-            let ua = {
-                let mut state = self.shared.borrow_mut();
-                let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
-                let cosmetic = state.cosmetic_filter.clone();
-                let content = state.tab_content.entry(tab_id).or_default();
-                content.sync_to_manager(js_enabled, cosmetic.as_ref());
-                content.user_agent.clone()
-            };
-            if let Some(ua) = ua
-                && let Some(current_url) = live.webview.url()
-                && matches!(current_url.scheme(), "http" | "https")
-            {
-                self.shared
-                    .borrow_mut()
-                    .allowed_ua_navigations
-                    .insert(tab_id, current_url.as_str().to_string());
-                load_url_with_user_agent(&live.webview, current_url, Some(&ua));
-            } else {
-                live.webview.reload();
-            }
+            let mut state = self.shared.borrow_mut();
+            let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
+            let cosmetic = state.cosmetic_filter.clone();
+            let content = state.tab_content.entry(tab_id).or_default();
+            content.sync_to_manager(js_enabled, cosmetic.as_ref());
+            drop(state);
+            live.webview.reload();
         }
     }
 
@@ -459,6 +445,10 @@ impl WebEngineBackend for ServoEngine {
         }
         if let Some(slot) = self.slots.get_mut(&tab_id) {
             slot.info.js_enabled = enabled;
+            if let Some(live) = &slot.live {
+                live.webview.set_scripting_enabled(enabled);
+                self.shared.borrow().gate.update_page(live.webview.id(), |page| page.js_blocked = !enabled);
+            }
         }
     }
 
@@ -509,6 +499,16 @@ impl WebEngineBackend for ServoEngine {
         if self.shared.borrow().pending_clicks.contains_key(&tab_id) {
             self.queued_input.entry(tab_id).or_default().push(input);
             return;
+        }
+
+        if matches!(
+            input,
+            EngineInput::MouseDown { .. } | EngineInput::MouseUp { .. } | EngineInput::KeyDown { .. }
+        ) {
+            self.shared.borrow_mut().activations.insert(
+                tab_id,
+                Activation { at: Some(Instant::now()), downloads: 0 },
+            );
         }
 
         let webview = live.webview.clone();
@@ -603,10 +603,7 @@ impl WebEngineBackend for ServoEngine {
                 if is_scroll_key {
                     self.delegate.capture_scroll_y(tab_id, &webview, false);
                 } else if is_enter {
-                    self.shared
-                        .borrow_mut()
-                        .events
-                        .push(EngineEvent::FormDirtyChanged { tab_id, dirty: false });
+                    self.delegate.check_typed_text(tab_id, &webview);
                 }
             }
             EngineInput::KeyUp { key, modifiers } => {
@@ -982,7 +979,7 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn set_request_filter(&mut self, filter: Option<RequestFilter>) {
-        self.shared.borrow_mut().request_filter = filter;
+        self.shared.borrow().gate.set_filter(filter);
     }
 
     fn set_tab_open_filter(&mut self, filter: Option<TabOpenFilter>) {
@@ -994,21 +991,11 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn set_tab_user_agent(&mut self, tab_id: u64, user_agent: Option<String>) {
-        let mut state = self.shared.borrow_mut();
-        let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
-        let cosmetic = state.cosmetic_filter.clone();
-        let content = state.tab_content.entry(tab_id).or_default();
-        content.user_agent = user_agent;
-        content.sync_to_manager(js_enabled, cosmetic.as_ref());
+        self.shared.borrow_mut().tab_content.entry(tab_id).or_default().user_agent = user_agent;
     }
 
-    fn set_early_page_content(&mut self, tab_id: u64, content_entries: Vec<PageInjection>) {
-        let mut state = self.shared.borrow_mut();
-        let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
-        let cosmetic = state.cosmetic_filter.clone();
-        let content = state.tab_content.entry(tab_id).or_default();
-        content.injections = content_entries;
-        content.sync_to_manager(js_enabled, cosmetic.as_ref());
+    fn set_early_page_content(&mut self, tab_id: u64, content: Vec<PageInjection>) {
+        self.shared.borrow_mut().tab_content.entry(tab_id).or_default().injections = content;
     }
 
     fn inject_page_content(&mut self, tab_id: u64, url: &str, content: Vec<PageInjection>) {
@@ -1113,7 +1100,8 @@ impl WebEngineBackend for ServoEngine {
                 self.delegate.capture_scroll_y(tab_id, &live.webview, true);
                 // Immediately drop the large uncompressed RGBA frame buffer (8-15 MiB)
                 // when a tab goes to background, retaining only a compact thumbnail for hibernation.
-                let shown = live.frame.take();
+                let shown = live.reader.shared_thumbnail().or_else(|| live.frame.take());
+                live.frame = None;
                 if live.reader.release() {
                     self.shared.borrow_mut().deferred_hidden_frames.insert(tab_id);
                 }
@@ -1148,6 +1136,24 @@ impl WebEngineBackend for ServoEngine {
             servo.network_manager().clear_cache();
         }
         self.private_worker.clear_http_cache();
+    }
+
+    fn clear_site_data(&mut self) -> std::io::Result<()> {
+        // Servo has no call to erase IndexedDB, CacheStorage, saved HTTP logins or HSTS.
+        if let Some(dir) = self.profile_dir.as_ref().filter(|dir| dir.is_dir()) {
+            std::fs::write(dir.join(lifecycle::ERASE_MARKER), "")?;
+        }
+        if let Some(servo) = &self.servo {
+            let manager = servo.site_data_manager();
+            manager.clear_cookies(None);
+            let storage = StorageType::Local | StorageType::Session;
+            let sites: Vec<String> = manager.site_data(storage).iter().map(|site| site.name()).collect();
+            manager.clear_site_data(&sites.iter().map(String::as_str).collect::<Vec<_>>(), storage);
+            servo.network_manager().clear_cache();
+        } else if let Some(dir) = &self.profile_dir {
+            lifecycle::erase_marked_profile(dir)?;
+        }
+        Ok(())
     }
 
     fn trigger_memory_pressure(&mut self) {
@@ -1209,10 +1215,16 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn drain_events(&mut self) -> Vec<EngineEvent> {
-        let mut events = std::mem::take(&mut self.shared.borrow_mut().events);
+        let mut events = {
+            let mut state = self.shared.borrow_mut();
+            for (webview_id, checked) in state.gate.take_passed() {
+                state.observe_request(webview_id, checked);
+            }
+            std::mem::take(&mut state.events)
+        };
         for event in &mut events {
             match event {
-                EngineEvent::UrlChanged { tab_id, url } => {
+                EngineEvent::UrlChanged { tab_id, url, .. } => {
                     if let Some(slot) = self.slots.get_mut(tab_id) {
                         slot.info.url.clone_from(url);
                     }
@@ -1315,11 +1327,13 @@ impl WebEngineBackend for ServoEngine {
         }
         for tab_id in dirty {
             if let Some(live) = self.slots.get_mut(&tab_id).and_then(|s| s.live.as_mut())
-                && !live.reader.capture()
+                && !live.reader.capture(&mut live.frame, &mut live.generation)
             {
                 self.shared.borrow_mut().dirty_frames.insert(tab_id);
             }
         }
         restore_host_gl_context();
+        // Closed tabs may still be on screen until this frame's UI pass, so free them here.
+        crate::frame_gl::delete_retired_textures();
     }
 }

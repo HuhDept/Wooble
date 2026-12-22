@@ -8,6 +8,9 @@ use crate::theme::UiPalette;
 #[derive(Default)]
 pub(crate) struct WebDialogState {
     id: Option<u64>,
+    /// Tab of the previous dialog and whether the current one follows it.
+    last_tab: Option<u64>,
+    repeated: bool,
     input: String,
     auth_id: Option<u64>,
     auth_user: String,
@@ -26,13 +29,15 @@ impl WebDialogState {
         self.auth_pass.clear();
     }
 
+    /// The user's answer once there is one; `Some(None)` means "close the tab". That button comes
+    /// with the second dialog, because `while (true) alert()` leaves no other way out.
     pub(crate) fn render(
         &mut self,
         ctx: &Context,
         dialog: &PageDialog,
         host: &str,
         palette: &UiPalette,
-    ) -> Option<PageDialogResponse> {
+    ) -> Option<Option<PageDialogResponse>> {
         let opening = self.id != Some(dialog.id);
         let (title, default) = match &dialog.kind {
             PageDialogKind::Alert => ("Сообщение страницы", None),
@@ -41,6 +46,7 @@ impl WebDialogState {
         };
         if opening {
             self.id = Some(dialog.id);
+            self.repeated = self.last_tab.replace(dialog.tab_id) == Some(dialog.tab_id);
             self.input = default.cloned().unwrap_or_default();
         }
 
@@ -93,9 +99,11 @@ impl WebDialogState {
                         ok.request_focus();
                     }
                     if dialog.kind != PageDialogKind::Alert && ui.button("Отмена").clicked() {
-                        Some(PageDialogResponse::Cancel)
+                        Some(Some(PageDialogResponse::Cancel))
+                    } else if self.repeated && ui.button("Закрыть вкладку").clicked() {
+                        Some(None)
                     } else if ok.clicked() || enter {
-                        Some(PageDialogResponse::Accept(std::mem::take(&mut self.input)))
+                        Some(Some(PageDialogResponse::Accept(std::mem::take(&mut self.input))))
                     } else {
                         None
                     }
@@ -105,7 +113,7 @@ impl WebDialogState {
         let dismissed = modal.inner.is_none() && modal.should_close();
         modal
             .inner
-            .or(dismissed.then_some(PageDialogResponse::Cancel))
+            .or(dismissed.then_some(Some(PageDialogResponse::Cancel)))
     }
 
     pub(crate) fn render_permission(
@@ -126,18 +134,18 @@ impl WebDialogState {
             )
             .show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.heading("Permission Request");
-                let site = if host.is_empty() { "This page" } else { host };
+                ui.heading("Запрос разрешения");
+                let site = if host.is_empty() { "Эта страница" } else { host };
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!("{site} wants to access: {}", perm.feature))
+                    RichText::new(format!("{site} просит доступ: {}", perm.feature))
                         .color(palette.fg),
                 );
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Allow").clicked() {
+                    if ui.button("Разрешить").clicked() {
                         Some(true)
-                    } else if ui.button("Deny").clicked() {
+                    } else if ui.button("Запретить").clicked() {
                         Some(false)
                     } else {
                         None
@@ -174,13 +182,13 @@ impl WebDialogState {
             .show(ctx, |ui| {
                 ui.set_width(400.0);
                 ui.heading(if auth.for_proxy {
-                    "Proxy Authentication"
+                    "Вход на прокси-сервер"
                 } else {
-                    "Sign in"
+                    "Войти"
                 });
                 ui.label(RichText::new(&auth.url).small().color(palette.muted));
                 ui.add_space(8.0);
-                ui.label("Username");
+                ui.label("Имя пользователя");
                 let user_field = ui.add(
                     egui::TextEdit::singleline(&mut self.auth_user)
                         .desired_width(f32::INFINITY),
@@ -189,7 +197,7 @@ impl WebDialogState {
                     user_field.request_focus();
                 }
                 ui.add_space(6.0);
-                ui.label("Password");
+                ui.label("Пароль");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.auth_pass)
                         .password(true)
@@ -197,12 +205,12 @@ impl WebDialogState {
                 );
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Sign in").clicked() || enter {
+                    if ui.button("Войти").clicked() || enter {
                         Some(Some((
                             std::mem::take(&mut self.auth_user),
                             std::mem::take(&mut self.auth_pass),
                         )))
-                    } else if ui.button("Cancel").clicked() {
+                    } else if ui.button("Отмена").clicked() {
                         Some(None)
                     } else {
                         None
@@ -330,6 +338,7 @@ pub(crate) fn verify_dialogs_on_servo(
             assert!(frame(vec![key(Key::A, egui::Modifiers::COMMAND), replace]).is_none());
         }
         let response = frame(vec![key(submit, egui::Modifiers::NONE)])
+            .flatten()
             .unwrap_or_else(|| panic!("modal did not answer {message:?}"));
         core.engine.respond_to_page_dialog(dialog.id, response);
         assert!(core.engine.page_dialog().is_none());

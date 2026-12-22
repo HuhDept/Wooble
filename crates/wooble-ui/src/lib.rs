@@ -2,6 +2,7 @@
 
 pub mod downloads_ui;
 mod find_bar;
+pub mod icons;
 mod inspector;
 mod internal_pages;
 pub mod keybinds;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use wooble_core::BrowserCore;
 use wooble_engine::WebEngineBackend;
-use wooble_types::{LangDiagnostic, ScriptEngine, TabLayout, ThemeConfig};
+use wooble_types::{LangDiagnostic, ScriptEngine, ThemeConfig};
 
 use crate::theme::{UiPalette, apply_egui_theme};
 use crate::viewport::CachedPageTexture;
@@ -49,6 +50,44 @@ const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Maximum wait before re-checking idle tab hibernation policy when background tabs are live.
 const MAX_POLICY_REPAINT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Shortest gap between redraws requested by the engine. Servo wakes the window several times per
+/// page frame, and without a gap each wake redraws everything at the monitor's full rate.
+/// A page frame takes two redraws, so from 8 ms up pages animate below 60 fps.
+const ENGINE_REPAINT_INTERVAL: Duration = Duration::from_millis(7);
+
+/// Redraws are not held back this long after user input, so scrolling and typing stay immediate.
+const INTERACTIVE_PERIOD: Duration = Duration::from_millis(500);
+
+/// Merges the engine's wake-ups into evenly spaced redraws.
+#[derive(Clone)]
+struct RepaintPacer {
+    ctx: egui::Context,
+    /// Earliest time of the next redraw the engine may cause.
+    next: Arc<Mutex<Instant>>,
+}
+
+impl RepaintPacer {
+    fn new(ctx: egui::Context) -> Self {
+        Self { ctx, next: Arc::new(Mutex::new(Instant::now())) }
+    }
+
+    fn frame_started(&self, now: Instant, last_input: Option<Instant>) {
+        let interactive = last_input.is_some_and(|at| now.duration_since(at) < INTERACTIVE_PERIOD);
+        let gap = if interactive { Duration::ZERO } else { ENGINE_REPAINT_INTERVAL };
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = now + gap;
+    }
+
+    fn delay(&self, now: Instant) -> Duration {
+        let next = *self.next.lock().unwrap_or_else(|e| e.into_inner());
+        // egui redraws twice for a zero delay.
+        next.saturating_duration_since(now).max(Duration::from_nanos(1))
+    }
+
+    fn request_repaint(&self) {
+        self.ctx.request_repaint_after(self.delay(Instant::now()));
+    }
+}
 
 /// Main eframe application shell hosting [`BrowserCore`] and the active [`ScriptEngine`].
 pub struct WoobleApp {
@@ -78,25 +117,11 @@ pub struct WoobleApp {
     incoming_urls: Option<Receiver<String>>,
     benchmark_start: Option<Instant>,
     benchmark_frames: u8,
+    repaint_pacer: Option<RepaintPacer>,
+    last_input: Option<Instant>,
 }
 
 impl WoobleApp {
-    pub fn new(
-        engine: Box<dyn WebEngineBackend>,
-        script: Box<dyn ScriptEngine>,
-        config_path: PathBuf,
-    ) -> Self {
-        Self::new_with_profile(
-            engine,
-            script,
-            config_path,
-            BrowserProfile::Default,
-            None,
-            Vec::new(),
-            None,
-        )
-    }
-
     fn new_with_profile(
         engine: Box<dyn WebEngineBackend>,
         mut script: Box<dyn ScriptEngine>,
@@ -107,13 +132,17 @@ impl WoobleApp {
         incoming_urls: Option<Receiver<String>>,
     ) -> Self {
         let mut core = BrowserCore::new(engine);
+        if let BrowserProfile::Portable(path) = &profile
+            && let Some(parent) = path.parent()
+        {
+            core.filters.set_dir(parent.join("filters"));
+        }
+        // Rules and block lists come first: restoring a session loads its active page right away.
+        core.load_installed_filters(script.as_mut());
+        core.sync_request_filter(script.as_ref());
+        core.sync_script_context(script.as_ref(), Some(&config_path));
         let restored = match profile {
-            BrowserProfile::Portable(path) => {
-                if let Some(parent) = path.parent() {
-                    core.filters.set_dir(parent.join("filters"));
-                }
-                core.open_profile_at(&path)
-            }
+            BrowserProfile::Portable(path) => core.open_profile_at(&path),
             BrowserProfile::Default => core.open_profile(),
             BrowserProfile::Private => {
                 core.workspaces.truncate(1);
@@ -123,11 +152,6 @@ impl WoobleApp {
                 false
             }
         };
-        // Load previously downloaded EasyList/EasyPrivacy lists before creating initial views.
-        core.load_installed_filters(script.as_mut());
-        core.sync_request_filter(script.as_ref());
-        core.sync_script_context(script.as_ref(), Some(&config_path));
-
         if !initial_urls.is_empty() {
             for url in initial_urls {
                 core.open_tab(&url, script.as_ref());
@@ -136,7 +160,9 @@ impl WoobleApp {
             core.open_tab("wooble://start", script.as_ref());
         }
 
-        let editor_buf = script.source().to_string();
+        // The file did not compile, so the defaults are in use. The first reload poll reports the errors,
+        // and the editor shows the file instead of defaults that would overwrite it.
+        let rejected = std::fs::read_to_string(&config_path).ok().filter(|text| text != script.source());
         let initial_url = core
             .active_tab()
             .map(|t| t.url.clone())
@@ -144,7 +170,9 @@ impl WoobleApp {
         let initial_id = core.active_tab_id;
         let last_file_mtime = std::fs::metadata(&config_path)
             .and_then(|m| m.modified())
-            .ok();
+            .ok()
+            .filter(|_| rejected.is_none());
+        let editor_buf = rejected.unwrap_or_else(|| script.source().to_string());
 
         Self {
             core,
@@ -173,6 +201,8 @@ impl WoobleApp {
             incoming_urls,
             benchmark_start,
             benchmark_frames: 0,
+            repaint_pacer: None,
+            last_input: None,
         }
     }
 
@@ -182,11 +212,7 @@ impl WoobleApp {
         let timeout = policy.hibernate_after_secs;
         let mut soonest: Option<u64> = None;
         for tab in &self.core.tabs {
-            if tab.state.is_hibernated()
-                || Some(tab.id) == self.core.active_tab_id
-                || Some(tab.id) == self.core.split_tab_id
-                || tab.pinned
-            {
+            if !self.core.policy_may_hibernate(tab, policy) {
                 continue;
             }
             if timeout > 0 {
@@ -268,11 +294,11 @@ impl WoobleApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("wooble.wbl");
-                        self.core.push_toast(format!("Hot-reloaded {name}"));
+                        self.core.push_toast(format!("Настройки {name} перезагружены"));
                     }
                     Err(errs) => {
                         self.diagnostics = errs;
-                        self.core.push_toast("External .wbl edit had syntax errors");
+                        self.core.push_toast("В изменённом файле .wbl есть ошибки");
                     }
                 }
             }
@@ -316,6 +342,13 @@ impl WoobleApp {
 impl eframe::App for WoobleApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        if ctx.input(|input| !input.events.is_empty()) {
+            self.last_input = Some(now);
+        }
+        if let Some(pacer) = &self.repaint_pacer {
+            pacer.frame_started(now, self.last_input);
+        }
 
         // 1. Background maintenance: external hot-reload, single-instance URLs, filter updates, engine tick.
         let visible_tabs = (self.core.active_tab_id, self.core.split_tab_id);
@@ -370,8 +403,13 @@ impl eframe::App for WoobleApp {
                 .tab(dialog.tab_id)
                 .map(|tab| tab.host())
                 .unwrap_or_default();
-            if let Some(response) = self.web_dialog.render(&ctx, dialog, &host, &palette) {
-                self.core.engine.respond_to_page_dialog(dialog.id, response);
+            if let Some(answer) = self.web_dialog.render(&ctx, dialog, &host, &palette) {
+                match answer {
+                    Some(response) => self.core.engine.respond_to_page_dialog(dialog.id, response),
+                    None => {
+                        self.core.close_tab(dialog.tab_id);
+                    }
+                }
             }
         } else {
             self.web_dialog.clear();
@@ -398,16 +436,13 @@ impl eframe::App for WoobleApp {
         }
 
         // 4. Layout order:
-        //    - Horizontal tab strip (when `tabs: horizontal`) sits at the very top
+        //    - Tabs: a strip at the very top or a full-height sidebar
         //    - Top navigation bar
-        //    - Vertical tab sidebar (when `tabs: vertical(...)`)
         //    - Right live `.wbl` editor drawer
         //    - Central viewport (always added last)
-        let is_horizontal_tabs = matches!(self.script.theme().tabs, TabLayout::Horizontal);
         if !is_page_fullscreen {
-            if is_horizontal_tabs {
-                tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
-            }
+            // The sidebar takes the full window height, so it comes before the top bar too.
+            tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
 
             topbar::render_topbar(
                 ui,
@@ -419,10 +454,6 @@ impl eframe::App for WoobleApp {
                 &mut self.url_synced_id,
                 &mut self.url_synced_value,
             );
-
-            if !is_horizontal_tabs {
-                tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
-            }
 
             overlays::render_config_drawer(
                 ui,
@@ -499,10 +530,13 @@ impl eframe::App for WoobleApp {
                 self.benchmark_start = None;
             }
         }
-        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id)
-            || self.core.engine.has_pending_activity()
-        {
+        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id) {
             ctx.request_repaint();
+        } else if self.core.engine.has_pending_activity() {
+            match &self.repaint_pacer {
+                Some(pacer) => pacer.request_repaint(),
+                None => ctx.request_repaint(),
+            }
         } else if !self.core.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(32));
         } else if self.core.downloads.items().iter().any(|item| item.is_active())
@@ -520,40 +554,6 @@ impl eframe::App for WoobleApp {
 }
 
 /// Launch the native Wooble browser window with the supplied engine, `.wbl` script engine, and config path.
-pub fn run_wooble(
-    engine: Box<dyn WebEngineBackend>,
-    script: Box<dyn ScriptEngine>,
-    config_path: PathBuf,
-) -> eframe::Result {
-    run_wooble_with_profile(engine, script, config_path, BrowserProfile::Default)
-}
-
-pub fn run_wooble_with_profile(
-    engine: Box<dyn WebEngineBackend>,
-    script: Box<dyn ScriptEngine>,
-    config_path: PathBuf,
-    profile: BrowserProfile,
-) -> eframe::Result {
-    run_wooble_with_options(engine, script, config_path, profile, None)
-}
-
-pub fn run_wooble_with_options(
-    engine: Box<dyn WebEngineBackend>,
-    script: Box<dyn ScriptEngine>,
-    config_path: PathBuf,
-    profile: BrowserProfile,
-    benchmark_start: Option<Instant>,
-) -> eframe::Result {
-    run_wooble_with_ipc(
-        engine,
-        script,
-        config_path,
-        profile,
-        benchmark_start,
-        LaunchIpc::default(),
-    )
-}
-
 pub fn run_wooble_with_ipc(
     mut engine: Box<dyn WebEngineBackend>,
     script: Box<dyn ScriptEngine>,
@@ -576,9 +576,10 @@ pub fn run_wooble_with_ipc(
         options,
         Box::new(move |cc| {
             wooble_engine::capture_host_gl_context();
-            let egui_ctx = cc.egui_ctx.clone();
+            let pacer = RepaintPacer::new(cc.egui_ctx.clone());
+            let waker_pacer = pacer.clone();
             let repaint_waker: Arc<dyn Fn() + Send + Sync> =
-                Arc::new(move || egui_ctx.request_repaint());
+                Arc::new(move || waker_pacer.request_repaint());
             engine.set_repaint_waker(repaint_waker.clone());
             if let Some(slot) = ipc.wake_slot
                 && let Ok(mut guard) = slot.lock()
@@ -605,8 +606,9 @@ pub fn run_wooble_with_ipc(
                     }
                 });
             cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            theme::install_fonts(&cc.egui_ctx);
             apply_egui_theme(&cc.egui_ctx, script.theme());
-            Ok(Box::new(WoobleApp::new_with_profile(
+            let mut app = WoobleApp::new_with_profile(
                 engine,
                 script,
                 config_path,
@@ -614,7 +616,47 @@ pub fn run_wooble_with_ipc(
                 benchmark_start,
                 ipc.initial_urls,
                 ipc.incoming_urls,
-            )))
+            );
+            app.repaint_pacer = Some(pacer);
+            Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_config_is_reported_and_kept_in_the_editor() {
+        let config = std::env::temp_dir().join(format!("wooble-broken-{}.wbl", std::process::id()));
+        std::fs::write(&config, "theme {{{").unwrap();
+        let script = wooble_lang::WoobleRuntime::default_runtime();
+        let mut app = WoobleApp::new_with_profile(
+            Box::new(wooble_engine::StubEngine::new()), Box::new(script), config.clone(),
+            BrowserProfile::Private, None, Vec::new(), None,
+        );
+        app.last_mtime_poll -= HOT_RELOAD_POLL_INTERVAL;
+        app.poll_external_hot_reload();
+        let _ = std::fs::remove_file(config);
+        assert_eq!(app.editor_buf, "theme {{{");
+        assert!(!app.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn engine_repaints_are_spaced_except_after_input() {
+        let pacer = RepaintPacer::new(egui::Context::default());
+        let start = Instant::now() + Duration::from_secs(10);
+        let soon = start + Duration::from_millis(2);
+        let at_once = Duration::from_nanos(1);
+
+        pacer.frame_started(start, None);
+        assert_eq!(pacer.delay(soon), ENGINE_REPAINT_INTERVAL - Duration::from_millis(2));
+        assert_eq!(pacer.delay(start + Duration::from_secs(1)), at_once);
+
+        pacer.frame_started(start, Some(start));
+        assert_eq!(pacer.delay(soon), at_once);
+        pacer.frame_started(start, Some(start - INTERACTIVE_PERIOD));
+        assert!(pacer.delay(soon) > at_once);
+    }
 }

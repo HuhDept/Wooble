@@ -7,12 +7,17 @@ impl BrowserCore {
     pub fn sync_request_filter(&mut self, script: &dyn ScriptEngine) {
         self.engine
             .set_request_filter(script.snapshot_request_filter());
-        self.engine
-            .set_tab_open_filter(script.snapshot_tab_open_filter());
+        self.tab_open_rules = script.snapshot_tab_open_filter();
+        self.sync_tab_open_filter();
         self.engine
             .set_cosmetic_filter(script.snapshot_cosmetic_filter());
         self.engine
             .set_ram_budget_mib(script.memory_policy().ram_budget_mib);
+    }
+
+    pub(crate) fn sync_tab_open_filter(&mut self) {
+        self.engine
+            .set_tab_open_filter(self.with_site_js_prefs(self.tab_open_rules.clone()));
     }
 
     /// Load already-installed managed EasyList/EasyPrivacy files into `script` and the engine.
@@ -27,9 +32,9 @@ impl BrowserCore {
     /// Start downloading/refreshing EasyList, EasyPrivacy, and Peter Lowe filter lists in the background.
     pub fn start_filter_update(&mut self) {
         if self.filters.start_update() {
-            self.push_toast("Updating EasyList + EasyPrivacy filter lists…");
+            self.push_toast("Обновляю списки блокировки…");
         } else {
-            self.push_toast("Filter list update is already in progress");
+            self.push_toast("Списки блокировки уже обновляются");
         }
     }
 
@@ -42,12 +47,12 @@ impl BrowserCore {
                     let (domains, cosmetic) = script.load_managed_blocklists(&files);
                     self.sync_request_filter(script);
                     self.push_toast(format!(
-                        "Adblock updated: {domains} domains & {cosmetic} cosmetic rules"
+                        "Списки обновлены. Доменов: {domains}, скрытие элементов: {cosmetic}"
                     ));
                     return true;
                 }
                 Err(error) => {
-                    self.push_toast(format!("Filter list update failed: {error}"));
+                    self.push_toast(format!("Не удалось обновить списки: {error}"));
                 }
             }
         }

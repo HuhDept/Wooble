@@ -27,7 +27,7 @@ use wooble_types::{CosmeticFilter, RequestFilter, RuleDecision, TabOpenFilter};
 pub enum BackendKind {
     /// Lightweight built-in stub/preview renderer used while developing UI & DSL.
     PreviewStub,
-    /// Real Servo (`0.9.0`) engine backed by per-tab `SoftwareRenderingContext`.
+    /// Real Servo (`0.9.0`) engine with one offscreen GL context per tab.
     Servo,
 }
 
@@ -43,14 +43,16 @@ pub struct SurfaceInfo {
     pub private: bool,
 }
 
-/// CPU-resident RGBA8 frame produced by the web engine (uploaded to egui ONLY when
-/// `generation` increments, giving 0% GPU upload cost while pages are idle).
+/// Frame produced by the web engine: a texture shared with the window's GL context when `texture`
+/// is set, otherwise CPU-resident RGBA8 (uploaded to egui ONLY when `generation` increments).
 #[derive(Debug, Clone)]
 pub struct FrameBuffer {
     pub width: u32,
     pub height: u32,
-    /// Top-down premultiplied RGBA8.
+    /// Top-down premultiplied RGBA8. Empty when the frame lives in `texture`.
     pub rgba: Vec<u8>,
+    /// GL texture name, valid in the window's GL context and owned by the engine.
+    pub texture: Option<std::num::NonZeroU32>,
     pub generation: u64,
 }
 
@@ -250,6 +252,8 @@ pub struct EngineMemoryReport {
     pub dom_layout_bytes: u64,
     pub resident_bytes: u64,
     pub top_entries: Vec<(String, u64)>,
+    /// JS, DOM and layout bytes per set of pages: one script thread may serve several URLs.
+    pub page_bytes: Vec<(Vec<String>, u64)>,
 }
 
 /// Asynchronous notifications emitted by the web engine back to `BrowserCore`.
@@ -262,6 +266,8 @@ pub enum EngineEvent {
     UrlChanged {
         tab_id: u64,
         url: String,
+        /// The page swapped the current history entry (`replaceState`, `location.replace`).
+        replaced: bool,
     },
     TitleChanged {
         tab_id: u64,
@@ -292,6 +298,8 @@ pub enum EngineEvent {
         resource_type: String,
         is_third_party: bool,
         decision: RuleDecision,
+        /// Seen in the private browsing process.
+        private: bool,
     },
     DownloadRequested {
         tab_id: u64,
@@ -314,6 +322,11 @@ pub enum EngineEvent {
     FormDirtyChanged {
         tab_id: u64,
         dirty: bool,
+    },
+    /// The page tried to open a window or start another download without a click.
+    AutoActionBlocked {
+        tab_id: u64,
+        download: bool,
     },
     Crashed {
         tab_id: u64,
@@ -353,6 +366,8 @@ pub trait WebEngineBackend {
     fn probe_page(&mut self, _id: u64) {}
     fn destroy_view(&mut self, tab_id: u64);
     fn navigate(&mut self, tab_id: u64, url: &str);
+    /// The next load of `url` is a page even though its name looks like a file.
+    fn open_as_page(&mut self, _tab_id: u64, _url: &str) {}
     fn reload(&mut self, tab_id: u64) {
         let _ = tab_id;
     }
@@ -374,7 +389,7 @@ pub trait WebEngineBackend {
         let _ = dark;
     }
     fn set_js_enabled(&mut self, tab_id: u64, enabled: bool);
-    /// Choose software (default, 0% GPU idle) or hardware GPU offscreen rendering for a tab.
+    /// Choose the low-power (`Software`, default) or high-performance (`Gpu`) adapter for a tab.
     fn set_tab_renderer(&mut self, _tab_id: u64, _mode: RendererMode) {}
     /// Mark a tab as belonging to an isolated in-window Private Workspace before `create_view`.
     fn set_tab_private(&mut self, _tab_id: u64, _private: bool) {}
@@ -437,6 +452,11 @@ pub trait WebEngineBackend {
         None
     }
     fn clear_http_cache(&mut self) {}
+    /// Erase cookies and everything else sites have stored in the profile. What Servo cannot erase
+    /// while it runs goes before its next start.
+    fn clear_site_data(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
     /// Trigger aggressive engine memory reclamation: SpiderMonkey GC across script threads/workers,
     /// inactive image cache purge, hidden tab bfcache clear, and HTTP cache eviction.
     fn trigger_memory_pressure(&mut self) {

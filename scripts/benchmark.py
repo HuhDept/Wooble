@@ -24,8 +24,10 @@ HEAVY_FIXTURE = (
     "const ctx = document.getElementById('c').getContext('2d');"
     "if (ctx) { ctx.fillStyle = '%233366ff'; ctx.fillRect(0, 0, 640, 360); }"
     "const frag = document.createDocumentFragment();"
-    "for (let i = 0; i < 1500; i++) { const d = document.createElement('div'); d.className='card'; d.textContent = 'Feed item #' + i; frag.appendChild(d); }"
+    "for (let i = 0; i < 15000; i++) { const d = document.createElement('div'); d.className='card'; d.innerHTML = '<b>Feed item %23' + i + '</b> <span>by <i>user ' + i %25 97 + '</i></span>'; frag.appendChild(d); }"
     "document.getElementById('feed').appendChild(frag);"
+    "window.__state = Array.from({ length: 150000 }, (_, i) => ({ id: i, name: 'item ' + i, tags: [i, i + 1] }));"
+    "for (let i = 0; i < 40; i++) JSON.parse(JSON.stringify(window.__state.slice(0, 20000)));"
     "document.title = 'Wooble heavy ready';"
     "</script>"
 )
@@ -87,11 +89,13 @@ def sample(pid):
     elapsed = time.monotonic() - start
     rss = 0
     uss = 0
+    private = 0
     for process in processes:
         try:
             full = process.memory_full_info()
             rss += full.rss
             uss += full.uss
+            private += full.private
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             try:
                 rss += process.memory_info().rss
@@ -101,6 +105,7 @@ def sample(pid):
     return {
         "rss_mib": round(rss / 1024**2, 1),
         "uss_mib": round(uss / 1024**2, 1),
+        "private_mib": round(private / 1024**2, 1),
         "cpu_pct": round(100 * cpu / elapsed / (os.cpu_count() or 1), 2),
         "gpu_engine_pct": gpu_time(set(later)),
     }
@@ -198,7 +203,14 @@ def main():
     parser.add_argument("--windowed", action="store_true", help="Measure cold windowed wooble://start launch and idle UI KPIs")
     parser.add_argument("--heavy", action="store_true", help="Use realistic heavy SPA/DOM/JS-heap fixture instead of static HTML")
     parser.add_argument("--runs", type=int, default=1, help="Repeat count for windowed benchmark")
+    parser.add_argument("--max-private-mib", type=float, help="Only run Wooble with one tab and fail above this limit")
     args = parser.parse_args()
+    if args.max_private_mib is not None:
+        result = wooble(args.wooble.resolve(), 1, heavy=args.heavy)
+        print(json.dumps(result))
+        if result["private_mib"] > args.max_private_mib:
+            raise SystemExit(f"Private memory {result['private_mib']} MiB is over the limit of {args.max_private_mib} MiB")
+        return
     if args.windowed:
         for run in range(1, args.runs + 1):
             print(json.dumps({"browser": "Wooble", "run": run, **wooble_windowed(args.wooble.resolve())}), flush=True)
