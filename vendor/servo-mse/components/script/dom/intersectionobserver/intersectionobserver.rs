@@ -463,13 +463,11 @@ impl IntersectionObserver {
                 for entry in &queued_entries {
                     if let Some(media) = entry.Target().downcast::<HTMLMediaElement>() {
                         // Media without a box never intersects, but pages use it as a source
-                        // for canvases, so it loads at once.
-                        if media.has_deferred_load() &&
-                            (entry.IsIntersecting() ||
-                                media.upcast::<Node>().border_box(cx).is_none())
-                        {
-                            media.resume_deferred_load(cx);
-                        }
+                        // for canvases. In a frame of another site the viewport is unknown.
+                        let near = entry.IsIntersecting() ||
+                            media.upcast::<Node>().border_box(cx).is_none() ||
+                            media.owner_window().top_level_document_if_local().is_none();
+                        media.set_near_viewport(cx, near);
                         continue;
                     }
                     // Step 1. If entry.isIntersecting is true, ...

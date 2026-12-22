@@ -85,6 +85,8 @@ pub(crate) struct MediaFrameRenderer {
     old_frame: Option<ImageKey>,
     very_old_frame: Option<ImageKey>,
     current_frame_holder: Option<FrameHolder>,
+    /// Whether to keep the picture of a released player, until the next one is at its position.
+    skips_new_frames: bool,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
     poster_frame: Option<MediaFrame>,
 }
@@ -107,6 +109,7 @@ impl MediaFrameRenderer {
             old_frame: None,
             very_old_frame: None,
             current_frame_holder: None,
+            skips_new_frames: false,
             poster_frame: None,
         }
     }
@@ -193,13 +196,31 @@ impl MediaFrameRenderer {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    fn disconnect_player(&mut self) {
         self.player_id = None;
 
         if let Some(glplayer_id) = self.glplayer_id.write().unwrap().take() {
             self.player_context
                 .send(GLPlayerMsg::UnregisterPlayer(glplayer_id));
         }
+    }
+
+    /// Let go of the player but keep its last picture. A GL texture goes away with the player.
+    pub(crate) fn release_player(&mut self) {
+        if self.last_frame_is_gl_texture {
+            self.reset();
+        }
+        self.disconnect_player();
+        self.skips_new_frames = true;
+    }
+
+    pub(crate) fn show_new_frames(&mut self) {
+        self.skips_new_frames = false;
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.disconnect_player();
+        self.skips_new_frames = false;
 
         self.current_frame_holder = None;
         self.presented_image_key = None;
@@ -245,6 +266,7 @@ impl Drop for MediaFrameRenderer {
 impl VideoFrameRenderer for MediaFrameRenderer {
     fn render(&mut self, frame: VideoFrame) {
         if self.player_id.is_none() ||
+            self.skips_new_frames ||
             (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
         {
             return;

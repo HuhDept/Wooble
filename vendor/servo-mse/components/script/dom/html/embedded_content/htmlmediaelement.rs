@@ -127,6 +127,9 @@ static MEDIA_CONTROL_JS: &str = include_str!("../../../resources/media-controls.
 /// instead of strict equality. (Unit is second)
 const SEEK_POSITION_THRESHOLD: f64 = 0.5;
 
+/// How long a video has to stay untouched outside the viewport until its player is released.
+const RELEASE_PLAYER_AFTER_MS: i64 = 5000;
+
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
 enum SrcObject {
@@ -270,6 +273,14 @@ pub(crate) struct HTMLMediaElement {
     /// The resource of a load that waits until the media is played or gets near the viewport.
     #[no_trace]
     deferred_url: DomRefCell<Option<ServoUrl>>,
+    /// Whether the video is known to be close to the viewport or to have no box.
+    near_viewport: Cell<bool>,
+    /// Whether [`Self::release_player_when_idle`] is waiting for its next check.
+    release_check_queued: Cell<bool>,
+    /// Where the next player has to start, because the last one was released there.
+    restore_position: Cell<Option<f64>>,
+    /// From the release of a player until the next one has reached `restore_position`.
+    restoring: Cell<bool>,
     /// URL of the media resource, if the resource is set through the src_object attribute and it
     /// is a blob.
     #[no_trace]
@@ -462,6 +473,10 @@ impl HTMLMediaElement {
             current_seek_position: Cell::new(f64::NAN),
             resource_url: DomRefCell::new(None),
             deferred_url: DomRefCell::new(None),
+            near_viewport: Cell::new(false),
+            release_check_queued: Cell::new(false),
+            restore_position: Cell::new(None),
+            restoring: Cell::new(false),
             blob_url: DomRefCell::new(None),
             played: DomRefCell::new(TimeRangesContainer::default()),
             audio_tracks_list: Default::default(),
@@ -501,7 +516,7 @@ impl HTMLMediaElement {
             .as_ref()
             .is_some_and(|player| !player.lock().unwrap().paused());
 
-        let should_play = self.is_potentially_playing();
+        let should_play = self.is_potentially_playing() && !self.restoring.get();
         if should_play && !is_playing {
             if let Some(ref player) = *self.player.borrow() {
                 let player = player.lock().unwrap();
@@ -517,6 +532,8 @@ impl HTMLMediaElement {
                 }
             }
         } else if !should_play && is_playing &&
+            // The player stands still at the end, and pausing would rewind it.
+            !self.ended_playback(LoopCondition::Ignored) &&
             let Some(ref player) = *self.player.borrow() &&
             let Err(error) = player.lock().unwrap().pause()
         {
@@ -569,7 +586,8 @@ impl HTMLMediaElement {
             return;
         }
         self.paused.set(true);
-        self.cancel_deferred_load(no_gc);
+        *self.deferred_url.borrow_mut() = None;
+        self.stop_observing_viewport(no_gc);
         if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
             current_fetch_context.cancel(CancelReason::Abort);
         }
@@ -1648,19 +1666,23 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
     fn resource_fetch_algorithm(&self, cx: &mut JSContext, resource: Resource) {
-        if let Resource::Url(url) = &resource &&
-            self.may_defer_loading(url)
-        {
-            self.defer_loading(cx, url.clone());
-            return;
+        if let Resource::Url(url) = &resource {
+            // A page may revoke a blob URL right after setting it, so blobs are always read at
+            // once and keep their player.
+            if url.scheme() != "blob" {
+                self.observe_viewport(cx);
+                if self.may_defer_loading() {
+                    self.defer_loading(url.clone());
+                    return;
+                }
+            }
         }
         self.start_resource_fetch(cx, resource);
     }
 
     /// Whether creating the player can wait: every player costs about 100 MB and 36 threads.
-    fn may_defer_loading(&self, url: &ServoUrl) -> bool {
-        // A page may revoke a blob URL right after setting it, so blobs are always read at once.
-        if url.scheme() == "blob" || !self.Paused() {
+    fn may_defer_loading(&self) -> bool {
+        if !self.Paused() {
             return false;
         }
         let autoplays = self.eligible_for_autoplay();
@@ -1668,15 +1690,13 @@ impl HTMLMediaElement {
             return true;
         }
         // Videos wait until they get close to the viewport, unless they would be heard.
-        // shortcut: only the first load waits, a player is kept when its video scrolls away.
-        // Release those too if long feeds still use too much memory.
         self.is::<HTMLVideoElement>() &&
             self.upcast::<Node>().is_connected() &&
             (!autoplays || self.is_muted())
     }
 
     /// Step 5.remote.1 of <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
-    fn defer_loading(&self, cx: &mut JSContext, url: ServoUrl) {
+    fn defer_loading(&self, url: ServoUrl) {
         *self.deferred_url.borrow_mut() = Some(url);
 
         // Step 5.remote.1.1. Set the networkState to NETWORK_IDLE.
@@ -1703,38 +1723,133 @@ impl HTMLMediaElement {
 
                 this.delay_load_event(cx, false);
             }));
-
-        self.load_deferred_when_near_viewport(cx);
     }
 
-    fn load_deferred_when_near_viewport(&self, cx: &mut JSContext) {
-        if self.deferred_url.borrow().is_some() &&
-            self.is::<HTMLVideoElement>() &&
-            self.upcast::<Node>().is_connected() &&
-            (self.Preload() != "none" || self.eligible_for_autoplay())
-        {
+    fn observe_viewport(&self, cx: &mut JSContext) {
+        if self.is::<HTMLVideoElement>() && self.upcast::<Node>().is_connected() {
             self.owner_document()
                 .start_intersection_observing_a_lazy_loading_element(cx, self.upcast::<Element>());
         }
     }
 
-    pub(crate) fn has_deferred_load(&self) -> bool {
-        self.deferred_url.borrow().is_some()
-    }
-
-    fn cancel_deferred_load(&self, no_gc: &NoGC) -> Option<ServoUrl> {
-        let url = self.deferred_url.borrow_mut().take()?;
+    fn stop_observing_viewport(&self, no_gc: &NoGC) {
+        self.near_viewport.set(false);
         self.owner_document()
             .stop_intersection_observing_a_lazy_loading_element(no_gc, self.upcast::<Element>());
-        Some(url)
     }
 
-    /// Continue a load that [`Self::defer_loading`] put off, if there is one.
-    pub(crate) fn resume_deferred_load(&self, cx: &JSContext) {
-        if let Some(url) = self.cancel_deferred_load(cx.no_gc()) {
+    /// Called when the video gets close to the viewport or leaves it.
+    pub(crate) fn set_near_viewport(&self, cx: &mut JSContext, near: bool) {
+        self.near_viewport.set(near);
+        if !near {
+            self.release_player_when_idle();
+        } else if self.ready_state.get() == ReadyState::HaveEnoughData &&
+            self.eligible_for_autoplay()
+        {
+            // Such a video was paused by `release_player_when_idle`.
+            self.internal_play_steps(cx);
+            self.autoplaying.set(true);
+        } else {
+            self.load_deferred_if_near(cx);
+        }
+    }
+
+    fn load_deferred_if_near(&self, cx: &JSContext) {
+        // A released video shows its last picture, so it waits until it is played or seeked.
+        if self.near_viewport.get() &&
+            !self.restoring.get() &&
+            (self.Preload() != "none" || self.eligible_for_autoplay())
+        {
+            self.resume_deferred_load(cx);
+        }
+    }
+
+    /// Continue a load that [`Self::defer_loading`] or [`Self::release_player`] put off, if there
+    /// is one.
+    fn resume_deferred_load(&self, cx: &JSContext) {
+        let url = self.deferred_url.borrow_mut().take();
+        if let Some(url) = url {
             self.network_state.set(NetworkState::Loading);
             self.start_resource_fetch(cx, Resource::Url(url));
         }
+    }
+
+    /// Checks every few seconds whether a video outside the viewport still needs its player.
+    fn release_player_when_idle(&self) {
+        // The timer keeps the element alive, so removed ones must not start it.
+        if !self.is::<HTMLVideoElement>() ||
+            !self.upcast::<Node>().is_connected() ||
+            self.near_viewport.get() ||
+            self.player.borrow().is_none() ||
+            self.release_check_queued.replace(true)
+        {
+            return;
+        }
+        let position = self.current_playback_position.get();
+        let this = Trusted::new(self);
+        self.owner_global().run_steps_after_a_timeout(
+            DOMString::from_static("release media player"),
+            RELEASE_PLAYER_AFTER_MS,
+            move |cx, _| {
+                let this = this.root();
+                this.release_check_queued.set(false);
+                if this.near_viewport.get() || !this.upcast::<Node>().is_connected() {
+                    return;
+                }
+                if this.may_release_player() && this.current_playback_position.get() == position {
+                    this.release_player(cx.no_gc());
+                    return;
+                }
+                // The end of `change_ready_state` allows this pause.
+                if this.autoplaying.get() &&
+                    this.Autoplay() &&
+                    this.is_muted() &&
+                    !this.Paused()
+                {
+                    this.internal_pause_steps();
+                    this.autoplaying.set(true);
+                }
+                this.release_player_when_idle();
+            },
+        );
+    }
+
+    fn may_release_player(&self) -> bool {
+        self.Paused() &&
+            !self.seeking.get() &&
+            !self.restoring.get() &&
+            !self.in_error_state() &&
+            self.ready_state.get() >= ReadyState::HaveCurrentData &&
+            self.duration.get().is_finite() &&
+            self.src_object.borrow().is_none() &&
+            self.media_source.get().is_none() &&
+            self.resource_url
+                .borrow()
+                .as_ref()
+                .is_some_and(|url| url.scheme() != "blob") &&
+            // Without range requests the next player could not get back to this position.
+            self.current_fetch_context
+                .borrow()
+                .as_ref()
+                .is_some_and(|context| context.is_seekable())
+    }
+
+    /// Drops the player, but keeps the picture, the position and the ready state, so that the page
+    /// does not notice. The next play or seek loads the video again.
+    /// shortcut: the next player starts with the default audio track, restore the selected one if
+    /// pages with several tracks need it.
+    fn release_player(&self, no_gc: &NoGC) {
+        if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
+            current_fetch_context.cancel(CancelReason::Abort);
+        }
+        self.drop_player();
+        self.video_renderer.lock().unwrap().release_player();
+        self.restore_position
+            .set(Some(self.current_playback_position.get()));
+        self.restoring.set(true);
+        *self.deferred_url.borrow_mut() = self.resource_url.borrow().clone();
+        self.network_state.set(NetworkState::Idle);
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
     fn start_resource_fetch(&self, cx: &JSContext, resource: Resource) {
@@ -1759,6 +1874,7 @@ impl HTMLMediaElement {
 
                 // Steps 5.remote.2-5.remote.8
                 self.fetch_request(cx, None, None);
+                self.release_player_when_idle();
             },
             Resource::Object => {
                 if let Some(ref src_object) = *self.src_object.borrow() {
@@ -1902,7 +2018,8 @@ impl HTMLMediaElement {
         // element.
         self.generation_id.set(self.generation_id.get() + 1);
 
-        self.cancel_deferred_load(cx.no_gc());
+        *self.deferred_url.borrow_mut() = None;
+        self.stop_observing_viewport(cx.no_gc());
         self.load_state.set(LoadState::NotLoaded);
         *self.source_children_pointer.borrow_mut() = None;
         self.current_source_child.set(None);
@@ -2260,8 +2377,13 @@ impl HTMLMediaElement {
 
         // Step 11. Set the current playback position to the new playback position.
         self.current_playback_position.set(time);
+        // A player that has reached the end is not paused yet and would go on after the seek.
+        self.update_media_state();
 
-        if let Some(ref player) = *self.player.borrow() &&
+        if self.restore_position.get().is_some() {
+            // The player is not loaded again yet, it will start at the new position.
+            self.restore_position.set(Some(time));
+        } else if let Some(ref player) = *self.player.borrow() &&
             let Err(error) = player.lock().unwrap().seek(time)
         {
             error!("Could not seek player: {error:?}");
@@ -2287,6 +2409,11 @@ impl HTMLMediaElement {
         self.seeking.set(false);
 
         self.current_seek_position.set(f64::NAN);
+
+        // The end of playback lowers the ready state, a finished seek has data again.
+        if self.ready_state.get() == ReadyState::HaveCurrentData {
+            self.change_ready_state(cx, ReadyState::HaveEnoughData);
+        }
 
         // Step 15. Run the time marches on steps.
         self.time_marches_on(cx, PlaybackPositionWasMoved::ExplicitMove);
@@ -2457,11 +2584,7 @@ impl HTMLMediaElement {
         Ok(())
     }
 
-    fn reset_media_player(&self, no_gc: &NoGC) {
-        if self.player.borrow().is_none() {
-            return;
-        }
-
+    fn drop_player(&self) {
         if let Some(ref player) = *self.player.borrow() &&
             let Err(error) = player.lock().unwrap().stop()
         {
@@ -2470,11 +2593,21 @@ impl HTMLMediaElement {
 
         *self.player.borrow_mut() = None;
         self.player_memory.take();
+        *self.event_handler.borrow_mut() = None;
+    }
+
+    fn reset_media_player(&self, no_gc: &NoGC) {
+        if self.player.borrow().is_none() && !self.restoring.get() {
+            return;
+        }
+
+        self.drop_player();
+        self.restoring.set(false);
+        self.restore_position.set(None);
         if let Some(source) = self.media_source.take() {
             source.detached();
         }
         self.video_renderer.lock().unwrap().reset();
-        *self.event_handler.borrow_mut() = None;
 
         if let Some(video_element) = self.downcast::<HTMLVideoElement>() {
             video_element.set_natural_dimensions(no_gc, None, None);
@@ -2550,6 +2683,11 @@ impl HTMLMediaElement {
 
         // Step 2. As defined above, the ended IDL attribute starts returning true once the event
         // loop returns to step 1.
+        // The last reported position can lie slightly before the end.
+        if self.duration.get().is_finite() {
+            self.current_playback_position.set(self.duration.get());
+            self.official_playback_position.set(self.duration.get());
+        }
 
         // Step 3. Queue a media element task given the media element and the following steps:
         let this = Trusted::new(self);
@@ -2574,6 +2712,8 @@ impl HTMLMediaElement {
                     !this.Paused() {
                     // Step 3.2.1. Set the paused attribute to true.
                     this.paused.set(true);
+                    // Otherwise a seek would start an autoplay video again.
+                    this.autoplaying.set(false);
 
                     // Step 3.2.2. Fire an event named pause at the media element.
                     this.upcast::<EventTarget>().fire_event(cx, atom!("pause"));
@@ -2647,6 +2787,17 @@ impl HTMLMediaElement {
         // The following steps should be run once on the initial `metadata` signal from the media
         // engine.
         if self.ready_state.get() != ReadyState::HaveNothing {
+            if let Some(position) = self.restore_position.take() {
+                self.video_renderer.lock().unwrap().show_new_frames();
+                let seeks = metadata.is_seekable &&
+                    self.player
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|player| player.lock().unwrap().seek(position).is_ok());
+                if !seeks {
+                    self.finish_restoring();
+                }
+            }
             return;
         }
 
@@ -2883,6 +3034,11 @@ impl HTMLMediaElement {
         );
     }
 
+    fn finish_restoring(&self) {
+        self.restoring.set(false);
+        self.update_media_state();
+    }
+
     fn playback_duration_changed(&self, duration: Option<Duration>) {
         let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
 
@@ -3000,7 +3156,7 @@ impl HTMLMediaElement {
 
     fn playback_position_changed(&self, cx: &mut JSContext, position: f64) {
         // Abort the following steps of the current time update if seeking is in progress.
-        if self.seeking.get() {
+        if self.seeking.get() || self.restoring.get() {
             return;
         }
 
@@ -3035,6 +3191,10 @@ impl HTMLMediaElement {
     }
 
     fn playback_seek_done(&self, cx: &JSContext, position: f64) {
+        if self.restoring.get() && self.restore_position.get().is_none() {
+            self.finish_restoring();
+        }
+
         // If the seek was initiated by script or by the user agent itself continue with the
         // following steps, otherwise abort.
         let delta = (position - self.current_seek_position.get()).abs();
@@ -3087,7 +3247,10 @@ impl HTMLMediaElement {
 
     fn seekable(&self) -> TimeRangesContainer {
         let mut seekable = TimeRangesContainer::default();
-        if let Some(ref player) = *self.player.borrow() {
+        if self.restoring.get() {
+            // Only seekable players are released.
+            let _ = seekable.add(0., self.duration.get());
+        } else if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().seekable();
             for range in ranges {
                 let _ = seekable.add(range.start, range.end);
@@ -3677,11 +3840,11 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     fn SetCurrentTime(&self, cx: &mut JSContext, time: Finite<f64>) {
         if self.ready_state.get() == ReadyState::HaveNothing {
             self.default_playback_start_position.set(*time);
-            self.resume_deferred_load(cx);
         } else {
             self.official_playback_position.set(*time);
             self.seek(*time, /* approximate_for_speed */ false);
         }
+        self.resume_deferred_load(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-seeking>
@@ -3696,8 +3859,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-fastseek>
-    fn FastSeek(&self, time: Finite<f64>) {
+    fn FastSeek(&self, cx: &mut JSContext, time: Finite<f64>) {
         self.seek(*time, /* approximate_for_speed */ true);
+        self.resume_deferred_load(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-played>
@@ -3852,9 +4016,9 @@ impl VirtualMethods for HTMLMediaElement {
             },
             local_name!("autoplay") | local_name!("loop") => {
                 self.update_keep_alive();
-                self.load_deferred_when_near_viewport(cx);
+                self.load_deferred_if_near(cx);
             },
-            local_name!("preload") => self.load_deferred_when_near_viewport(cx),
+            local_name!("preload") => self.load_deferred_if_near(cx),
             local_name!("controls") => {
                 if mutation.new_value(attr).is_some() {
                     self.render_controls(cx);
@@ -3869,7 +4033,9 @@ impl VirtualMethods for HTMLMediaElement {
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         self.super_type().unwrap().bind_to_tree(cx, context);
 
-        self.load_deferred_when_near_viewport(cx);
+        if self.deferred_url.borrow().is_some() || self.player.borrow().is_some() {
+            self.observe_viewport(cx);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource:remove-an-element-from-a-document>
@@ -3878,14 +4044,8 @@ impl VirtualMethods for HTMLMediaElement {
 
         self.remove_controls(cx);
 
-        if self.has_deferred_load() {
-            // The observer would keep the removed element alive.
-            self.owner_document()
-                .stop_intersection_observing_a_lazy_loading_element(
-                    cx.no_gc(),
-                    self.upcast::<Element>(),
-                );
-        }
+        // The observer would keep the removed element alive.
+        self.stop_observing_viewport(cx.no_gc());
 
         // Step 1. Await a stable state, allowing the task that removed the media element from the Document to continue.
         // The synchronous section consists of all the remaining steps of this algorithm.
