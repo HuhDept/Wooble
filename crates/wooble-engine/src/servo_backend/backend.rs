@@ -1138,6 +1138,24 @@ impl WebEngineBackend for ServoEngine {
         self.private_worker.clear_http_cache();
     }
 
+    fn clear_site_data(&mut self) -> std::io::Result<()> {
+        // Servo has no call to erase IndexedDB, CacheStorage, saved HTTP logins or HSTS.
+        if let Some(dir) = self.profile_dir.as_ref().filter(|dir| dir.is_dir()) {
+            std::fs::write(dir.join(lifecycle::ERASE_MARKER), "")?;
+        }
+        if let Some(servo) = &self.servo {
+            let manager = servo.site_data_manager();
+            manager.clear_cookies(None);
+            let storage = StorageType::Local | StorageType::Session;
+            let sites: Vec<String> = manager.site_data(storage).iter().map(|site| site.name()).collect();
+            manager.clear_site_data(&sites.iter().map(String::as_str).collect::<Vec<_>>(), storage);
+            servo.network_manager().clear_cache();
+        } else if let Some(dir) = &self.profile_dir {
+            lifecycle::erase_marked_profile(dir)?;
+        }
+        Ok(())
+    }
+
     fn trigger_memory_pressure(&mut self) {
         if let Some(servo) = &self.servo {
             servo.trigger_memory_pressure();

@@ -42,7 +42,7 @@ use servo::{
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey,
     PermissionRequest, PixelFormat, RenderingContext, SelectElement, SelectElementOption,
     SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
-    Theme, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse,
+    StorageType, Theme, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse,
     WebView, WebViewBuilder, WebViewDelegate, WebViewId, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;

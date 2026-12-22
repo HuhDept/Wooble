@@ -1,0 +1,4 @@
+# Servo's style threads have 512 KB of stack by default. Unoptimised builds overflow it on github.com.
+# Stylo reads this while it compiles. Untouched stack takes address space only.
+[env]
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "4096"

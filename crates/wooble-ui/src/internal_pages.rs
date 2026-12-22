@@ -20,6 +20,7 @@ use crate::theme::UiPalette;
 pub struct LibraryPageState {
     pub history_query: String,
     pub confirm_clear_history: bool,
+    pub confirm_clear_site_data: bool,
     pub bookmarks_query: String,
     pub selected_folder: Option<String>,
     pub editing_bookmark_url: Option<String>,
@@ -57,6 +58,7 @@ pub(crate) enum LibraryAction {
     OpenNewTab { url: String },
     DeleteHistory(String),
     ClearHistory,
+    ClearSiteData,
     DeleteBookmark(String),
     EditBookmark { url: String, details: BookmarkDetails },
     ImportChromium { label: String, path: PathBuf },
@@ -139,6 +141,34 @@ pub(crate) fn render_chromium_import_menu(
     });
 }
 
+/// A button for something that cannot be undone: true after the second click.
+fn confirmed_button(
+    ui: &mut Ui,
+    palette: &UiPalette,
+    enabled: bool,
+    asking: &mut bool,
+    label: &str,
+    confirm: &str,
+) -> bool {
+    if !*asking {
+        let button = egui::Button::new(RichText::new(label).color(palette.danger))
+            .fill(palette.bg_deep)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(palette.small_radius());
+        *asking = ui.add_enabled(enabled, button).clicked();
+        return false;
+    }
+    let button = egui::Button::new(RichText::new(confirm).strong().color(palette.danger))
+        .fill(palette.danger_soft)
+        .stroke(Stroke::new(1.0, palette.danger))
+        .corner_radius(palette.small_radius());
+    let confirmed = ui.add(button).clicked();
+    if confirmed || ui.button("Отмена").clicked() {
+        *asking = false;
+    }
+    confirmed
+}
+
 /// Render the native `wooble://history` page inside a viewport pane.
 pub(crate) fn render_history_page(
     ui: &mut Ui,
@@ -169,37 +199,17 @@ pub(crate) fn render_history_page(
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if state.confirm_clear_history {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Точно удалить всю историю")
-                                .strong()
-                                .color(palette.danger),
-                        )
-                        .fill(palette.danger_soft)
-                        .stroke(Stroke::new(1.0, palette.danger))
-                        .corner_radius(palette.small_radius()),
-                    )
-                    .clicked()
-                {
-                    actions.push(LibraryAction::ClearHistory);
-                    state.confirm_clear_history = false;
-                }
-                if ui.button("Отмена").clicked() {
-                    state.confirm_clear_history = false;
-                }
-            } else if ui
-                .add_enabled(
-                    !records.is_empty(),
-                    egui::Button::new(RichText::new("Очистить историю").color(palette.danger))
-                        .fill(palette.bg_deep)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(palette.small_radius()),
-                )
-                .clicked()
-            {
-                state.confirm_clear_history = true;
+            if confirmed_button(
+                ui, palette, !records.is_empty(), &mut state.confirm_clear_history,
+                "Очистить историю", "Точно удалить всю историю",
+            ) {
+                actions.push(LibraryAction::ClearHistory);
+            }
+            if confirmed_button(
+                ui, palette, true, &mut state.confirm_clear_site_data,
+                "Удалить данные сайтов", "Удалить cookies и выйти из всех аккаунтов",
+            ) {
+                actions.push(LibraryAction::ClearSiteData);
             }
 
             render_chromium_import_menu(ui, state, importing, palette, actions);
@@ -595,6 +605,7 @@ pub(crate) fn apply_library_actions(
             }
             LibraryAction::DeleteHistory(url) => core.delete_history_entry(&url),
             LibraryAction::ClearHistory => core.clear_all_history(),
+            LibraryAction::ClearSiteData => core.clear_site_data(),
             LibraryAction::DeleteBookmark(url) => core.delete_bookmark_entry(&url),
             LibraryAction::EditBookmark { url, details } => {
                 core.edit_bookmark_entry(&url, details);

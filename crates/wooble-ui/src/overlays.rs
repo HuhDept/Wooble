@@ -252,6 +252,7 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
         ("Новая вкладка", "New Tab Open a fresh tab in current workspace", "Ctrl+T", Icon::Plus, PaletteItemAction::BrowserAction(Action::NewTab)),
         ("Вернуть закрытую вкладку", "Reopen Closed Tab Restore the most recently closed tab", "Ctrl+Shift+T", Icon::Reload, PaletteItemAction::BrowserAction(Action::ReopenClosedTab)),
         ("История", "Browsing History Search and manage visited pages (zero-RAM wooble://history)", "Ctrl+H", Icon::Clock, PaletteItemAction::BrowserAction(Action::OpenHistory)),
+        ("Удалить cookies и данные сайтов…", "Clear Site Data Opens the history page, which has the button", "", Icon::Clock, PaletteItemAction::BrowserAction(Action::OpenHistory)),
         ("Закладки", "Bookmarks Manager Manage bookmark folders, tags & Chrome import (wooble://bookmarks)", "Ctrl+Shift+O", Icon::Star, PaletteItemAction::BrowserAction(Action::OpenBookmarks)),
         ("Режим чтения", "Toggle Reader Mode Clean distraction-free reading view on current article", "Alt+R", Icon::Reader, PaletteItemAction::BrowserAction(Action::ToggleReaderMode)),
         ("Импорт из Chrome, Edge, Brave…", "Import from Chrome / Edge / Brave… Select a Chromium profile folder to import bookmarks & history", "", Icon::Download, PaletteItemAction::ImportFromChromium),

@@ -290,6 +290,13 @@ impl BrowserCore {
         self.push_toast("История очищена");
     }
 
+    pub fn clear_site_data(&mut self) {
+        match self.engine.clear_site_data() {
+            Ok(()) => self.push_toast("Cookies и данные сайтов удалены. Перезапустите Wooble, чтобы стереть остатки"),
+            Err(error) => self.push_toast(format!("Не удалось удалить данные сайтов: {error}")),
+        }
+    }
+
     /// Poll records for the native `wooble://bookmarks` page.
     pub fn bookmarks_page_items(&mut self, query: &str) -> (&[BookmarkRecord], bool) {
         let Some(profile) = &mut self.session else {

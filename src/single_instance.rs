@@ -73,11 +73,23 @@ where
                 continue;
             }
         }
-        if trimmed.contains('.') && !trimmed.contains(char::is_whitespace) {
+        if looks_like_host(trimmed) {
             urls.push(trimmed.to_string());
         }
     }
     urls
+}
+
+/// `servo.org/path` or `10.0.0.1:8080`, but not `e.g.` or `v0.1`.
+fn looks_like_host(text: &str) -> bool {
+    let authority = text.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.split(':').next().unwrap_or_default();
+    host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.rsplit_once('.').is_some_and(|(name, zone)| {
+            !name.is_empty()
+                && !text.contains(char::is_whitespace)
+                && (zone.starts_with("xn--") || zone.chars().count() > 1 && zone.chars().all(char::is_alphabetic))
+        })
 }
 
 fn path_to_file_url(path: &Path) -> Option<String> {
@@ -447,10 +459,14 @@ mod tests {
             "servo.org",
             "--private",
             "not a url with spaces",
+            "e.g.",
+            "v0.1",
+            "10.0.0.1:8080",
+            "пример.рф/путь",
         ]);
         assert_eq!(
             parsed,
-            vec!["https://example.com/hello", "wooble://start", "servo.org"]
+            vec!["https://example.com/hello", "wooble://start", "servo.org", "10.0.0.1:8080", "пример.рф/путь"]
         );
     }
 
