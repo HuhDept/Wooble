@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use log::error;
 use malloc_size_of_derive::MallocSizeOf;
 use rusqlite::Row;
-use sea_query::{ColumnDef, Expr, ExprTrait, Iden, OnConflict, Query, SqliteQueryBuilder, Table};
+use sea_query::{ColumnDef, Expr, ExprTrait, Iden, OnConflict, Order, Query, SqliteQueryBuilder, Table};
 use sea_query_rusqlite::RusqliteBinder;
 use servo_config::pref;
 use servo_url::ServoUrl;
@@ -88,12 +88,8 @@ fn storage_dir() -> Option<PathBuf> {
         disk_storage_path.is_empty(),
     ) {
         (false, false) => Some(disk_storage_path.into()),
-        (true, true) => {
-            let tmp_dir = tempfile::tempdir().unwrap();
-            let mut path = tmp_dir.path().to_path_buf();
-            path.set_file_name("cache.sqlite3");
-            Some(path)
-        },
+        // Temporary sessions back private tabs: their responses must never reach the disk.
+        (true, true) => None,
         (true, false) => {
             error!(
                 "Temporary storage cannot be set with explicit disk storage path. Disabling http_disk_cache"
@@ -127,6 +123,8 @@ impl DiskCache {
             };
 
             let _ = db.execute("PRAGMA journal_mode = WAL;", ());
+            // Losing the last writes of a cache is harmless; a disk sync for every entry is not.
+            let _ = db.execute("PRAGMA synchronous = NORMAL;", ());
             let query = Table::create()
                 .table(DiskCacheTable::Table)
                 .if_not_exists()
@@ -148,10 +146,18 @@ impl DiskCache {
                 error!("Could not create table. DB Error {:?}", e);
                 return (None, MemoryCacheLifecycle::empty());
             }
+            // Without it, summing the sizes on every store and load reads all the bodies.
+            if let Err(e) = db.execute(
+                "CREATE INDEX IF NOT EXISTS disk_cache_size ON disk_cache(size)",
+                (),
+            ) {
+                error!("Could not index the disk cache sizes. DB Error {:?}", e);
+            }
 
             let (query, values) = Query::select()
                 .columns([DiskCacheTable::Key, DiskCacheTable::Size])
                 .from(DiskCacheTable::Table)
+                .order_by(DiskCacheTable::InsertionTimestamp, Order::Asc)
                 .build_rusqlite(SqliteQueryBuilder);
 
             let (entries, size) = {
@@ -267,6 +273,10 @@ impl DiskCache {
             error!("Could not deserialize value");
             return;
         };
+        // One huge download must not push out everything else.
+        if data.len() > self.max_size / 4 {
+            return;
+        }
 
         {
             let mut inner = self.inner.lock().await;
@@ -305,6 +315,7 @@ impl DiskCache {
             if let Err(e) = inner.db.execute(query.as_str(), &*params.as_params()) {
                 error!("Could not insert cache data. Error {}", e);
             }
+            inner.entries.retain(|metadata| metadata.key != key);
             inner.entries.push_back(DiskCacheMetadata {
                 key,
                 size: data_size,
@@ -322,10 +333,14 @@ impl DiskCache {
         let mut inner = self.inner.lock().await;
         let mut keys_to_delete = vec![];
         while self.max_size < inner.size {
-            if let Some(metadata) = inner.entries.pop_back() {
-                keys_to_delete.push(metadata.key);
-                inner.size -= metadata.size;
-            }
+            let Some(metadata) = inner.entries.pop_front() else {
+                break;
+            };
+            keys_to_delete.push(metadata.key);
+            inner.size = inner.size.saturating_sub(metadata.size);
+        }
+        if keys_to_delete.is_empty() {
+            return;
         }
 
         let keys_ref = keys_to_delete.iter().map(|key| key.as_ref());

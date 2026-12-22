@@ -23,7 +23,8 @@ use wooble_engine::{
     BackendKind, EngineEvent, EngineInput, PageInjection, RendererMode, WebEngineBackend,
 };
 use wooble_types::{
-    Action, MemoryPolicy, RequestInfo, RuleDecision, ScriptEngine, TabSnapshot, extract_host, glob_match,
+    Action, MemoryPolicy, RequestInfo, RuleDecision, ScriptEngine, TabOpenFilter, TabSnapshot,
+    extract_host, glob_match,
 };
 
 use address::*;
@@ -47,19 +48,50 @@ const DEFAULT_VIEWPORT_SIZE: (u32, u32) = (1280, 800);
 /// Interval between background memory-policy enforcement sweeps during UI ticks.
 const POLICY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const PRESSURE_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_PRESSURE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 
-fn pressure_due(last: Option<Instant>) -> bool {
-    last.is_none_or(|at| at.elapsed() >= PRESSURE_COOLDOWN)
+/// The last forced cleanup.
+#[derive(Debug, Clone, Copy)]
+struct Pressure {
+    at: Instant,
+    ram_mb: f32,
+    cooldown: Duration,
+}
+
+impl Pressure {
+    /// Memory grew since the last cleanup, so there is something new to collect.
+    fn has_new_garbage(&self, ram_mb: f32) -> bool {
+        ram_mb > self.ram_mb * 1.125
+    }
+
+    /// Back off while cleaning up does not help, e.g. when one visible page needs the memory.
+    fn next(last: Option<Self>, ram_mb: f32) -> Self {
+        let cooldown = match last {
+            Some(last) if !last.has_new_garbage(ram_mb) => {
+                (last.cooldown * 2).min(MAX_PRESSURE_COOLDOWN)
+            }
+            _ => PRESSURE_COOLDOWN,
+        };
+        Self { at: Instant::now(), ram_mb, cooldown }
+    }
+}
+
+fn pressure_due(last: Option<Pressure>, ram_mb: f32) -> bool {
+    last.is_none_or(|last| {
+        let elapsed = last.at.elapsed();
+        elapsed >= last.cooldown || (elapsed >= PRESSURE_COOLDOWN && last.has_new_garbage(ram_mb))
+    })
 }
 
 fn should_trigger_memory_pressure(
     over_ram_budget: bool,
-    last_pressure: Option<Instant>,
+    last_pressure: Option<Pressure>,
+    ram_mb: f32,
     visible_media_playing: bool,
     severe_ram_overage: bool,
 ) -> bool {
     over_ram_budget
-        && pressure_due(last_pressure)
+        && pressure_due(last_pressure, ram_mb)
         && (!visible_media_playing || severe_ram_overage)
 }
 
@@ -101,6 +133,8 @@ impl Toast {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrowserMetrics {
     pub process_ram_mb: f32,
+    /// The part of `process_ram_mb` that counts towards `ram_budget`.
+    pub budget_ram_mb: f32,
     pub main_ram_mb: f32,
     pub worker_ram_mb: f32,
     pub active_views: usize,
@@ -138,11 +172,13 @@ pub struct BrowserCore {
     pub page_fullscreen_tab: Option<u64>,
     pub focus_address_bar_requested: bool,
     pub dark_mode: bool,
+    /// The `on tab.open` rules, for loads that start without a script at hand.
+    tab_open_rules: Option<TabOpenFilter>,
     recently_closed: Vec<ClosedTab>,
     next_tab_id: u64,
     default_viewport: (u32, u32),
     last_policy_sweep: Instant,
-    last_pressure: Option<Instant>,
+    last_pressure: Option<Pressure>,
     session: Option<session::SessionPersistence>,
 }
 
@@ -168,6 +204,7 @@ impl BrowserCore {
             page_fullscreen_tab: None,
             focus_address_bar_requested: false,
             dark_mode: true,
+            tab_open_rules: None,
             recently_closed: Vec::new(),
             next_tab_id: 1,
             default_viewport: DEFAULT_VIEWPORT_SIZE,

@@ -10,7 +10,6 @@ pub extern crate servo_media_webrtc as webrtc;
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
 
 use audio::context::{AudioContext, AudioContextOptions};
 use audio::sink::AudioSinkError;
@@ -30,6 +29,8 @@ use webrtc::{WebRtcController, WebRtcSignaller};
 pub struct ServoMedia(Box<dyn Backend>);
 
 static INSTANCE: OnceLock<Arc<ServoMedia>> = OnceLock::new();
+type BackendFactory = Box<dyn Fn() -> Box<dyn Backend> + Send + Sync>;
+static BACKEND_FACTORY: OnceLock<BackendFactory> = OnceLock::new();
 
 pub trait BackendInit {
     fn init() -> Box<dyn Backend>;
@@ -106,19 +107,28 @@ pub enum SupportsMediaType {
 }
 
 impl ServoMedia {
-    pub fn init<B: BackendInit>() {
-        thread::spawn(|| INSTANCE.get_or_init(|| Arc::new(ServoMedia(B::init()))));
+    pub fn init<B: BackendInit + 'static>() {
+        Self::init_with_backend(B::init);
     }
 
+    /// The backend starts when a page first needs it: most pages have no media, and loading
+    /// GStreamer takes more than a second of processor time.
     pub fn init_with_backend<F>(backend_factory: F)
     where
-        F: Fn() -> Box<dyn Backend> + Send + 'static,
+        F: Fn() -> Box<dyn Backend> + Send + Sync + 'static,
     {
-        thread::spawn(move || INSTANCE.get_or_init(|| Arc::new(ServoMedia(backend_factory()))));
+        let _ = BACKEND_FACTORY.set(Box::new(backend_factory));
     }
 
     pub fn get() -> Arc<ServoMedia> {
-        INSTANCE.wait().clone()
+        INSTANCE
+            .get_or_init(|| Arc::new(ServoMedia(BACKEND_FACTORY.wait()())))
+            .clone()
+    }
+
+    /// The backend, unless no page has needed it yet.
+    pub fn started() -> Option<Arc<ServoMedia>> {
+        INSTANCE.get().cloned()
     }
 }
 

@@ -1,7 +1,47 @@
 //! Translates `wooble_types::ThemeConfig` into crisp, cohesive `egui::Visuals` & tokens.
 
-use egui::{Color32, Context, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle, Visuals};
+use std::sync::Arc;
+
+use egui::{
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
+    TextStyle, Visuals,
+};
 use wooble_types::{Color, ThemeConfig};
+
+const SEMIBOLD: &str = "semibold";
+
+/// Use the Windows interface font, and bind [`semibold`]: egui's `strong()` only changes the color.
+pub fn install_fonts(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    let dir = std::env::var_os("WINDIR").map(|dir| std::path::PathBuf::from(dir).join("Fonts"));
+    let mut load = |file: &str| {
+        let bytes = std::fs::read(dir.as_ref()?.join(file)).ok()?;
+        fonts.font_data.insert(file.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        Some(file.to_owned())
+    };
+    let regular = load("segoeui.ttf");
+    let bold = load("seguisb.ttf");
+    let body = fonts.families.entry(FontFamily::Proportional).or_default();
+    if let Some(name) = regular {
+        body.insert(0, name);
+    }
+    let mut strong = body.clone();
+    if let Some(name) = bold {
+        strong.insert(0, name);
+    }
+    fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), strong);
+    ctx.set_fonts(fonts);
+}
+
+/// Semibold font, or the regular one where [`install_fonts`] has not run (egui panics on an unbound family).
+pub fn semibold(ctx: &Context, size: f32) -> FontId {
+    let family = FontFamily::Name(SEMIBOLD.into());
+    if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+        FontId::new(size, family)
+    } else {
+        FontId::proportional(size)
+    }
+}
 
 /// Convert a `wooble_types::Color` into `egui::Color32`.
 pub fn to_color32(c: Color) -> Color32 {
@@ -31,6 +71,31 @@ pub fn is_dark_color(c: Color32) -> bool {
         + 0.7152 * (c.g() as f32 / 255.0)
         + 0.0722 * (c.b() as f32 / 255.0);
     lum < 0.5
+}
+
+/// Paint one line inside `rect`, cut with an ellipsis if it does not fit. Returns its width.
+pub fn text_line(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    align: egui::Align,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    if text.is_empty() || rect.width() < 1.0 {
+        return 0.0;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = painter.layout_job(job);
+    let x = match align {
+        egui::Align::Min => rect.left(),
+        egui::Align::Center => rect.center().x - galley.size().x * 0.5,
+        egui::Align::Max => rect.right() - galley.size().x,
+    };
+    let width = galley.size().x;
+    painter.galley(egui::pos2(x, rect.center().y - galley.size().y * 0.5), galley, color);
+    width
 }
 
 /// Derived semantic palette calculated from the active `.wbl` [`ThemeConfig`].
@@ -162,14 +227,14 @@ pub fn apply_egui_theme(ctx: &Context, theme: &ThemeConfig) {
     visuals.widgets.noninteractive.corner_radius = small_cr;
 
     visuals.widgets.inactive.bg_fill = p.surface;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, with_alpha(p.border, 180));
+    visuals.widgets.inactive.weak_bg_fill = p.surface_hover;
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.fg);
     visuals.widgets.inactive.corner_radius = small_cr;
 
     visuals.widgets.hovered.bg_fill = p.surface_hover;
-    visuals.widgets.hovered.weak_bg_fill = p.surface_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(p.border, p.accent, 0.55));
+    visuals.widgets.hovered.weak_bg_fill = mix(p.surface_hover, p.fg, 0.08);
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, p.fg);
     visuals.widgets.hovered.corner_radius = small_cr;
 

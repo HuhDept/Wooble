@@ -8,6 +8,7 @@ license.workspace = true
 wooble-types = { path = "../wooble-types" }
 wooble-core = { path = "../wooble-core" }
 wooble-engine = { path = "../wooble-engine" }
+wooble-lang = { path = "../wooble-lang" }
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
@@ -23,4 +24,3 @@ rfd = "0.18"
 
 [dev-dependencies]
 tempfile = "3"
-wooble-lang = { path = "../wooble-lang" }

@@ -222,9 +222,8 @@ impl std::fmt::Display for LangDiagnostic {
     }
 }
 
-/// Lightweight main-thread request policy evaluator used inside web engine hooks
-/// (e.g. Servo's `WebViewDelegate::load_web_resource`).
-pub type RequestFilter = std::rc::Rc<dyn Fn(&RequestInfo) -> RuleDecision>;
+/// Lightweight request policy evaluator. The engine calls it on its network threads too.
+pub type RequestFilter = std::sync::Arc<dyn Fn(&RequestInfo) -> RuleDecision + Send + Sync>;
 
 /// Lightweight main-thread `on tab.open` rule evaluator used inside web engine navigation hooks
 /// (e.g. early `UserContentManager` injection and per-domain User-Agent selection).
@@ -321,5 +320,7 @@ pub fn extract_host(url: &str) -> String {
         .unwrap_or(url);
     let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    host_port.split(':').next().unwrap_or("").to_lowercase()
+    // An IPv6 host keeps its brackets and its colons.
+    let end = host_port.find(']').map(|i| i + 1).or_else(|| host_port.find(':'));
+    host_port[..end.unwrap_or(host_port.len())].to_lowercase()
 }

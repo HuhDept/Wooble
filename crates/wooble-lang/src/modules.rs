@@ -473,21 +473,19 @@ impl DomainRulesBuilder {
 
 /// Validate a CSS cosmetic selector so extended uBlock procedural syntax (`:has-text`, `+js`,
 /// `:xpath`, `{...}`) is safely ignored and cannot break the injected `UserStyleSheet`.
+/// Selectors share one rule, so a pseudo-class the engine does not know would drop its neighbours.
 fn is_safe_cosmetic_selector(selector: &str) -> bool {
+    const PSEUDO: &[&str] = &[
+        "active", "after", "before", "checked", "disabled", "empty", "enabled", "first-child",
+        "first-of-type", "focus", "hover", "is", "last-child", "last-of-type", "link", "not",
+        "nth-child", "nth-last-child", "nth-last-of-type", "nth-of-type", "only-child",
+        "only-of-type", "root", "visited", "where",
+    ];
     let s = selector.trim();
     if s.is_empty() || s.len() > 160 {
         return false;
     }
-    if s.contains(['{', '}', '\n', '\r', '\\'])
-        || s.contains("+js(")
-        || s.contains(":has-text(")
-        || s.contains(":-abp-")
-        || s.contains(":xpath(")
-        || s.contains(":matches-css(")
-        || s.contains(":upward(")
-        || s.contains(":style(")
-        || s.contains(":remove(")
-    {
+    if s.contains(['{', '}', '\n', '\r', '\\']) || s.contains("+js(") {
         return false;
     }
     // Reject unbalanced brackets/parens/quotes.
@@ -495,8 +493,15 @@ fn is_safe_cosmetic_selector(selector: &str) -> bool {
     let mut brackets = 0i32;
     let mut in_single = false;
     let mut in_double = false;
-    for ch in s.chars() {
+    for (at, ch) in s.char_indices() {
         match ch {
+            ':' if !in_single && !in_double && brackets == 0 => {
+                let rest = s[at..].trim_start_matches(':');
+                let end = rest.find(|c: char| c != '-' && !c.is_alphanumeric()).unwrap_or(rest.len());
+                if !PSEUDO.contains(&rest[..end].to_ascii_lowercase().as_str()) {
+                    return false;
+                }
+            }
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             '(' if !in_single && !in_double => parens += 1,
@@ -771,4 +776,14 @@ fn diagnostic(file: &FileDecl, message: String) -> Vec<LangDiagnostic> {
         col: file.span.col,
         message,
     }]
+}
+
+#[test]
+fn unknown_pseudo_classes_do_not_reach_the_shared_rule() {
+    for good in [".ad", "a[href^=\"https://ads\"]", "div:not(.x):nth-child(2n+1)::before", "#x > .y:is(a, b)"] {
+        assert!(is_safe_cosmetic_selector(good), "{good}");
+    }
+    for bad in [".a:has(> .ad)", ".a:matches-path(/x)", "p:others()", ".a:nth-ancestor(2)", "b:min-text-length(3)", ".a:has-text(x)"] {
+        assert!(!is_safe_cosmetic_selector(bad), "{bad}");
+    }
 }

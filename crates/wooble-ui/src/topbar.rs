@@ -1,13 +1,16 @@
-//! Top navigation bar: Back/Forward/Reload, URL bar, Shield popover, Split/Editor toggles, and Memory HUD.
+//! Top navigation bar: Back/Forward/Reload, a centered address field with page controls, tool buttons.
 
 use egui::{
     Align, Color32, Frame, Id, Layout, Margin, Popup, PopupCloseBehavior, RichText, ScrollArea,
     Stroke, TextEdit, Ui, Vec2,
 };
 use wooble_core::{BrowserCore, BrowserMetrics, NetworkOutcome};
-use wooble_types::{ScriptEngine, TopbarStyle};
+use wooble_types::{ScriptEngine, TabLayout, TopbarStyle};
 
-use crate::theme::{UiPalette, mix, with_alpha};
+use crate::icons::{self, Icon};
+use crate::theme::UiPalette;
+
+const ADDRESS_WIDTH: f32 = 680.0;
 
 /// Draw the top browser chrome bar (if visible under current `TopbarStyle` and Zen Mode).
 pub fn render_topbar(
@@ -31,7 +34,8 @@ pub fn render_topbar(
     }
 
     let compact = style == TopbarStyle::Compact;
-    let v_pad = if compact { 5 } else { 8 };
+    let v_pad = if compact { 6 } else { 9 };
+    let has_sidebar = matches!(script.theme().tabs, TabLayout::Vertical { .. });
     let bar_frame = Frame::NONE
         .fill(palette.bg_deep)
         .inner_margin(Margin::symmetric(10, v_pad))
@@ -69,187 +73,122 @@ pub fn render_topbar(
     let mut toggle_reader = false;
     let mut zoom_delta: Option<Option<i16>> = None;
 
-    let resp = egui::Panel::top("wooble_topbar")
+    egui::Panel::top("wooble_topbar")
         .resizable(false)
         .show_separator_line(false)
         .frame(bar_frame)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-
-                // Sidebar toggle button (useful when vertical layout is hidden/toggled).
-                if nav_icon_button(
-                    ui,
-                    "||",
-                    true,
-                    core.sidebar_visible,
-                    palette,
-                    "Toggle Sidebar (Ctrl+B)",
-                )
-                .clicked()
-                {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let nav = |ui: &mut Ui, icon, enabled, label| {
+                    icons::button(ui, icon, 30.0, enabled, false, palette, label).clicked()
+                };
+                if has_sidebar && nav(ui, Icon::Sidebar, true, "Боковая панель (Ctrl+B)") {
                     toggle_sidebar = true;
                 }
-
-                if nav_icon_button(ui, "<", can_back, false, palette, "Back").clicked() {
-                    nav_back = true;
-                }
-                if nav_icon_button(ui, ">", can_forward, false, palette, "Forward").clicked() {
-                    nav_forward = true;
-                }
-                if nav_icon_button(ui, "R", active_id.is_some(), false, palette, "Reload").clicked()
-                {
-                    nav_reload = true;
-                }
+                nav_back = nav(ui, Icon::Back, can_back, "Назад");
+                nav_forward = nav(ui, Icon::Forward, can_forward, "Вперёд");
+                nav_reload = nav(ui, Icon::Reload, active_id.is_some(), "Обновить");
 
                 ui.add_space(2.0);
 
                 // Place right-hand utility cluster first via right-to-left layout,
                 // then stretch the URL pill across the exact remaining middle width.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
 
                     let status_bar = script.status_bar();
-                    // 1. Compact Memory HUD pill (clickable to open Task Manager).
-                    if status_bar.memory {
-                        let dsl_bytes = script.bytecode_bytes();
-                        let active_live = stats.active_tabs + stats.background_tabs;
-                        let hud_text = format!(
-                            "RAM: {:.1} MB | Active: {} | Sleep: {} | DSL: {} B",
-                            stats.process_ram_mb, active_live, stats.hibernated_tabs, dsl_bytes
-                        );
-                        let hud_resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(hud_text)
-                                    .monospace()
-                                    .size((palette.font_size - 2.5).max(10.0))
-                                    .color(if core.task_manager_open {
-                                        palette.accent
-                                    } else {
-                                        palette.muted
-                                    }),
-                            )
-                            .fill(if core.task_manager_open {
-                                palette.accent_soft
-                            } else {
-                                palette.surface
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if core.task_manager_open {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .corner_radius(palette.small_radius()),
-                        );
-                        if hud_resp.clicked() {
-                            toggle_task_manager = true;
-                        }
-
-                        hud_resp.on_hover_ui(|ui| {
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                ui.label(
-                                    RichText::new("Wooble Memory Telemetry (click for Task Manager)")
-                                        .strong(),
-                                );
-                                ui.separator();
-                                ui.monospace(format!("Total memory:     {:.1} MB", stats.process_ram_mb));
-                                ui.monospace(format!("Main process:     {:.1} MB", stats.main_ram_mb));
-                                if stats.worker_ram_mb > 0.05 {
-                                    ui.monospace(format!(
-                                        "Private worker:   {:.1} MB",
-                                        stats.worker_ram_mb
-                                    ));
-                                }
-                                if let Some(budget) = script.memory_policy().ram_budget_mib {
-                                    ui.monospace(format!("RAM budget:       {budget} MB"));
-                                }
-                                ui.monospace(format!("Live views:       {}", stats.active_views));
-                                ui.monospace(format!("Hibernated tabs:  {}", stats.hibernated_tabs));
-                                ui.monospace(format!(
-                                    "Est. RAM saved:   ~{:.0} MB",
-                                    stats.estimated_ram_saved_mb
-                                ));
-                                ui.monospace(format!(
-                                    "DSL bytecode:     {} bytes ({} rules)",
-                                    dsl_bytes,
-                                    script.rule_count()
-                                ));
-                            });
-                        });
+                    if icons::button(ui, Icon::Menu, 30.0, true, core.palette_open, palette, "Все команды (Ctrl+K)").clicked() {
+                        open_palette = true;
                     }
-
+                    if icons::button(ui, Icon::Code, 30.0, true, core.config_editor_open, palette, "Редактор .wbl (Ctrl+E)").clicked() {
+                        toggle_editor = true;
+                    }
                     if status_bar.downloads || core.downloads.has_active() {
                         crate::downloads_ui::render_downloads_button(ui, &mut core.downloads, palette);
                     }
-
-                    // 2. Live `.wbl` Editor toggle button.
-                    if pill_toggle_button(
-                        ui,
-                        "WBL",
-                        core.config_editor_open,
-                        palette.accent,
-                        palette,
-                        "Toggle Live .wbl Editor (Ctrl+E)",
-                    )
-                    .clicked()
-                    {
-                        toggle_editor = true;
-                    }
-
-                    // 3. Split View toggle button.
-                    if pill_toggle_button(
-                        ui,
-                        "Split",
-                        core.split_tab_id.is_some(),
-                        palette.accent,
-                        palette,
-                        "Toggle Split View (Alt+S)",
-                    )
-                    .clicked()
-                    {
+                    if icons::button(ui, Icon::Split, 30.0, true, core.split_tab_id.is_some(), palette, "Split View (Alt+S)").clicked() {
                         toggle_split = true;
                     }
+                    // The sidebar has its own memory meter.
+                    if status_bar.memory && !(has_sidebar && core.sidebar_visible) {
+                        let text = RichText::new(crate::tabs::memory_text(script, stats))
+                            .size((palette.font_size - 1.5).max(11.0))
+                            .color(if core.task_manager_open { palette.accent } else { palette.muted });
+                        let response = ui
+                            .add(egui::Button::new(text).fill(Color32::TRANSPARENT))
+                            .on_hover_ui(|ui| crate::tabs::memory_details(ui, stats));
+                        if response.clicked() {
+                            toggle_task_manager = true;
+                        }
+                    }
 
+                    // The address field takes the middle, no wider than ADDRESS_WIDTH.
+                    let free = ui.available_width();
+                    let field_width = (free - 12.0).clamp(140.0, ADDRESS_WIDTH);
+                    // A narrow window keeps the address readable; the reader and the shield log wait for more room.
+                    let roomy = field_width >= 260.0;
+                    ui.add_space(((free - field_width) * 0.5).max(0.0));
+                    Frame::NONE
+                        .fill(palette.surface)
+                        .stroke(if url_focused { Stroke::new(1.5, palette.accent) } else { Stroke::NONE })
+                        .corner_radius(palette.corner_radius())
+                        .inner_margin(Margin::symmetric(4, 0))
+                        .show(ui, |ui| {
+                            ui.set_width(field_width - 8.0);
+                            ui.set_height(if compact { 30.0 } else { 34.0 });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if let Some((bookmarked, pending)) = core.active_bookmark(false) {
+                        let response = icons::button(
+                            ui, Icon::Star, 26.0, !pending, bookmarked.is_some(), palette,
+                            if bookmarked.is_some() { "Убрать из закладок. Правый щелчок: папка и метки" } else { "Добавить в закладки" },
+                        );
+                        if response.clicked() {
+                            core.active_bookmark(true);
+                            ui.ctx().request_repaint();
+                        } else if pending {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(25));
+                        }
+                        if let Some(details) = bookmarked {
+                            response.context_menu(|ui| {
+                                let id = Id::unique("wooble_bookmark_edit");
+                                let mut draft = ui.ctx().data(|data| data.get_temp::<(String, wooble_core::BookmarkDetails)>(id))
+                                    .filter(|(url, _)| *url == active_url)
+                                    .map_or(details, |(_, details)| details);
+                                ui.label("Папка");
+                                ui.text_edit_singleline(&mut draft.folder);
+                                ui.label("Метки");
+                                ui.text_edit_singleline(&mut draft.tags);
+                                if ui.button("Сохранить").clicked() {
+                                    core.edit_active_bookmark(draft);
+                                    ui.ctx().data_mut(|data| data.remove::<(String, wooble_core::BookmarkDetails)>(id));
+                                    ui.close();
+                                } else {
+                                    ui.ctx().data_mut(|data| data.insert_temp(id, (active_url.clone(), draft)));
+                                }
+                            });
+                        }
+                    }
+                    if roomy && (active_url.starts_with("https://") || active_url.starts_with("http://"))
+                        && icons::button(ui, Icon::Reader, 26.0, true, false, palette, "Режим чтения (Alt+R)").clicked()
+                    {
+                        toggle_reader = true;
+                    }
                     // 4. Network Shield button + live Popover.
-                    if status_bar.shield {
+                    if roomy && status_bar.shield {
                         let blocked = stats.blocked_requests;
-                        let shield_label = if blocked > 0 {
-                            format!("Shield {blocked}")
-                        } else {
-                            "Shield".to_string()
-                        };
-                        let shield_fill = if blocked > 0 {
-                            palette.success_soft
-                        } else {
-                            palette.surface
-                        };
-                        let shield_stroke = if blocked > 0 {
-                            Stroke::new(1.0, with_alpha(palette.success, 170))
-                        } else {
-                            Stroke::new(1.0, palette.border)
-                        };
-                        let shield_text_color = if blocked > 0 {
-                            palette.success
-                        } else {
-                            palette.muted
-                        };
-
-                        let shield_btn = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(shield_label)
-                                        .size((palette.font_size - 1.5).max(11.0))
-                                        .strong()
-                                        .color(shield_text_color),
-                                )
-                                .fill(shield_fill)
-                                .stroke(shield_stroke)
-                                .corner_radius(palette.small_radius()),
-                            )
-                            .on_hover_text("Wooble Network Shield — inspect blocked trackers");
+                        let shield_btn = icons::button(
+                            ui, Icon::Shield, 26.0, true, false, palette,
+                            &format!("Заблокировано запросов: {blocked}"),
+                        );
+                        if blocked > 0 {
+                            ui.label(
+                                RichText::new(blocked.to_string())
+                                    .size((palette.font_size - 2.0).max(10.0))
+                                    .color(palette.muted),
+                            );
+                        }
 
                         Popup::from_toggle_button_response(&shield_btn)
                             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -265,14 +204,14 @@ pub fn render_topbar(
                                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("Wooble Network Shield")
+                                            RichText::new("Защита от слежки")
                                                 .strong()
                                                 .color(palette.fg),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if ui
-                                                .small_button("Clear")
-                                                .on_hover_text("Clear recent log")
+                                                .small_button("Очистить")
+                                                .on_hover_text("Очистить журнал")
                                                 .clicked()
                                             {
                                                 clear_shield_log = true;
@@ -284,21 +223,21 @@ pub fn render_topbar(
                                     ui.horizontal(|ui| {
                                         stat_chip(
                                             ui,
-                                            &format!("Blocked: {}", core.network.blocked_count),
+                                            &format!("Заблокировано: {}", core.network.blocked_count),
                                             palette.danger,
                                             palette.danger_soft,
                                             palette,
                                         );
                                         stat_chip(
                                             ui,
-                                            &format!("Allowed: {}", core.network.allowed_count),
+                                            &format!("Разрешено: {}", core.network.allowed_count),
                                             palette.success,
                                             palette.success_soft,
                                             palette,
                                         );
                                         stat_chip(
                                             ui,
-                                            &format!("Redirect: {}", core.network.redirected_count),
+                                            &format!("Перенаправлено: {}", core.network.redirected_count),
                                             palette.warning,
                                             palette.warning_soft,
                                             palette,
@@ -310,10 +249,10 @@ pub fn render_topbar(
                                         let (domain_rules, cosmetic_rules) =
                                             script.blocklist_counts();
                                         let summary = if domain_rules == 0 && cosmetic_rules == 0 {
-                                            "Filters: built-in (~180 trackers + cosmetic)".to_string()
+                                            "Встроенный список, около 180 трекеров".to_string()
                                         } else {
                                             format!(
-                                                "Filters: {domain_rules} domains · {cosmetic_rules} cosmetic"
+                                                "Доменов: {domain_rules}, скрытие элементов: {cosmetic_rules}"
                                             )
                                         };
                                         ui.label(
@@ -325,9 +264,9 @@ pub fn render_topbar(
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             let updating = core.filters.is_updating();
                                             let btn_label = if updating {
-                                                "Updating…"
+                                                "Обновляется…"
                                             } else {
-                                                "Update EasyList"
+                                                "Обновить списки"
                                             };
                                             if ui
                                                 .add_enabled(
@@ -342,7 +281,7 @@ pub fn render_topbar(
                                                     .corner_radius(palette.small_radius()),
                                                 )
                                                 .on_hover_text(
-                                                    "Download EasyList, EasyPrivacy & Peter Lowe (network + cosmetic rules)",
+                                                    "Скачать EasyList, EasyPrivacy и Peter Lowe",
                                                 )
                                                 .clicked()
                                             {
@@ -358,7 +297,7 @@ pub fn render_topbar(
                                     if core.network.recent().is_empty() {
                                         ui.label(
                                             RichText::new(
-                                                "No requests logged yet. Click \"Test Rules\" to probe your .wbl rules.",
+                                                "Запросов пока не было.",
                                             )
                                             .small()
                                             .color(palette.muted),
@@ -428,124 +367,34 @@ pub fn render_topbar(
                             });
                     }
 
-                    // 5. Command palette quick-open chip.
-                    if pill_toggle_button(
-                        ui,
-                        "Ctrl+K",
-                        core.palette_open,
-                        palette.accent,
-                        palette,
-                        "Open Command Palette (Ctrl+K)",
-                    )
-                    .clicked()
-                    {
-                        open_palette = true;
-                    }
-
-                    // 6. Flexible URL / Search Bar occupying remaining middle width.
-                    if active_url.starts_with("https://") || active_url.starts_with("http://") {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Reader")
-                                        .size((palette.font_size - 2.0).max(10.5))
-                                        .color(palette.muted),
-                                )
-                                .fill(palette.surface)
-                                .stroke(Stroke::new(1.0, palette.border))
-                                .corner_radius(palette.small_radius()),
-                            )
-                            .on_hover_text("Toggle distraction-free Reader Mode (Alt+R)")
-                            .clicked()
-                        {
-                            toggle_reader = true;
-                        }
-                    }
-                    if let Some((bookmarked, pending)) = core.active_bookmark(false) {
-                        let response = ui.add_enabled(!pending, egui::Button::new(
-                            if bookmarked.is_some() { "★" } else { "☆" },
-                        )).on_hover_text(if bookmarked.is_some() { "Remove bookmark · right-click to edit" } else { "Bookmark this page" });
-                        if response.clicked() {
-                            core.active_bookmark(true);
-                            ui.ctx().request_repaint();
-                        } else if pending {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(25));
-                        }
-                        if let Some(details) = bookmarked {
-                            response.context_menu(|ui| {
-                                let id = Id::unique("wooble_bookmark_edit");
-                                let mut draft = ui.ctx().data(|data| data.get_temp::<(String, wooble_core::BookmarkDetails)>(id))
-                                    .filter(|(url, _)| *url == active_url)
-                                    .map_or(details, |(_, details)| details);
-                                ui.label("Folder");
-                                ui.text_edit_singleline(&mut draft.folder);
-                                ui.label("Tags");
-                                ui.text_edit_singleline(&mut draft.tags);
-                                if ui.button("Save bookmark").clicked() {
-                                    core.edit_active_bookmark(draft);
-                                    ui.ctx().data_mut(|data| data.remove::<(String, wooble_core::BookmarkDetails)>(id));
-                                    ui.close();
-                                } else {
-                                    ui.ctx().data_mut(|data| data.insert_temp(id, (active_url.clone(), draft)));
-                                }
-                            });
-                        }
-                    }
-                    let url_width = ui.available_width().max(140.0);
-                    let url_border = if url_focused {
-                        Stroke::new(1.5, palette.accent)
-                    } else {
-                        Stroke::new(1.0, palette.border)
-                    };
-
-                    Frame::NONE
-                        .fill(palette.surface)
-                        .stroke(url_border)
-                        .corner_radius(palette.pill_radius())
-                        .inner_margin(Margin::symmetric(10, if compact { 3 } else { 5 }))
-                        .show(ui, |ui| {
-                            ui.set_width((url_width - 22.0).max(110.0));
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 if core.is_workspace_private(core.active_workspace) {
-                                    stat_chip(
-                                        ui,
-                                        "PRIVATE",
-                                        Color32::from_rgb(0xa7, 0x77, 0xff),
-                                        with_alpha(Color32::from_rgb(0xa7, 0x77, 0xff), 36),
-                                        palette,
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Приватно")
+                                            .size((palette.font_size - 2.0).max(10.0))
+                                            .color(crate::tabs::PRIVATE_ACCENT),
                                     );
                                 }
-                                let prefix_color = if active_url.starts_with("wooble://blocked/") {
-                                    palette.danger
-                                } else if active_url.starts_with("https://") {
-                                    palette.success
-                                } else if active_url.starts_with("http://") {
-                                    palette.warning
+                                let secure = active_url.starts_with("https://");
+                                let insecure = active_url.starts_with("http://");
+                                let (site_icon, prefix_color) = if active_url.starts_with("wooble://blocked/") {
+                                    (Icon::Shield, palette.danger)
+                                } else if secure {
+                                    (Icon::Lock, palette.muted)
+                                } else if insecure {
+                                    (Icon::Warning, palette.warning)
                                 } else {
-                                    palette.muted
+                                    (Icon::Globe, palette.muted)
                                 };
-                                let prefix = if active_url.starts_with("wooble://blocked/") {
-                                    "BLK"
-                                } else if active_url.starts_with("https://") {
-                                    "TLS"
-                                } else if active_url.starts_with("http://") {
-                                    "HTTP"
-                                } else {
-                                    "WEB"
-                                };
-                                let site_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(prefix)
-                                                .monospace()
-                                                .size(10.0)
-                                                .strong()
-                                                .color(prefix_color),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE),
-                                    )
-                                    .on_hover_text("Site info, JavaScript, Zoom & Keep-Alive");
+                                let site_btn = icons::button(
+                                    ui, site_icon, 28.0, true, false, palette,
+                                    if insecure { "Соединение не защищено. Настройки сайта" } else { "Настройки сайта" },
+                                );
+                                if insecure {
+                                    let center = site_btn.rect.center();
+                                    icons::paint(ui.painter(), site_icon, center, 16.0, palette.warning);
+                                }
 
                                 if let Some(tab_snapshot) = core.active_tab().cloned() {
                                     let is_keep_alive = core.site_keeps_alive(tab_snapshot.id);
@@ -565,7 +414,7 @@ pub fn render_topbar(
                                                 let host = tab_snapshot.host();
                                                 ui.label(
                                                     RichText::new(if host.is_empty() {
-                                                        "Wooble Internal"
+                                                        "Страница Wooble"
                                                     } else {
                                                         &host
                                                     })
@@ -573,11 +422,11 @@ pub fn render_topbar(
                                                     .color(palette.fg),
                                                 );
                                                 let conn_note = if active_url.starts_with("https://") {
-                                                    "Encrypted HTTPS connection"
+                                                    "Защищённое соединение HTTPS"
                                                 } else if active_url.starts_with("http://") {
-                                                    "Unencrypted HTTP connection"
+                                                    "Соединение не защищено"
                                                 } else {
-                                                    "Built-in browser page"
+                                                    "Встроенная страница"
                                                 };
                                                 ui.label(
                                                     RichText::new(conn_note)
@@ -588,19 +437,19 @@ pub fn render_topbar(
                                                 ui.separator();
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("Renderer:").small().color(palette.muted));
+                                                    ui.label(RichText::new("Отрисовка:").small().color(palette.muted));
                                                     ui.monospace(
                                                         if tab_snapshot.renderer
                                                             == wooble_engine::RendererMode::Gpu
                                                         {
-                                                            "Hardware GPU"
+                                                            "GPU"
                                                         } else {
-                                                            "Standard (low-power GPU)"
+                                                            "обычная"
                                                         },
                                                     );
                                                 });
                                                 ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("Zoom:").small().color(palette.muted));
+                                                    ui.label(RichText::new("Масштаб:").small().color(palette.muted));
                                                     if ui.small_button("-").clicked() {
                                                         zoom_delta = Some(Some(-10));
                                                     }
@@ -617,18 +466,18 @@ pub fn render_topbar(
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
                                                     let js_label = if tab_snapshot.js_enabled {
-                                                        "JavaScript: ON"
+                                                        "JavaScript: вкл"
                                                     } else {
-                                                        "JavaScript: OFF"
+                                                        "JavaScript: выкл"
                                                     };
                                                     if ui.button(js_label).clicked() {
                                                         toggle_site_js = true;
                                                     }
                                                     if !is_private_tab {
                                                         let ka_label = if is_keep_alive {
-                                                            "Keep-Alive: ON"
+                                                            "Не усыплять: вкл"
                                                         } else {
-                                                            "Keep-Alive: OFF"
+                                                            "Не усыплять: выкл"
                                                         };
                                                         if ui.button(ka_label).clicked() {
                                                             toggle_site_keep_alive = true;
@@ -644,11 +493,11 @@ pub fn render_topbar(
                                 }
 
                                 let edit_resp = ui.add_sized(
-                                    Vec2::new(ui.available_width().max(80.0), 18.0),
+                                    Vec2::new(ui.available_width().max(20.0), 18.0),
                                     TextEdit::singleline(url_buf)
                                         .id(url_input_id)
                                         .frame(Frame::NONE)
-                                        .hint_text("Search or enter URL... (Enter to go)"),
+                                        .hint_text("Поиск или адрес"),
                                 );
 
                                 if core.focus_address_bar_requested {
@@ -672,7 +521,9 @@ pub fn render_topbar(
                                     && !url_buf.trim().is_empty()
                                 {
                                     let query = url_buf.trim().to_lowercase();
+                                    let in_private = core.is_workspace_private(core.active_workspace);
                                     let open_tabs = core.tabs.iter()
+                                        .filter(|tab| in_private || !core.is_tab_private(tab.id))
                                         .filter(|tab| tab.title.to_lowercase().contains(&query)
                                             || tab.url.to_lowercase().contains(&query))
                                         .take(6)
@@ -684,7 +535,7 @@ pub fn render_topbar(
                                     }
                                     Popup::from_response(&edit_resp).open(true).show(|ui| {
                                         for (id, title, url) in &open_tabs {
-                                            if ui.button(format!("Switch to {title}")).on_hover_text(url).clicked() {
+                                            if ui.button(format!("Перейти: {title}")).on_hover_text(url).clicked() {
                                                 switch_to_tab = Some(*id);
                                                 edit_resp.surrender_focus();
                                             }
@@ -697,24 +548,18 @@ pub fn render_topbar(
                                                 edit_resp.surrender_focus();
                                             }
                                         }
-                                        if ui.button("Open or search").clicked() {
+                                        if ui.button("Открыть или искать").clicked() {
                                             submit_url = Some(url_buf.clone());
                                             edit_resp.surrender_focus();
                                         }
                                     });
                                 }
                             });
+                            });
                         });
                 });
             });
         });
-
-    // Crisp bottom hairline under the topbar.
-    let rect = resp.response.rect;
-    ui.painter().line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, palette.border),
-    );
 
     if toggle_sidebar {
         core.sidebar_visible = !core.sidebar_visible;
@@ -773,83 +618,6 @@ pub fn render_topbar(
     if let Some(step) = zoom_delta {
         core.change_page_zoom(step);
     }
-}
-
-fn nav_icon_button(
-    ui: &mut Ui,
-    label: &str,
-    enabled: bool,
-    active: bool,
-    palette: &UiPalette,
-    tooltip: &str,
-) -> egui::Response {
-    let text_color = if !enabled {
-        with_alpha(palette.muted, 95)
-    } else if active {
-        palette.accent
-    } else {
-        palette.fg
-    };
-    let fill = if active {
-        palette.accent_soft
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if active {
-        Stroke::new(1.0, with_alpha(palette.accent, 140))
-    } else {
-        Stroke::new(1.0, mix(palette.border, Color32::TRANSPARENT, 0.5))
-    };
-
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(
-            RichText::new(label)
-                .monospace()
-                .strong()
-                .size((palette.font_size - 1.5).max(11.0))
-                .color(text_color),
-        )
-        .min_size(Vec2::new(26.0, 24.0))
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(palette.small_radius()),
-    )
-    .on_hover_text(tooltip)
-}
-
-fn pill_toggle_button(
-    ui: &mut Ui,
-    label: &str,
-    active: bool,
-    accent: Color32,
-    palette: &UiPalette,
-    tooltip: &str,
-) -> egui::Response {
-    let fill = if active {
-        with_alpha(accent, 48)
-    } else {
-        palette.surface
-    };
-    let stroke = if active {
-        Stroke::new(1.0, accent)
-    } else {
-        Stroke::new(1.0, palette.border)
-    };
-    let text_color = if active { accent } else { palette.muted };
-
-    ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .size((palette.font_size - 1.5).max(11.0))
-                .strong()
-                .color(text_color),
-        )
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(palette.small_radius()),
-    )
-    .on_hover_text(tooltip)
 }
 
 fn stat_chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, palette: &UiPalette) {

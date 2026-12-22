@@ -5,28 +5,29 @@ use super::win_shm::{ShmReadSlot, ShmWriterPool};
 fn windows_shm_frame_roundtrip_resize_and_seqlock() {
     let mut pool = ShmWriterPool::new();
     let frame1: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-    let (slot1, name1, cap1, seq1) = pool.write(&frame1).expect("write frame 1");
-    let reader1 = ShmReadSlot::open(&name1, cap1).expect("open shm slot 1");
+    let (name1, cap1, seq1) = pool.write(1, &frame1).expect("write frame 1");
+    let reader1 = ShmReadSlot::open(&name1, cap1).expect("open shm of tab 1");
+    // A frame of another tab does not touch it.
+    let (name2, ..) = pool.write(2, &frame1).expect("write frame of tab 2");
+    assert_ne!(name1, name2);
     assert_eq!(reader1.read_frame(seq1, frame1.len()), Some(frame1.clone()));
-    // Wrong expected sequence must be rejected cleanly by seqlock guard.
-    assert_eq!(reader1.read_frame(seq1 + 99, frame1.len()), None);
 
-    // Write 3 larger frames so slot 0 wraps around and grows with a fresh epoch name.
+    // The next frame of the same tab replaces the old one, which must not be read any more.
+    let (same_name, _, seq2) = pool.write(1, &frame1).expect("write next frame");
+    assert_eq!(same_name, name1);
+    assert_eq!(reader1.read_frame(seq1, frame1.len()), None);
+    assert!(reader1.read_frame(seq2, frame1.len()).is_some());
+
+    // A larger frame gets a fresh mapping.
     let big_frame = vec![0xABu8; 512 * 1024];
-    let mut last = None;
-    for _ in 0..3 {
-        last = pool.write(&big_frame);
-    }
-    let (slot_big, name_big, cap_big, seq_big) = last.expect("write resized frame");
-    assert_eq!(slot_big, slot1);
-    assert_ne!(name_big, name1, "resized slot must rotate section name");
+    let (name_big, cap_big, seq_big) = pool.write(1, &big_frame).expect("write resized frame");
+    assert_ne!(name_big, name1);
     let reader_big = ShmReadSlot::open(&name_big, cap_big).expect("open resized shm");
-    let decoded = reader_big.read_frame(seq_big, big_frame.len()).expect("read resized");
-    assert_eq!(decoded.len(), big_frame.len());
-    assert!(decoded.iter().all(|&b| b == 0xAB));
+    assert_eq!(reader_big.read_frame(seq_big, big_frame.len()), Some(big_frame));
 
-    pool.clear();
-    assert!(pool.is_empty());
+    assert!(pool.keep_only(&[1]));
+    assert!(!pool.keep_only(&[1]));
+    assert!(ShmReadSlot::open(&name2, cap1).is_none());
 }
 
 #[test]

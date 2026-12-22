@@ -1,0 +1,18 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Servo and GStreamer are too heavy for hosted runners: only the crates that work without them.
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked --lib -p wooble-types -p wooble-lang -p wooble-storage -p wooble-core -p wooble-ui

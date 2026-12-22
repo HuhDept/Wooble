@@ -69,6 +69,7 @@ use style::values::computed::{Overflow, UserSelect};
 use style::values::generics::NonNegative;
 use style::values::generics::position::PreferredRatio;
 use style::values::generics::ratio::Ratio;
+use style::values::specified::color::ColorSchemeFlags;
 use style::values::{AtomIdent, AtomString, computed, specified};
 use style::{ArcSlice, CaseSensitivityExt, dom_apis, thread_state};
 use style_traits::CSSPixel;
@@ -150,6 +151,7 @@ use crate::dom::html::htmlfieldsetelement::HTMLFieldSetElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::html::htmlformelement::FormControlElementHelpers;
 use crate::dom::html::htmlhrelement::{HTMLHRElement, SizePresentationalHint};
+use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
@@ -1352,6 +1354,17 @@ impl<'dom> LayoutDom<'dom, Element> {
             push(PropertyDeclaration::XLang(specified::XLang(Atom::from(
                 lang.to_owned(),
             ))));
+        }
+
+        // Stylo resolves system colors without a color scheme by the preferred theme. A page that does not
+        // mention dark mode expects light defaults, whatever `prefers-color-scheme` says.
+        if self.downcast::<HTMLHtmlElement>().is_some() {
+            let mut color_scheme = specified::color::ColorScheme::normal();
+            color_scheme.bits = document.supported_color_schemes_for_layout();
+            if color_scheme.bits.is_empty() {
+                color_scheme.bits = ColorSchemeFlags::LIGHT;
+            }
+            push(PropertyDeclaration::ColorScheme(color_scheme));
         }
 
         let bgcolor = if let Some(this) = self.downcast::<HTMLBodyElement>() {

@@ -55,10 +55,12 @@ use hyper_serde::Serde;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
-use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
+use js::jsapi::{GCOptions, GCReason, JSContext as UnsafeJSContext};
 use js::jsval::UndefinedValue;
 use js::rust::ParentRuntime;
-use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
+use js::rust::wrappers2::{
+    JS_AddInterruptCallback, NonIncrementalGC, PrepareForFullGC, SetWindowProxyClass,
+};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
@@ -180,6 +182,13 @@ use crate::tasks::task_queue::TaskQueue;
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 thread_local!(static LAST_MEMORY_PRESSURE_EPOCH: Cell<u64> = const { Cell::new(0) });
 static MEMORY_PRESSURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The last epoch for which some script thread woke up all the others.
+static MEMORY_PRESSURE_BROADCAST: AtomicU64 = AtomicU64::new(0);
+
+/// How long all pages of a script thread stay hidden before their garbage is collected.
+const HIDDEN_GC_DELAY: Duration = Duration::from_secs(15);
+thread_local!(static HIDDEN_GC_SCHEDULED: Cell<bool> = const { Cell::new(false) });
+thread_local!(static HIDDEN_GC_DUE: Cell<bool> = const { Cell::new(false) });
 
 /// Request all active `ScriptThread`s and Web Workers to run SpiderMonkey GC
 /// and purge inactive image caches on their next event loop turn.
@@ -459,7 +468,15 @@ impl BackgroundHangMonitorExitSignal for BHMExitSignal {
 }
 
 #[expect(unsafe_code)]
-unsafe extern "C" fn interrupt_callback(_cx: *mut UnsafeJSContext) -> bool {
+unsafe extern "C" fn interrupt_callback(cx: *mut UnsafeJSContext) -> bool {
+    // SAFETY: the engine calls this with its own context while a script runs.
+    let global = unsafe { js::jsapi::CurrentGlobalOrNull(cx) };
+    if !global.is_null() {
+        let global = unsafe { GlobalScope::from_object(global) };
+        if global.webview_id().is_some_and(crate::must_stop_scripts) {
+            return false;
+        }
+    }
     let res = ScriptThread::can_continue_running();
     if !res {
         ScriptThread::prepare_for_shutdown();
@@ -904,6 +921,7 @@ impl ScriptThread {
             closing: closing.clone(),
             js_context: runtime.thread_safe_js_context(),
         };
+        crate::register_script_context(&closing, runtime.thread_safe_js_context());
 
         let background_hang_monitor = background_hang_monitor_register.register_component(
             // TODO: We shouldn't rely on this PipelineId as a ScriptThread can have multiple
@@ -1480,8 +1498,17 @@ impl ScriptThread {
                 false
             }
         });
+        let run_hidden_gc = HIDDEN_GC_DUE.take() && {
+            HIDDEN_GC_SCHEDULED.set(false);
+            self.documents
+                .borrow()
+                .iter()
+                .all(|(_, document)| document.window().throttled())
+        };
         if run_memory_pressure_gc {
-            let mut broadcast_sent = false;
+            let mut broadcast_sent =
+                MEMORY_PRESSURE_BROADCAST.fetch_max(target_gc_epoch, Ordering::AcqRel) >=
+                    target_gc_epoch;
             for (_, doc) in self.documents.borrow().iter() {
                 let window = doc.window();
                 if !doc.is_fully_active() {
@@ -1495,9 +1522,12 @@ impl ScriptThread {
                     broadcast_sent = true;
                 }
             }
+        }
+        if run_memory_pressure_gc || run_hidden_gc {
             #[expect(unsafe_code)]
             unsafe {
-                JS_GC(cx, GCReason::API);
+                PrepareForFullGC(cx);
+                NonIncrementalGC(cx, GCOptions::Shrink, GCReason::MEM_PRESSURE);
             }
         }
 
@@ -2057,9 +2087,8 @@ impl ScriptThread {
             ScriptThreadMessage::ForwardAccessibilityAction(pipeline_id, action_request) => {
                 self.forward_accessibility_action(pipeline_id, action_request);
             },
-            ScriptThreadMessage::TriggerGarbageCollection => unsafe {
-                JS_GC(cx, GCReason::API);
-            },
+            // Wakes this thread up; `handle_messages` then notices the new memory pressure epoch.
+            ScriptThreadMessage::TriggerGarbageCollection => {},
             ScriptThreadMessage::SetNetworkOnlineState(online) => {
                 self.handle_set_network_online_state(online);
             },
@@ -2927,6 +2956,12 @@ impl ScriptThread {
         match window {
             Some(window) => {
                 window.set_throttled(throttled);
+                if throttled && !HIDDEN_GC_SCHEDULED.replace(true) {
+                    self.schedule_timer(TimerEventRequest {
+                        callback: Box::new(|| HIDDEN_GC_DUE.set(true)),
+                        duration: HIDDEN_GC_DELAY,
+                    });
+                }
                 return;
             },
             None => {

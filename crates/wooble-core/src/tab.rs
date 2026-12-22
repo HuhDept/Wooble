@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 use wooble_engine::{EngineCursor, FrameBuffer, RendererMode};
-use wooble_types::{TabSnapshot, extract_host};
+use wooble_types::{Action, TabSnapshot, extract_host};
 
 /// Estimated RAM footprint (in MB) of an active web engine view.
 pub const ACTIVE_TAB_RAM_MB: f32 = 42.0;
@@ -176,6 +176,11 @@ pub struct Tab {
     pub renderer: RendererMode,
     pub history: Vec<String>,
     pub history_index: usize,
+    /// The browser started the current load, so its final address (after redirects) replaces the
+    /// current history entry instead of adding one that "Back" could never get past.
+    pub(crate) own_load: bool,
+    /// `on tab.idle` actions already run for the current idle period.
+    pub(crate) idle_ran: Vec<Action>,
     pub last_active: Instant,
     /// Extra synthetic idle seconds added to elapsed time (useful for testing/simulation).
     pub extra_idle_secs: u64,
@@ -195,6 +200,8 @@ impl Tab {
             workspace_id,
             history: vec![url.clone()],
             history_index: 0,
+            own_load: true,
+            idle_ran: Vec::new(),
             url,
             title,
             state: TabState::Active,

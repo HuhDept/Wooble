@@ -8,6 +8,7 @@ struct MockScript {
     bindings: Vec<KeyBinding>,
     idle_hook_secs: Option<u64>,
     redirect_from: Option<(String, String)>,
+    page_rules: Option<TabOpenFilter>,
 }
 
 impl Default for MockScript {
@@ -18,6 +19,7 @@ impl Default for MockScript {
             bindings: Vec::new(),
             idle_hook_secs: None,
             redirect_from: None,
+            page_rules: None,
         }
     }
 }
@@ -63,6 +65,10 @@ impl ScriptEngine for MockScript {
         }
     }
 
+    fn snapshot_tab_open_filter(&self) -> Option<TabOpenFilter> {
+        self.page_rules.clone()
+    }
+
     fn eval_tab_open(&self, tab: &TabSnapshot) -> Vec<Action> {
         if glob_match("*.news.*", &tab.host) {
             vec![
@@ -80,7 +86,7 @@ impl ScriptEngine for MockScript {
             && !tab.has_audio
             && !tab.pinned
         {
-            vec![Action::HibernateTab]
+            vec![Action::HibernateTab, Action::Notify("idle".into())]
         } else {
             vec![]
         }
@@ -266,7 +272,7 @@ fn network_shield_blocks_redirects_and_bounds_log_to_40_entries() {
 
     let request = address::build_request_info("https://cdn.example.com/app.css", "stylesheet", false);
     for _ in 0..MAX_NETWORK_LOG + 5 {
-        core.network.record(&request, &RuleDecision::Allow);
+        core.network.record(&request, &RuleDecision::Allow, false);
     }
     assert_eq!(core.network.recent().len(), MAX_NETWORK_LOG);
     assert_eq!(core.network.allowed_count, MAX_NETWORK_LOG as u64 + 5);
@@ -401,4 +407,208 @@ fn reopen_closed_tabs_dirty_form_protection_and_compact_rgb565_preview() {
     assert!(preview.width <= 128 && preview.height <= 80);
     assert!(preview.byte_len() <= 128 * 80 * 2);
     assert_eq!(preview.to_rgba().len(), preview.width * preview.height * 4);
+}
+
+/// A page load as the engine saw it: address, User-Agent, number of injections.
+type Load = (String, Option<String>, usize);
+
+/// Reports the normalized address after each load, as Servo does.
+#[derive(Default)]
+struct LoadingEngine {
+    inner: StubEngine,
+    events: Vec<EngineEvent>,
+    loads: std::rc::Rc<std::cell::RefCell<Vec<Load>>>,
+}
+
+impl LoadingEngine {
+    fn loaded(&mut self, tab_id: u64, url: &str) {
+        self.loads.borrow_mut().push((
+            url.to_string(),
+            self.inner.user_agent(tab_id).map(str::to_string),
+            self.inner.early_content(tab_id).len(),
+        ));
+        if let Ok(url) = url::Url::parse(url) {
+            self.events.push(EngineEvent::UrlChanged { tab_id, url: url.into(), replaced: false });
+        }
+    }
+}
+
+impl WebEngineBackend for LoadingEngine {
+    fn kind(&self) -> BackendKind { self.inner.kind() }
+    fn name(&self) -> &'static str { "loading" }
+    fn create_view(&mut self, id: u64, url: &str, w: u32, h: u32, js: bool) {
+        self.inner.create_view(id, url, w, h, js);
+        self.loaded(id, url);
+    }
+    fn destroy_view(&mut self, id: u64) { self.inner.destroy_view(id); }
+    fn navigate(&mut self, id: u64, url: &str) {
+        self.inner.navigate(id, url);
+        self.loaded(id, url);
+    }
+    fn resize(&mut self, id: u64, w: u32, h: u32) { self.inner.resize(id, w, h); }
+    fn set_js_enabled(&mut self, id: u64, on: bool) { self.inner.set_js_enabled(id, on); }
+    fn set_tab_user_agent(&mut self, id: u64, ua: Option<String>) { self.inner.set_tab_user_agent(id, ua); }
+    fn set_early_page_content(&mut self, id: u64, content: Vec<PageInjection>) {
+        self.inner.set_early_page_content(id, content);
+    }
+    fn active_view_count(&self) -> usize { self.inner.active_view_count() }
+    fn view_info(&self, id: u64) -> Option<&wooble_engine::SurfaceInfo> { self.inner.view_info(id) }
+    fn drain_events(&mut self) -> Vec<EngineEvent> { std::mem::take(&mut self.events) }
+    fn tick(&mut self) {}
+}
+
+#[test]
+fn back_leaves_an_address_the_engine_rewrote() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(LoadingEngine::default()));
+    let id = core.open_tab("https://first.test", &script);
+    core.drain_engine_events(&script);
+    core.navigate_tab(id, "second.test", &script);
+    core.drain_engine_events(&script);
+    assert_eq!(core.tab(id).unwrap().history, ["https://first.test/", "https://second.test/"]);
+
+    // A link adds an entry, `replaceState` does not.
+    for (url, replaced) in [("https://second.test/a", false), ("https://second.test/a?tab=1", true)] {
+        let event = EngineEvent::UrlChanged { tab_id: id, url: url.into(), replaced };
+        let engine = LoadingEngine { events: vec![event], ..Default::default() };
+        let previous = std::mem::replace(&mut core.engine, Box::new(engine));
+        core.drain_engine_events(&script);
+        core.engine = previous;
+    }
+    assert_eq!(core.tab(id).unwrap().history[2..], ["https://second.test/a?tab=1"]);
+
+    for expected in ["https://second.test/", "https://first.test/"] {
+        assert!(core.go_back(id));
+        core.drain_engine_events(&script);
+        assert_eq!(core.tab(id).unwrap().url, expected);
+    }
+    assert!(!core.go_back(id));
+}
+
+#[test]
+fn page_rules_survive_waking_back_and_restart() {
+    let db_path = std::env::temp_dir().join(format!("wooble-rules-{}.sqlite3", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let mut script = MockScript::default();
+    script.page_rules = Some(std::rc::Rc::new(|tab: &TabSnapshot| {
+        if tab.host != "a.test" {
+            return vec![];
+        }
+        vec![Action::SetUserAgent("UA".into()), Action::InjectCss("x{}".into())]
+    }));
+    let with_rules = |url: &str| (url.to_string(), Some("UA".to_string()), 1);
+    let plain = |url: &str| (url.to_string(), None, 0);
+
+    let engine = LoadingEngine::default();
+    let loads = engine.loads.clone();
+    let mut core = BrowserCore::new(Box::new(engine));
+    core.sync_request_filter(&script);
+    assert!(!core.open_profile_at(&db_path));
+    let a = core.open_tab("https://a.test/", &script);
+    core.drain_engine_events(&script);
+    let b = core.open_tab("https://b.test/", &script);
+    core.hibernate_tab(a);
+    core.activate_tab(a);
+    assert_eq!(loads.borrow().last(), Some(&with_rules("https://a.test/")), "waking");
+
+    core.navigate_tab(a, "https://b.test/x", &script);
+    core.drain_engine_events(&script);
+    assert_eq!(loads.borrow().last(), Some(&plain("https://b.test/x")));
+    core.go_back(a);
+    core.drain_engine_events(&script);
+    assert_eq!(loads.borrow().last(), Some(&with_rules("https://a.test/")), "Back");
+    core.go_forward(a);
+    assert_eq!(loads.borrow().last(), Some(&plain("https://b.test/x")), "Forward");
+    core.go_back(a);
+    core.close_tab(b);
+    drop(core);
+
+    let engine = LoadingEngine::default();
+    let loads = engine.loads.clone();
+    let mut core = BrowserCore::new(Box::new(engine));
+    core.sync_request_filter(&script);
+    assert!(core.open_profile_at(&db_path));
+    assert_eq!(*loads.borrow(), [with_rules("https://a.test/")], "restart");
+    drop(core);
+    for suffix in ["sqlite3", "sqlite3-wal", "sqlite3-shm"] {
+        let _ = std::fs::remove_file(db_path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn typed_text_survives_every_way_to_sleep_a_tab() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let form = core.open_tab("https://form.test/", &script);
+    core.open_tab("https://other.test/", &script);
+    core.tab_mut(form).unwrap().form_dirty = true;
+
+    assert_eq!(core.hibernate_others(), 0);
+    core.hibernate_tab_on_request(form);
+    core.activate_tab(form);
+    core.apply_action(Action::HibernateCurrent, &script);
+    assert!(!core.tab(form).unwrap().state.is_hibernated());
+    assert_eq!(core.active_tab_id, Some(form));
+    assert!(core.toasts.last().unwrap().message.contains("несохранённый текст"));
+}
+
+#[test]
+fn idle_actions_run_once_per_idle_period() {
+    let mut script = MockScript::default();
+    script.idle_hook_secs = Some(60);
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let idle = core.open_tab("https://a.test/", &script);
+    let other = core.open_tab("https://b.test/", &script);
+    // Typed text keeps the tab awake, so the hook matches on every sweep.
+    core.tab_mut(idle).unwrap().form_dirty = true;
+    let mut shown = 0;
+    for _ in 0..2 {
+        core.tab_mut(idle).unwrap().extra_idle_secs = 120;
+        for _ in 0..4 {
+            core.enforce_memory_policy(&script);
+            shown += core.toasts.drain(..).filter(|toast| toast.message == "idle").count();
+        }
+        core.activate_tab(idle);
+        core.activate_tab(other);
+    }
+    assert_eq!(shown, 2);
+}
+
+#[test]
+fn closing_a_tab_selects_its_neighbour() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let ids: Vec<u64> =
+        (0..4).map(|i| core.open_tab(&format!("https://s{i}.test/"), &script)).collect();
+    core.close_tab(ids[3]);
+    assert_eq!(core.active_tab_id, Some(ids[2]));
+    core.activate_tab(ids[1]);
+    core.close_tab(ids[1]);
+    assert_eq!(core.active_tab_id, Some(ids[2]));
+}
+
+#[test]
+fn private_addresses_leave_no_trace_in_the_window() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    core.open_tab("https://normal.test/", &script);
+    core.open_private_workspace(&script);
+    let secret = core.open_tab("https://secret.test/page", &script);
+    core.navigate_tab(secret, "https://secret.test/other", &script);
+    assert!(core.network.recent().iter().all(|event| !event.url.contains("secret.test")));
+    assert_eq!(core.network.allowed_count, 4);
+
+    let dir = std::env::temp_dir().join(format!("wooble-private-dl-{}", std::process::id()));
+    core.downloads = downloads::DownloadManager::with_dir(dir.clone());
+    for (tab_id, private) in [(1, false), (secret, true)] {
+        core.downloads.start_download_with_headers(
+            "http://127.0.0.1:1/file.zip",
+            None,
+            Default::default(),
+            Some(downloads::DownloadSource { tab_id, private }),
+        );
+    }
+    assert!(core.close_private_workspace());
+    assert_eq!(core.downloads.items().len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

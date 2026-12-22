@@ -23,7 +23,7 @@ impl FindBar {
         if self.tab_id.is_some() && self.tab_id != core.active_tab_id {
             self.close(core);
         }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F))
+        if crate::keybinds::consume_chord(ctx, "Ctrl+F")
             && core.engine.kind() == BackendKind::Servo
             && let Some(tab) = core.active_tab().filter(|tab| !is_internal_url(&tab.url))
         {
@@ -67,7 +67,7 @@ impl FindBar {
                             let field = ui.add(
                                 TextEdit::singleline(&mut self.query)
                                     .desired_width(190.0)
-                                    .hint_text("Find in page"),
+                                    .hint_text("Найти на странице"),
                             );
                             if self.focus_requested {
                                 field.request_focus();
@@ -83,12 +83,12 @@ impl FindBar {
                             }
                             if ui
                                 .button("↑")
-                                .on_hover_text("Previous match (Shift+Enter)")
+                                .on_hover_text("Предыдущее (Shift+Enter)")
                                 .clicked()
                             {
                                 direction = Some(FindDirection::Previous);
                             }
-                            if ui.button("↓").on_hover_text("Next match (Enter)").clicked() {
+                            if ui.button("↓").on_hover_text("Следующее (Enter)").clicked() {
                                 direction = Some(FindDirection::Next);
                             }
                             if (field.has_focus() || field.lost_focus())
@@ -101,7 +101,7 @@ impl FindBar {
                                     FindDirection::Next
                                 });
                             }
-                            close = ui.button("×").on_hover_text("Close find (Esc)").clicked();
+                            close = ui.button("×").on_hover_text("Закрыть (Esc)").clicked();
                         });
                     });
             });

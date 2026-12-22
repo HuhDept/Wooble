@@ -283,6 +283,26 @@ pub enum HttpCacheAssignment {
     Private,
 }
 
+/// Bodies the memory cache may hold before the excess moves to disk. The entry count alone
+/// says nothing about size.
+const MAX_MEMORY_BYTES: usize = 24 * 1024 * 1024;
+
+/// Size of the bodies of `entry`, or `None` while a fetch or a reader still uses it.
+fn idle_entry_bytes(entry: &CacheEntry) -> Option<usize> {
+    let resources = entry.try_read().ok()?;
+    let mut bytes = 0;
+    for resource in resources.iter() {
+        let ResponseBody::Done(body) = &*resource.body.lock() else {
+            return None;
+        };
+        if !resource.awaiting_body.lock().is_empty() {
+            return None;
+        }
+        bytes += body.len();
+    }
+    Some(bytes)
+}
+
 /// A simple memory cache.
 /// Elements will be evicted based on the cache heuristic. We weight elements
 /// by the number of entries per given url. We evict currently a whole url.
@@ -340,14 +360,56 @@ impl HttpCache {
         self.entries.len()
     }
 
-    /// Saves removes all elements from the memory cache and stores them in the disk cache.
+    /// Removes finished elements from the memory cache and stores them in the disk cache, if any.
     pub async fn drain_to_disk(&self) {
-        if let Some(disk_cache) = &self.disk_cache {
-            log::info!("Storing http cache to disk");
-            let entries: Vec<_> = self.entries.drain().collect();
+        Self::store_all(self.disk_cache.clone(), self.take_idle_until(0)).await;
+    }
+
+    /// Removes entries that no fetch is using until at most `target` bytes of them are left.
+    fn take_idle_until(&self, target: usize) -> Vec<(CacheKey, CacheEntry)> {
+        let idle: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| Some((key, idle_entry_bytes(&entry)?)))
+            .collect();
+        let mut total: usize = idle.iter().map(|(_, bytes)| bytes).sum();
+        let mut taken = Vec::new();
+        for (key, bytes) in idle {
+            if target > 0 && total <= target {
+                break;
+            }
+            if let Some(entry) = self
+                .entries
+                .remove_if(&key, |entry| idle_entry_bytes(entry).is_some())
+            {
+                taken.push(entry);
+            }
+            total -= bytes;
+        }
+        taken
+    }
+
+    async fn store_all(
+        disk_cache: Option<StdArc<DiskCache>>,
+        entries: Vec<(CacheKey, CacheEntry)>,
+    ) {
+        if let Some(disk_cache) = disk_cache {
             for (key, entry) in entries {
                 disk_cache.store(key, entry).await;
             }
+        }
+    }
+
+    /// Keeps the memory cache within [`MAX_MEMORY_BYTES`] after a body has arrived.
+    fn enforce_memory_limit(&self) {
+        let total: usize = self
+            .entries
+            .iter()
+            .filter_map(|(_, entry)| idle_entry_bytes(&entry))
+            .sum();
+        if total > MAX_MEMORY_BYTES {
+            let entries = self.take_idle_until(MAX_MEMORY_BYTES / 2);
+            tokio::spawn(Self::store_all(self.disk_cache.clone(), entries));
         }
     }
 }
@@ -1071,6 +1133,8 @@ impl HttpCache {
                 let _ = done_sender.send(to_send.clone());
             }
         }
+        drop(lock);
+        self.enforce_memory_limit();
     }
 
     /// Returns descriptors for cache entries currently stored in this cache.

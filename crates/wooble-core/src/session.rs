@@ -88,13 +88,10 @@ impl BrowserCore {
                     sites,
                 },
             )) => {
-                if let Some(session) = &saved {
-                    self.restore_session(session);
-                }
-                let restored = saved.is_some();
+                let last_saved = saved.clone();
                 self.session = Some(SessionPersistence {
                     storage,
-                    last_saved: saved,
+                    last_saved,
                     last_check: Instant::now(),
                     last_write: Instant::now(),
                     history_query: String::new(),
@@ -115,10 +112,15 @@ impl BrowserCore {
                     bookmarks_page_items: Vec::new(),
                     pending_bookmarks_page: None,
                 });
-                restored
+                // The restored page starts loading at once, so the saved site choices come first.
+                self.sync_tab_open_filter();
+                if let Some(session) = &saved {
+                    self.restore_session(session);
+                }
+                saved.is_some()
             }
             Err(error) => {
-                self.push_toast(format!("Could not open browser profile: {error}"));
+                self.push_toast(format!("Не удалось открыть профиль: {error}"));
                 false
             }
         }
@@ -126,11 +128,11 @@ impl BrowserCore {
 
     pub fn transfer_bookmarks(&mut self, path: PathBuf, import: bool) {
         let Some(profile) = &mut self.session else {
-            self.push_toast("Browser profile is unavailable");
+            self.push_toast("Профиль недоступен");
             return;
         };
         if profile.bookmark_transfer.is_some() {
-            self.push_toast("A bookmark transfer is already in progress");
+            self.push_toast("Закладки уже переносятся");
             return;
         }
         profile.bookmark_transfer = Some(BookmarkTransfer {
@@ -157,13 +159,13 @@ impl BrowserCore {
                     profile.pending_start_bookmarks = None;
                     profile.bookmarks_page_query = None;
                     profile.pending_bookmarks_page = None;
-                    format!("Imported {count} bookmark(s)")
+                    format!("Импортировано закладок: {count}")
                 } else {
-                    format!("Exported {count} bookmark(s)")
+                    format!("Экспортировано закладок: {count}")
                 }
             }
-            Ok(Err(error)) => format!("Bookmark transfer failed: {error}"),
-            Err(TryRecvError::Disconnected) => "Bookmark transfer was interrupted".into(),
+            Ok(Err(error)) => format!("Не удалось перенести закладки: {error}"),
+            Err(TryRecvError::Disconnected) => "Перенос закладок прерван".into(),
             Err(TryRecvError::Empty) => return,
         };
         profile.bookmark_transfer = None;
@@ -178,11 +180,11 @@ impl BrowserCore {
         import_history: bool,
     ) {
         let Some(profile) = &mut self.session else {
-            self.push_toast("Browser profile is unavailable (private mode)");
+            self.push_toast("В приватном режиме профиль недоступен");
             return;
         };
         if profile.chromium_import.is_some() {
-            self.push_toast("A browser import is already in progress");
+            self.push_toast("Импорт уже идёт");
             return;
         }
         profile.chromium_import = Some(ChromiumImportTask {
@@ -191,7 +193,7 @@ impl BrowserCore {
                 .storage
                 .import_chromium_profile(profile_dir, import_bookmarks, import_history),
         });
-        self.push_toast(format!("Importing bookmarks & history from {label}…"));
+        self.push_toast(format!("Импортирую закладки и историю из {label}…"));
     }
 
     pub fn is_importing_chromium(&self) -> bool {
@@ -221,12 +223,12 @@ impl BrowserCore {
                 profile.bookmarks_page_query = None;
                 profile.pending_bookmarks_page = None;
                 format!(
-                    "Imported from {label}: {} bookmarks & {} history items",
+                    "Импорт из {label}. Закладок: {}, записей истории: {}",
                     summary.bookmarks_imported, summary.history_imported
                 )
             }
-            Ok(Err(error)) => format!("Import from {label} failed: {error}"),
-            Err(TryRecvError::Disconnected) => format!("Import from {label} was interrupted"),
+            Ok(Err(error)) => format!("Не удалось импортировать из {label}: {error}"),
+            Err(TryRecvError::Disconnected) => format!("Импорт из {label} прерван"),
             Err(TryRecvError::Empty) => return,
         };
         profile.chromium_import = None;
@@ -279,7 +281,13 @@ impl BrowserCore {
         profile.history_query.clear();
         profile.history_results.clear();
         profile.pending_history = None;
-        self.push_toast("Browsing history cleared");
+        // The saved session holds the back list of every tab, so it is history too.
+        self.recently_closed.clear();
+        for tab in &mut self.tabs {
+            tab.history = vec![tab.url.clone()];
+            tab.history_index = 0;
+        }
+        self.push_toast("История очищена");
     }
 
     /// Poll records for the native `wooble://bookmarks` page.

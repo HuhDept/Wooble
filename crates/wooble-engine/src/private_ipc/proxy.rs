@@ -92,7 +92,7 @@ impl PrivateWorkerProxy {
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 #[cfg(windows)]
-                let mut shm_readers: HashMap<u8, win_shm::ShmReadSlot> = HashMap::new();
+                let mut shm_readers: HashMap<u64, win_shm::ShmReadSlot> = HashMap::new();
                 loop {
                     match read_packet(&mut reader) {
                         Ok((FRAME_KIND_MSG, payload)) => {
@@ -104,25 +104,24 @@ impl PrivateWorkerProxy {
                                         width,
                                         height,
                                         generation,
-                                        slot,
                                         name,
                                         mapping_bytes,
                                         data_len,
                                         seq,
                                     } => {
                                         let needs_open = shm_readers
-                                            .get(&slot)
+                                            .get(&tab_id)
                                             .is_none_or(|existing| existing.name != name);
                                         if needs_open {
-                                            shm_readers.remove(&slot);
+                                            shm_readers.remove(&tab_id);
                                             if let Some(opened) =
                                                 win_shm::ShmReadSlot::open(&name, mapping_bytes)
                                             {
-                                                shm_readers.insert(slot, opened);
+                                                shm_readers.insert(tab_id, opened);
                                             }
                                         }
                                         if let Some(rgba) = shm_readers
-                                            .get(&slot)
+                                            .get(&tab_id)
                                             .and_then(|s| s.read_frame(seq, data_len))
                                         {
                                             let frame = FrameBuffer {
@@ -139,8 +138,8 @@ impl PrivateWorkerProxy {
                                         }
                                         continue;
                                     }
-                                    WorkerMessage::ReleaseShm => {
-                                        shm_readers.clear();
+                                    WorkerMessage::ReleaseShm { keep } => {
+                                        shm_readers.retain(|tab_id, _| keep.contains(tab_id));
                                         continue;
                                     }
                                     other => {
@@ -160,7 +159,7 @@ impl PrivateWorkerProxy {
                                 }
                             }
                         }
-                        Ok((FRAME_KIND_RGBA, payload)) => {
+                        Ok((FRAME_KIND_RGBA, mut payload)) => {
                             if payload.len() >= 24 {
                                 let tab_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                                 let width = u32::from_le_bytes(payload[8..12].try_into().unwrap());
@@ -168,11 +167,11 @@ impl PrivateWorkerProxy {
                                     u32::from_le_bytes(payload[12..16].try_into().unwrap());
                                 let generation =
                                     u64::from_le_bytes(payload[16..24].try_into().unwrap());
-                                let rgba = payload[24..].to_vec();
+                                payload.drain(..24);
                                 let frame = FrameBuffer {
                                     width,
                                     height,
-                                    rgba,
+                                    rgba: payload,
                                     generation,
                                     texture: None,
                                 };
@@ -232,8 +231,18 @@ impl PrivateWorkerProxy {
             return;
         };
         if write_packet(&mut proc.stdin, FRAME_KIND_CMD, &bytes).is_err() {
-            self.shutdown();
+            self.worker_lost();
         }
+    }
+
+    /// The worker died: tell its tabs, which come back on reload or when activated again.
+    fn worker_lost(&mut self) {
+        let lost = self.slots.values().filter(|info| !is_internal_url(&info.url));
+        self.events.extend(lost.map(|info| EngineEvent::Crashed {
+            tab_id: info.tab_id,
+            reason: "приватный процесс остановился, обновите вкладку".into(),
+        }));
+        self.shutdown();
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -493,6 +502,10 @@ impl PrivateWorkerProxy {
         });
     }
 
+    pub(crate) fn open_as_page(&mut self, tab_id: u64, url: &str) {
+        self.send(WorkerCommand::OpenAsPage { tab_id, url: url.to_string() });
+    }
+
     pub(crate) fn go_back(&mut self, tab_id: u64) {
         self.send(WorkerCommand::GoBack { tab_id });
     }
@@ -668,7 +681,7 @@ impl PrivateWorkerProxy {
                     for wire in wire_events {
                         let ev: EngineEvent = wire.into();
                         match &ev {
-                            EngineEvent::UrlChanged { tab_id, url } => {
+                            EngineEvent::UrlChanged { tab_id, url, .. } => {
                                 if let Some(info) = self.slots.get_mut(tab_id) {
                                     info.url.clone_from(url);
                                 }
@@ -780,12 +793,12 @@ impl PrivateWorkerProxy {
                 }
                 IncomingPacket::Message(WorkerMessage::Ready) => {}
                 #[cfg(windows)]
-                IncomingPacket::Message(WorkerMessage::FrameShm { .. } | WorkerMessage::ReleaseShm) => {}
+                IncomingPacket::Message(WorkerMessage::FrameShm { .. } | WorkerMessage::ReleaseShm { .. }) => {}
                 IncomingPacket::Closed => closed = true,
             }
         }
         if closed {
-            self.shutdown();
+            self.worker_lost();
         }
     }
 

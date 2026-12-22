@@ -21,6 +21,10 @@ impl BrowserCore {
         for message in self.downloads.poll() {
             self.push_toast(message);
         }
+        for (tab_id, url) in self.downloads.take_pages() {
+            self.engine.open_as_page(tab_id, &url);
+            self.navigate_tab(tab_id, &url, script);
+        }
         self.poll_bookmark_transfer();
         self.poll_chromium_import();
         self.autosave_session();
@@ -29,7 +33,7 @@ impl BrowserCore {
             let hibernated = self.enforce_memory_policy(script);
             if hibernated > 0 {
                 self.push_toast(format!(
-                    "Auto-hibernated {hibernated} idle tab(s) to save RAM"
+                    "Усыплено неактивных вкладок: {hibernated}"
                 ));
             }
         }
@@ -57,7 +61,7 @@ impl BrowserCore {
                         continue;
                     }
                     self.next_tab_id += 1;
-                    let mut tab = Tab::new(id, workspace_id, "about:blank".into(), "New Tab".into());
+                    let mut tab = Tab::new(id, workspace_id, "about:blank".into(), "Новая вкладка".into());
                     tab.js_enabled = opener.js_enabled;
                     tab.renderer = opener.renderer;
                     tab.loading = true;
@@ -71,11 +75,19 @@ impl BrowserCore {
                         self.apply_tab_scoped_action(id, action, script);
                     }
                 }
-                EngineEvent::UrlChanged { tab_id, url } => {
+                EngineEvent::UrlChanged { tab_id, url, replaced } => {
+                    if url.is_empty() || url == "about:blank" {
+                        continue;
+                    }
                     let host = extract_host(&url);
-                    let prefs = self.site_prefs(&host);
+                    let prefs = if self.is_tab_private(tab_id) {
+                        wooble_storage::SitePrefs::default()
+                    } else {
+                        self.site_prefs(&host)
+                    };
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        if tab.url != url && !url.is_empty() && url != "about:blank" {
+                        let replaces = std::mem::take(&mut tab.own_load) || replaced;
+                        if tab.url != url {
                             if tab.host() != host {
                                 let snapshot = TabSnapshot { url: url.clone(), host, ..tab.snapshot() };
                                 tab.js_enabled = script
@@ -91,7 +103,10 @@ impl BrowserCore {
                                 self.engine.set_js_enabled(tab_id, tab.js_enabled);
                                 self.engine.set_page_zoom(tab_id, f32::from(tab.zoom_percent) / 100.0);
                             }
-                            tab.push_history(url.clone());
+                            match tab.history.get_mut(tab.history_index) {
+                                Some(entry) if replaces => entry.clone_from(&url),
+                                _ => tab.push_history(url.clone()),
+                            }
                             tab.url = url;
                         }
                     }
@@ -138,6 +153,7 @@ impl BrowserCore {
                     resource_type,
                     is_third_party,
                     decision,
+                    private,
                 } => {
                     let path = url
                         .split_once("://")
@@ -150,17 +166,21 @@ impl BrowserCore {
                         resource_type,
                         is_third_party,
                     };
-                    self.network.record(&req, &decision);
+                    self.network.record(&req, &decision, private);
                 }
                 EngineEvent::Crashed { tab_id, reason } => {
-                    self.push_toast(format!("Tab #{tab_id} crashed: {reason}"));
+                    if let Some(tab) = self.tab_mut(tab_id) {
+                        tab.loading = false;
+                    }
+                    self.push_toast(format!("Вкладка аварийно закрылась: {reason}"));
                 }
                 EngineEvent::DownloadRequested {
+                    tab_id,
                     url,
                     suggested_filename,
                     headers,
-                    ..
                 } => {
+                    let private = self.is_tab_private(tab_id);
                     self.downloads.start_download_with_headers(
                         url,
                         suggested_filename.as_deref(),
@@ -169,6 +189,7 @@ impl BrowserCore {
                             user_agent: headers.user_agent,
                             referer: headers.referer,
                         },
+                        Some(downloads::DownloadSource { tab_id, private }),
                     );
                 }
                 EngineEvent::AudioStateChanged { tab_id, playing } => {
@@ -193,14 +214,24 @@ impl BrowserCore {
                         tab.form_dirty = dirty;
                     }
                 }
+                EngineEvent::AutoActionBlocked { tab_id, download } => {
+                    let host = self.tab(tab_id).map(Tab::host).unwrap_or_default();
+                    self.push_toast(if download {
+                        format!("{host} пытается скачать ещё один файл без вашего клика, загрузка остановлена")
+                    } else {
+                        format!("{host} пытается открыть окно без вашего клика, окно заблокировано")
+                    });
+                }
                 EngineEvent::FrameReady { .. } => {}
             }
         }
     }
 
-    /// Push a transient notification toast (bounded to 5 visible items).
+    /// Push a transient notification toast (bounded to 5 visible items, without repeats).
     pub fn push_toast(&mut self, message: impl Into<String>) {
-        self.toasts.push(Toast::new(message));
+        let toast = Toast::new(message);
+        self.toasts.retain(|shown| shown.message != toast.message);
+        self.toasts.push(toast);
         if self.toasts.len() > 5 {
             let overflow = self.toasts.len() - 5;
             self.toasts.drain(0..overflow);

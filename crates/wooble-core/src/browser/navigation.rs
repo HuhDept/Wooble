@@ -16,7 +16,8 @@ impl BrowserCore {
         let normalized = normalize_url_input(trimmed);
         let req = build_request_info(&normalized, "document", false);
         let (decision, req_actions) = script.eval_request(&req);
-        self.network.record(&req, &decision);
+        let is_private = self.is_tab_private(tab_id);
+        self.network.record(&req, &decision, is_private);
 
         let mut js_default = true;
         let (final_url, title) = match decision {
@@ -26,7 +27,7 @@ impl BrowserCore {
             }
             RuleDecision::Redirect(target) => {
                 let title = derive_title(&target);
-                self.push_toast(format!("Redirected to {}", extract_host(&target)));
+                self.push_toast(format!("Перенаправлено на {}", extract_host(&target)));
                 (target, title)
             }
             RuleDecision::Block => {
@@ -36,13 +37,12 @@ impl BrowserCore {
                 } else {
                     req.host.clone()
                 };
-                self.push_toast(format!("Shield blocked {host}"));
-                (format!("wooble://blocked/{host}"), format!("Blocked · {host}"))
+                self.push_toast(format!("Защита заблокировала {host}"));
+                (format!("wooble://blocked/{host}"), format!("Заблокировано: {host}"))
             }
         };
 
         let (w, h) = self.default_viewport;
-        let is_private = self.is_tab_private(tab_id);
         let prefs = if is_private {
             wooble_storage::SitePrefs::default()
         } else {
@@ -56,6 +56,7 @@ impl BrowserCore {
             if tab.url != final_url {
                 tab.push_history(final_url.clone());
             }
+            tab.own_load = true;
             tab.url = final_url.clone();
             tab.title = title;
             tab.js_enabled = js_default && prefs.js_enabled.unwrap_or(true);
@@ -129,17 +130,14 @@ impl BrowserCore {
             self.site_prefs(&extract_host(&target))
         };
         let tab = &mut self.tabs[index];
+        let new_site = (tab.host() != extract_host(&target)).then_some(prefs);
         tab.history_index = next;
+        tab.own_load = true;
         tab.url = target.clone();
         tab.title = derive_title(&target);
         tab.last_active = Instant::now();
         tab.extra_idle_secs = 0;
-        if let Some(enabled) = prefs.js_enabled {
-            tab.js_enabled = enabled;
-        }
-        if let Some(zoom) = prefs.zoom_percent {
-            tab.zoom_percent = zoom;
-        }
+        apply_page_rules(self.engine.as_mut(), tab, self.tab_open_rules.as_ref(), new_site);
 
         if tab.state.is_hibernated() || self.engine.view_info(tab_id).is_none() {
             tab.state = if self.active_tab_id == Some(tab_id) {

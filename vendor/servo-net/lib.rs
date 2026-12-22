@@ -27,6 +27,44 @@ pub mod subresource_integrity;
 pub mod test_util;
 mod websocket_loader;
 
+static USER_AGENTS: std::sync::RwLock<Vec<(servo_base::id::WebViewId, http::HeaderValue)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Send `user_agent` with every request of a WebView; `None` returns it to the default one.
+pub fn set_user_agent(webview_id: servo_base::id::WebViewId, user_agent: Option<&str>) {
+    let mut agents = USER_AGENTS.write().unwrap();
+    agents.retain(|(id, _)| *id != webview_id);
+    if let Some(value) = user_agent.and_then(|value| http::HeaderValue::from_str(value).ok()) {
+        agents.push((webview_id, value));
+    }
+}
+
+pub(crate) fn user_agent(webview_id: servo_base::id::WebViewId) -> Option<http::HeaderValue> {
+    let agents = USER_AGENTS.read().unwrap();
+    agents.iter().find(|(id, _)| *id == webview_id).map(|(_, value)| value.clone())
+}
+
+/// Runs on a network thread and tells whether a request may go on without asking the embedder.
+pub type RequestGate =
+    dyn Fn(servo_base::id::WebViewId, &embedder_traits::WebResourceRequest) -> bool + Send + Sync;
+
+static REQUEST_GATE: std::sync::RwLock<Option<std::sync::Arc<RequestGate>>> =
+    std::sync::RwLock::new(None);
+
+/// The embedder answers on its own thread, which often waits for the next frame of the window.
+/// Without a gate every request of a page waits for that.
+pub fn set_request_gate(gate: std::sync::Arc<RequestGate>) {
+    *REQUEST_GATE.write().unwrap() = Some(gate);
+}
+
+pub(crate) fn passes_request_gate(
+    webview_id: servo_base::id::WebViewId,
+    request: &embedder_traits::WebResourceRequest,
+) -> bool {
+    let gate = REQUEST_GATE.read().unwrap().clone();
+    gate.is_some_and(|gate| gate(webview_id, request))
+}
+
 /// An implementation of the [Fetch specification](https://fetch.spec.whatwg.org/)
 pub mod fetch {
     pub mod cors_cache;

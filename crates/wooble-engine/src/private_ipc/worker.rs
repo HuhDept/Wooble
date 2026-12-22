@@ -98,12 +98,7 @@ pub fn run_private_worker_loop(
                     tracked_tabs.remove(&tab_id);
                     last_frame_gen.remove(&tab_id);
                     #[cfg(windows)]
-                    if tracked_tabs.is_empty() && !shm_pool.is_empty() {
-                        shm_pool.clear();
-                        if let Ok(payload) = serde_json::to_vec(&WorkerMessage::ReleaseShm) {
-                            let _ = write_packet(&mut writer, FRAME_KIND_MSG, &payload);
-                        }
-                    }
+                    release_frames(&mut shm_pool, &mut writer, tracked_tabs.iter().copied().collect());
                 }
                 WorkerCommand::Navigate {
                     tab_id,
@@ -135,6 +130,7 @@ pub fn run_private_worker_loop(
                     );
                     engine.reload(tab_id);
                 }
+                WorkerCommand::OpenAsPage { tab_id, url } => engine.open_as_page(tab_id, &url),
                 WorkerCommand::GoBack { tab_id } => engine.go_back(tab_id),
                 WorkerCommand::GoForward { tab_id } => engine.go_forward(tab_id),
                 WorkerCommand::SetPageZoom { tab_id, zoom } => engine.set_page_zoom(tab_id, zoom),
@@ -154,14 +150,9 @@ pub fn run_private_worker_loop(
                     engine.set_js_enabled(tab_id, enabled)
                 }
                 WorkerCommand::SetVisibleViews { visible_ids } => {
+                    engine.set_visible_views(&visible_ids);
                     #[cfg(windows)]
-                    if visible_ids.is_empty() && !shm_pool.is_empty() {
-                        shm_pool.clear();
-                        if let Ok(payload) = serde_json::to_vec(&WorkerMessage::ReleaseShm) {
-                            let _ = write_packet(&mut writer, FRAME_KIND_MSG, &payload);
-                        }
-                    }
-                    engine.set_visible_views(&visible_ids)
+                    release_frames(&mut shm_pool, &mut writer, visible_ids);
                 }
                 WorkerCommand::SendInput { tab_id, input } => {
                     engine.send_input(tab_id, input.into())
@@ -220,6 +211,15 @@ pub fn run_private_worker_loop(
 
         engine.tick();
 
+        // shortcut: private tabs refuse permissions and HTTP sign-in, because the protocol has no
+        // prompt for them and an unanswered request hangs the page. Add wire messages to support them.
+        while let Some(request) = engine.page_permission() {
+            engine.respond_to_permission(request.id, false);
+        }
+        while let Some(request) = engine.page_auth() {
+            engine.respond_to_auth(request.id, None);
+        }
+
         let events = engine.drain_events();
         let had_events = !events.is_empty();
         if had_events {
@@ -257,13 +257,12 @@ pub fn run_private_worker_loop(
                 last_frame_gen.insert(tab_id, fb.generation);
                 let mut sent_via_shm = false;
                 #[cfg(windows)]
-                if let Some((slot, name, mapping_bytes, seq)) = shm_pool.write(&fb.rgba) {
+                if let Some((name, mapping_bytes, seq)) = shm_pool.write(tab_id, &fb.rgba) {
                     let msg = WorkerMessage::FrameShm {
                         tab_id,
                         width: fb.width,
                         height: fb.height,
                         generation: fb.generation,
-                        slot,
                         name,
                         mapping_bytes,
                         data_len: fb.rgba.len(),
@@ -386,4 +385,14 @@ pub fn run_private_worker_loop(
     }
 
     Ok(())
+}
+
+/// Keep the shared frame memory of these tabs only, on both sides.
+#[cfg(windows)]
+fn release_frames(pool: &mut win_shm::ShmWriterPool, writer: &mut impl Write, keep: Vec<u64>) {
+    if pool.keep_only(&keep)
+        && let Ok(payload) = serde_json::to_vec(&WorkerMessage::ReleaseShm { keep })
+    {
+        let _ = write_packet(writer, FRAME_KIND_MSG, &payload);
+    }
 }

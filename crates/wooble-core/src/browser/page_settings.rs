@@ -92,7 +92,7 @@ impl BrowserCore {
             return;
         };
         if !(tab.url.starts_with("http://") || tab.url.starts_with("https://")) {
-            self.push_toast("Reader Mode is available on web pages (HTTP/HTTPS)");
+            self.push_toast("Режим чтения работает только на веб-страницах");
             return;
         }
         self.engine.toggle_reader_mode(tab_id, self.dark_mode);
@@ -102,9 +102,9 @@ impl BrowserCore {
     pub fn register_as_default_browser(&mut self) {
         match default_browser::register_and_open_settings() {
             Ok(()) => self.push_toast(
-                "Wooble registered in Windows — select Wooble Browser in Default Apps",
+                "Выберите Wooble Browser в параметрах Windows",
             ),
-            Err(error) => self.push_toast(format!("Default browser setup failed: {error}")),
+            Err(error) => self.push_toast(format!("Не удалось зарегистрировать браузер: {error}")),
         }
     }
 

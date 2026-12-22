@@ -1,4 +1,4 @@
-//! User scripts / stylesheets per tab and user-agent aware loading.
+//! User scripts / stylesheets per tab.
 
 use super::*;
 
@@ -19,6 +19,7 @@ impl TabUserContent {
 
     pub(super) fn sync_to_manager(&mut self, js_enabled: bool, cosmetic: Option<&CosmeticFilter>) {
         self.clear_registered();
+        self.js_enabled = js_enabled;
         let Some(manager) = self.manager.clone() else {
             return;
         };
@@ -100,18 +101,5 @@ impl TabUserContent {
                 PageInjection::JavaScript(_) => {}
             }
         }
-    }
-}
-
-pub(super) fn load_url_with_user_agent(webview: &WebView, url: Url, user_agent: Option<&str>) {
-    if let Some(ua) = user_agent
-        && matches!(url.scheme(), "http" | "https")
-        && let Ok(value) = HeaderValue::from_str(ua)
-    {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::USER_AGENT, value);
-        webview.load_request(UrlRequest::new(url).headers(headers));
-    } else {
-        webview.load(url);
     }
 }

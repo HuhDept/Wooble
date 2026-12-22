@@ -7,9 +7,9 @@
 //! - **True hibernation memory reclamation:** calling `destroy_view(tab_id)` drops both
 //!   Servo's `WebView` (closing its constellation pipeline and display lists) and its
 //!   rendering context.
-//! - **Live `.wbl` bytecode ad/tracker blocking:** `WebViewDelegate::load_web_resource`
-//!   evaluates every HTTP/HTTPS request through the live `wooble-lang` `RequestFilter`
-//!   and cancels blocked loads directly inside Servo's network layer.
+//! - **Live `.wbl` bytecode ad/tracker blocking:** `RequestGate` evaluates every HTTP/HTTPS
+//!   request through the live `wooble-lang` `RequestFilter` on Servo's network threads, and
+//!   `WebViewDelegate::load_web_resource` cancels the blocked ones.
 
 mod backend;
 mod convert;
@@ -17,6 +17,7 @@ mod delegate;
 mod lifecycle;
 #[cfg(test)]
 mod tests;
+mod request_gate;
 mod user_content;
 
 use std::cell::{Cell, RefCell};
@@ -30,7 +31,6 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use euclid::Scale;
-use http::{HeaderMap, HeaderValue, header};
 use servo::profile_traits::mem::{MemoryReportResult, ReportKind};
 use servo::user_contents::UserStyleSheet;
 use servo::{
@@ -39,10 +39,10 @@ use servo::{
     EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker, GenericCallback, ImeEvent,
     InputEvent, InputEventId, InputEventResult, JSValue, Key, KeyState, KeyboardEvent, LoadStatus,
     MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState, Modifiers, MouseButton,
-    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, NavigationRequest,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey,
     PermissionRequest, PixelFormat, RenderingContext, SelectElement, SelectElementOption,
     SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
-    Theme, UrlRequest, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse,
+    Theme, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse,
     WebView, WebViewBuilder, WebViewDelegate, WebViewId, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
@@ -65,7 +65,7 @@ use crate::{
 };
 
 use convert::*;
-use user_content::*;
+use request_gate::*;
 
 static CRYPTO_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(65);
@@ -107,6 +107,34 @@ struct TabUserContent {
     injections: Vec<PageInjection>,
     user_agent: Option<String>,
     host: String,
+    /// Whether the registered scripts were chosen for a page with JavaScript.
+    js_enabled: bool,
+}
+
+/// What a page may start on its own depends on the user's last click or key press in it.
+#[derive(Default)]
+struct Activation {
+    at: Option<Instant>,
+    downloads: u32,
+}
+
+impl Activation {
+    fn is_fresh(&self) -> bool {
+        self.at.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    }
+
+    /// One click or key press opens at most one window.
+    fn allows_new_view(&mut self) -> bool {
+        let fresh = self.is_fresh();
+        self.at = None;
+        fresh
+    }
+
+    /// Pages like "your download starts shortly" get one file, a click may bring several.
+    fn allows_download(&mut self) -> bool {
+        self.downloads += 1;
+        self.downloads <= if self.is_fresh() { 10 } else { 1 }
+    }
 }
 
 #[cfg(all(windows, feature = "media-gstreamer"))]
@@ -162,8 +190,10 @@ struct SharedEngineState {
     tab_js_enabled: HashMap<u64, bool>,
     tab_renderers: HashMap<u64, RendererMode>,
     tab_content: HashMap<u64, TabUserContent>,
-    pending_initial_loads: HashMap<u64, (Url, String)>,
-    allowed_ua_navigations: HashMap<u64, String>,
+    history_positions: HashMap<u64, usize>,
+    activations: HashMap<u64, Activation>,
+    /// Addresses that look like files but turned out to be pages; each opens once.
+    not_downloads: HashSet<String>,
     visibility_filtering: bool,
     visible_tabs: HashSet<u64>,
     dirty_frames: HashSet<u64>,
@@ -180,7 +210,7 @@ struct SharedEngineState {
     auth_requests: VecDeque<(PageAuthRequest, AuthenticationRequest)>,
     hidden_previews: HashMap<u64, (u32, u32, Vec<u8>)>,
     next_control_id: u64,
-    request_filter: Option<RequestFilter>,
+    gate: Arc<RequestGate>,
     tab_open_filter: Option<TabOpenFilter>,
     cosmetic_filter: Option<CosmeticFilter>,
     scroll_positions: HashMap<u64, (Instant, f32)>,
@@ -192,6 +222,22 @@ impl SharedEngineState {
         let id = self.next_control_id;
         self.next_control_id += 1;
         id
+    }
+
+    fn observe_request(&mut self, webview_id: WebViewId, checked: CheckedRequest) {
+        if let Some(tab_id) = self.webview_to_tab.get(&webview_id) {
+            let (kind, text) = &checked.log;
+            self.logs.entry(*tab_id).or_default().push(kind, text);
+        }
+        let RequestInfo { url, host, resource_type, is_third_party, .. } = checked.info;
+        self.events.push(EngineEvent::NetworkObserved {
+            url,
+            host,
+            resource_type,
+            is_third_party,
+            decision: checked.decision,
+            private: false,
+        });
     }
 
     fn is_tab_visible(&self, tab_id: u64) -> bool {

@@ -95,6 +95,13 @@ impl NetworkManager {
             ));
     }
 
+    /// Starts moving the in-memory HTTP cache to disk without waiting for it.
+    pub fn release_http_cache_memory(&self) {
+        let (sender, _) = generic_channel::channel().unwrap();
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::StoreCacheToDisk(sender));
+    }
+
     /// Stores the http cache to disk.
     pub fn store_http_cache_to_disk(&self) {
         let (sender, receiver) = generic_channel::channel().unwrap();
