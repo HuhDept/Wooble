@@ -1,8 +1,11 @@
-//! Moves finished Servo frames off the framebuffer without stalling the UI thread,
-//! through a pooled, double-buffered fenced pixel-buffer readback ring.
+//! Hands finished Servo frames to the UI without stalling its thread: as a texture shared with the
+//! window's GL context, or (private worker, sharing unavailable) through a pooled, double-buffered
+//! fenced pixel-buffer readback ring.
 
 use std::collections::VecDeque;
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use glow::HasContext;
 use servo::RenderingContext;
@@ -10,6 +13,26 @@ use servo::RenderingContext;
 use crate::{FrameBuffer, restore_host_gl_context};
 
 const MAX_IN_FLIGHT: usize = 2;
+/// Bounds of the preview kept when a tab is hidden, same as `downscale_frame_preview`.
+const THUMBNAIL_BOUNDS: (f64, f64) = (160.0, 100.0);
+
+thread_local! {
+    /// Shared textures of hidden or closed tabs that the window may still draw this frame.
+    static RETIRED: RefCell<Vec<(Arc<glow::Context>, glow::Texture)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Call with the window's GL context current, before its next UI pass.
+pub(crate) fn delete_retired_textures() {
+    for (gl, texture) in RETIRED.take() {
+        unsafe { gl.delete_texture(texture) };
+    }
+}
+
+struct SharedTexture {
+    texture: glow::Texture,
+    framebuffer: glow::Framebuffer,
+    size: (u32, u32),
+}
 
 struct Pbo {
     buffer: glow::Buffer,
@@ -29,11 +52,16 @@ pub(crate) struct FrameReader {
     /// Reusable PBO pool so steady-state video frames avoid per-frame 10-16 MiB
     /// `glGenBuffers`/`glBufferData`/`glDeleteBuffers` driver stalls.
     pool: Vec<Pbo>,
+    /// The window's GL context can draw textures of `context`.
+    shares_with_window: bool,
+    shared: Option<SharedTexture>,
 }
 
 impl FrameReader {
-    pub(crate) fn new(context: Rc<dyn RenderingContext>) -> Self {
+    pub(crate) fn new(context: Rc<dyn RenderingContext>, shares_with_window: bool) -> Self {
         Self {
+            shares_with_window,
+            shared: None,
             context,
             pending: VecDeque::with_capacity(MAX_IN_FLIGHT),
             pool: Vec::with_capacity(MAX_IN_FLIGHT),
@@ -46,11 +74,29 @@ impl FrameReader {
 
     /// Capture the freshly painted frame. Returns `false` when the in-flight PBO ring
     /// is full so the caller keeps the tab dirty and retries once a slot completes.
-    pub(crate) fn capture(&mut self) -> bool {
+    pub(crate) fn capture(
+        &mut self,
+        frame: &mut Option<FrameBuffer>,
+        generation: &mut u64,
+    ) -> bool {
         let size = self.context.size();
         let (width, height) = (size.width, size.height);
         if width == 0 || height == 0 {
             return true;
+        }
+        if self.shares_with_window {
+            if let Some(texture) = self.copy_to_shared_texture(width, height) {
+                *generation = generation.wrapping_add(1);
+                *frame = Some(FrameBuffer {
+                    width,
+                    height,
+                    rgba: Vec::new(),
+                    texture: Some(texture.0),
+                    generation: *generation,
+                });
+                return true;
+            }
+            self.shares_with_window = false;
         }
         if self.pending.len() >= MAX_IN_FLIGHT {
             return false;
@@ -74,6 +120,116 @@ impl FrameReader {
             Err(pbo) => self.recycle_pbo(&gl, pbo),
         }
         true
+    }
+
+    /// Copy the page inside the GPU into a texture the window can draw, flipping it top-down.
+    fn copy_to_shared_texture(&mut self, width: u32, height: u32) -> Option<glow::Texture> {
+        self.context.make_current().ok()?;
+        let gl = self.context.glow_gl_api();
+        unsafe {
+            if self.shared.is_none() {
+                let texture = gl.create_texture().ok()?;
+                let Ok(framebuffer) = gl.create_framebuffer() else {
+                    gl.delete_texture(texture);
+                    return None;
+                };
+                self.shared = Some(SharedTexture { texture, framebuffer, size: (0, 0) });
+            }
+            let shared = self.shared.as_mut()?;
+            if shared.size != (width, height) {
+                let previous = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
+                gl.bind_texture(glow::TEXTURE_2D, Some(shared.texture));
+                for (parameter, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+                }
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    std::num::NonZeroU32::new(previous as u32).map(glow::NativeTexture),
+                );
+                shared.size = (width, height);
+            }
+            let (texture, framebuffer) = (shared.texture, shared.framebuffer);
+            let complete = blit_page(&self.context, &gl, framebuffer, (width, height), || {
+                gl.framebuffer_texture_2d(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+            });
+            // The window draws from the same thread later on, so submitting the copy is enough.
+            gl.flush();
+            complete.then_some(texture)
+        }
+    }
+
+    /// Small copy of the shared frame, for the preview of a tab that is being hidden.
+    /// `None` when frames already live in RAM.
+    pub(crate) fn shared_thumbnail(&self) -> Option<FrameBuffer> {
+        let (width, height) = self.shared.as_ref()?.size;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        self.context.make_current().ok()?;
+        let gl = self.context.glow_gl_api();
+        let scale = (THUMBNAIL_BOUNDS.0 / f64::from(width))
+            .min(THUMBNAIL_BOUNDS.1 / f64::from(height))
+            .min(1.0);
+        let small = |length: u32| ((f64::from(length) * scale).round() as u32).max(1);
+        let (width, height) = (small(width), small(height));
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        let complete = unsafe {
+            let framebuffer = gl.create_framebuffer().ok()?;
+            let Ok(buffer) = gl.create_renderbuffer() else {
+                gl.delete_framebuffer(framebuffer);
+                return None;
+            };
+            let complete = blit_page(&self.context, &gl, framebuffer, (width, height), || {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, width as i32, height as i32);
+                gl.framebuffer_renderbuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(buffer),
+                );
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            });
+            if complete {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+                gl.read_pixels(
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut rgba)),
+                );
+                self.context.prepare_for_rendering();
+            }
+            gl.delete_framebuffer(framebuffer);
+            gl.delete_renderbuffer(buffer);
+            complete
+        };
+        complete.then_some(FrameBuffer { width, height, rgba, texture: None, generation: 0 })
     }
 
     /// Publish the newest completed asynchronous readback without blocking the UI thread.
@@ -142,6 +298,7 @@ impl FrameReader {
                 width: ready.width,
                 height: ready.height,
                 rgba,
+                texture: None,
                 generation: *generation,
             });
         }
@@ -150,6 +307,13 @@ impl FrameReader {
     /// Drop any readbacks still in flight and release pooled PBOs (e.g. when hiding a tab).
     /// Returns `true` if at least one unfinished frame was thrown away.
     pub(crate) fn release(&mut self) -> bool {
+        if let Some(shared) = self.shared.take() {
+            let gl = self.context.glow_gl_api();
+            if self.context.make_current().is_ok() {
+                unsafe { gl.delete_framebuffer(shared.framebuffer) };
+            }
+            RETIRED.with_borrow_mut(|retired| retired.push((gl, shared.texture)));
+        }
         let had_pending = !self.pending.is_empty();
         if !had_pending && self.pool.is_empty() {
             return false;
@@ -212,6 +376,47 @@ impl FrameReader {
     }
 }
 
+/// Scale the page's framebuffer into `target` top-down. `attach` binds the
+/// color attachment to `DRAW_FRAMEBUFFER`. Leaves the page's framebuffer bound.
+unsafe fn blit_page(
+    context: &Rc<dyn RenderingContext>,
+    gl: &glow::Context,
+    target: glow::Framebuffer,
+    (width, height): (u32, u32),
+    attach: impl FnOnce(),
+) -> bool {
+    let page = context.size();
+    unsafe {
+        context.prepare_for_rendering();
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
+        attach();
+        let complete =
+            gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        if complete {
+            // Scissoring would crop the copy, and WebRender expects its own setting back.
+            let scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.blit_framebuffer(
+                0,
+                0,
+                page.width as i32,
+                page.height as i32,
+                0,
+                height as i32,
+                width as i32,
+                0,
+                glow::COLOR_BUFFER_BIT,
+                glow::LINEAR,
+            );
+            if scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+        }
+        context.prepare_for_rendering();
+        complete
+    }
+}
+
 unsafe fn start_readback(
     gl: &glow::Context,
     pbo: Pbo,
@@ -247,7 +452,7 @@ unsafe fn start_readback(
 
 impl Drop for FrameReader {
     fn drop(&mut self) {
-        if !self.pending.is_empty() || !self.pool.is_empty() {
+        if !self.pending.is_empty() || !self.pool.is_empty() || self.shared.is_some() {
             self.release();
             restore_host_gl_context();
         }

@@ -10,6 +10,7 @@ mod wgl {
         fn wglGetCurrentContext() -> *mut c_void;
         fn wglGetCurrentDC() -> *mut c_void;
         fn wglMakeCurrent(dc: *mut c_void, context: *mut c_void) -> i32;
+        fn wglShareLists(existing: *mut c_void, new: *mut c_void) -> i32;
     }
 
     thread_local! {
@@ -21,6 +22,12 @@ mod wgl {
         HOST.set(unsafe { (wglGetCurrentDC(), wglGetCurrentContext()) });
     }
 
+    /// Lets the window draw textures of `context`, which must not own any GL objects yet.
+    pub fn share_with(context: *mut c_void) -> bool {
+        let (_, host) = HOST.get();
+        !host.is_null() && unsafe { wglShareLists(host, context) != 0 }
+    }
+
     pub fn restore() {
         let (dc, context) = HOST.get();
         if !context.is_null() && unsafe { wglGetCurrentContext() } != context {
@@ -28,6 +35,9 @@ mod wgl {
         }
     }
 }
+
+#[cfg(all(windows, feature = "servo-backend"))]
+pub(crate) use wgl::share_with as share_context_with_host;
 
 /// Call on the UI thread while the window's GL context is current.
 pub fn capture_host_gl_context() {

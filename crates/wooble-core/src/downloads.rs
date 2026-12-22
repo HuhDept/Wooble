@@ -59,6 +59,8 @@ pub struct DownloadItem {
     pub total_bytes: Option<u64>,
     pub speed_bytes_per_sec: f64,
     pub status: DownloadStatus,
+    /// Kept in memory until the download completes so a retry stays signed in.
+    headers: DownloadRequestHeaders,
 }
 
 impl DownloadItem {
@@ -430,6 +432,7 @@ impl DownloadManager {
             total_bytes: None,
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Downloading,
+            headers: headers.clone(),
         };
         self.items.insert(0, item);
 
@@ -504,6 +507,7 @@ impl DownloadManager {
                         item.total_bytes = Some(total_bytes);
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Completed;
+                        item.headers = DownloadRequestHeaders::default();
                         toasts.push(format!("Downloaded {}", item.filename));
                     }
                 }
@@ -548,8 +552,8 @@ impl DownloadManager {
         ) {
             return None;
         }
-        let url = self.items.remove(pos).url;
-        Some(self.start_download(url, None))
+        let item = self.items.remove(pos);
+        Some(self.start_download_with_headers(item.url, None, item.headers))
     }
 
     /// Remove all finished (completed, failed, or cancelled) items from the list.
@@ -1218,6 +1222,7 @@ mod tests {
             total_bytes: Some(1024 * 1024),
             speed_bytes_per_sec: 2.0 * 1024.0 * 1024.0,
             status: DownloadStatus::Downloading,
+            headers: Default::default(),
         };
         assert!(item.is_active());
         assert_eq!(item.progress(), Some(0.5));
@@ -1383,7 +1388,10 @@ mod tests {
 
             // Attempt 2: 200 OK
             let (mut s2, _) = listener.accept().expect("accept attempt 2");
-            drain_http_request(&mut s2);
+            let mut request = [0u8; 4096];
+            let read = s2.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            assert!(request.contains("cookie: session=1"), "retry lost the cookie: {request}");
             let body = b"retry-succeeded";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"recovered.txt\"\r\nConnection: close\r\n\r\n",
@@ -1395,7 +1403,11 @@ mod tests {
         });
 
         let mut mgr = DownloadManager::with_dir(dir.path().to_path_buf());
-        let first_id = mgr.start_download(format!("http://{addr}/missing.txt"), None);
+        let first_id = mgr.start_download_with_headers(
+            format!("http://{addr}/missing.txt"),
+            None,
+            DownloadRequestHeaders { cookie: Some("session=1".into()), ..Default::default() },
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while mgr.has_active() && Instant::now() < deadline {
@@ -1449,6 +1461,7 @@ mod tests {
             total_bytes: Some(100),
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Downloading,
+            headers: Default::default(),
         });
         mgr.items.push(DownloadItem {
             id: 2,
@@ -1459,6 +1472,7 @@ mod tests {
             total_bytes: Some(300),
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Downloading,
+            headers: Default::default(),
         });
         // Completed item should not affect aggregate active progress.
         mgr.items.push(DownloadItem {
@@ -1470,6 +1484,7 @@ mod tests {
             total_bytes: Some(1000),
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Completed,
+            headers: Default::default(),
         });
 
         let agg = mgr.aggregate_progress().expect("known active total");

@@ -55,7 +55,7 @@ fn run_fixture(
             core.hibernate_tab(id);
         }
     }
-    core.ram_monitor.trim_if_cooled_down(true);
+    core.ram_monitor.trim();
     while start.elapsed() < Duration::from_secs(30) {
         core.tick(&script);
         if visible.iter().all(|&id| {

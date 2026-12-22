@@ -108,7 +108,7 @@ impl Default for MemoryPolicy {
     fn default() -> Self {
         Self {
             hibernate_after_secs: 180,
-            ram_budget_mib: Some(512),
+            ram_budget_mib: Some(2048),
             max_active_tabs: 4,
             keep_alive: vec!["music.*".into(), "web.telegram.org".into(), "localhost".into()],
             suspend_media_in_bg: true,
@@ -118,7 +118,7 @@ impl Default for MemoryPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RendererMode {
-    /// CPU-backed `SoftwareRenderingContext` (0% GPU idle, default).
+    /// Low-power GPU adapter (default). The name is historical: pages are drawn through OpenGL.
     #[default]
     Software,
     /// Hardware-accelerated GPU offscreen WebRender via `surfman`.

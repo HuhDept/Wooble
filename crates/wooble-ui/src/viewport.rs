@@ -29,6 +29,8 @@ pub struct CachedPageTexture {
     native: glow::Texture,
     size: (u32, u32),
     generation: u64,
+    /// Belongs to the engine, which also deletes it.
+    shared: bool,
 }
 
 pub(crate) fn sync_page_textures(
@@ -40,14 +42,31 @@ pub(crate) fn sync_page_textures(
     let Some(gl) = frame.gl().cloned() else { return };
     // egui keeps a stale id for a deleted texture, which is never drawn again.
     textures.retain(|&tab_id, cached| {
-        let keep = visible.contains(&Some(tab_id)) && engine.frame_buffer(tab_id).is_some();
-        if !keep {
+        let keep = visible.contains(&Some(tab_id))
+            && engine.frame_buffer(tab_id).is_some_and(|fb| match fb.texture {
+                Some(texture) => cached.shared && cached.native.0 == texture,
+                None => !cached.shared,
+            });
+        if !keep && !cached.shared {
             unsafe { gl.delete_texture(cached.native) };
         }
         keep
     });
     for tab_id in visible.into_iter().flatten() {
         let Some(fb) = engine.frame_buffer(tab_id) else { continue };
+        if let Some(texture) = fb.texture {
+            textures.entry(tab_id).or_insert_with(|| {
+                let native = glow::NativeTexture(texture);
+                CachedPageTexture {
+                    id: frame.register_native_glow_texture(native),
+                    native,
+                    size: (fb.width, fb.height),
+                    generation: fb.generation,
+                    shared: true,
+                }
+            });
+            continue;
+        }
         let size = (fb.width, fb.height);
         if fb.rgba.len() != fb.width as usize * fb.height as usize * 4 {
             continue;
@@ -59,6 +78,7 @@ pub(crate) fn sync_page_textures(
                 native,
                 size: (0, 0),
                 generation: fb.generation.wrapping_sub(1),
+                shared: false,
             });
         }
         let Some(cached) = textures.get_mut(&tab_id) else { continue };
@@ -117,7 +137,6 @@ enum ViewportAction {
     CloseSplit,
     OpenInSplit(u64),
     OpenNewTab,
-    SimulateProbe,
     OpenEditor,
     PreviewTheme(&'static str),
 }
@@ -235,6 +254,9 @@ pub fn render_viewport(
         }
     }
     let importing_chromium = core.is_importing_chromium();
+    library_state.offer_filter_lists = core.active_tab().is_some_and(|tab| is_start_page(&tab.url))
+        && !core.filters.is_updating()
+        && core.filters.installed_files().is_empty();
     let mut actions = Vec::new();
     let mut library_actions = Vec::new();
     let mut resizes: Vec<(u64, u32, u32, f32)> = Vec::new();
@@ -472,9 +494,6 @@ pub fn render_viewport(
             ViewportAction::OpenInSplit(id) => core.set_split_tab(Some(id)),
             ViewportAction::OpenNewTab => {
                 core.open_tab("wooble://start", script);
-            }
-            ViewportAction::SimulateProbe => {
-                core.simulate_tracker_probe(script);
             }
             ViewportAction::OpenEditor => {
                 core.config_editor_open = true;
@@ -1190,6 +1209,14 @@ fn render_page_surface(
                 palette,
                 library_actions,
             );
+            if library_state.offer_filter_lists
+                && ui
+                    .button("Download Adblock Lists")
+                    .on_hover_text("Only the small built-in list is active. Get EasyList, EasyPrivacy & Peter Lowe")
+                    .clicked()
+            {
+                library_actions.push(LibraryAction::DownloadFilterLists);
+            }
             #[cfg(windows)]
             {
                 let reg_label = if library_state.is_windows_registered() {
@@ -1224,23 +1251,6 @@ fn render_page_surface(
     // Interactive action row
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Test .wbl Rules (Simulate Sub-Requests)")
-                        .strong()
-                        .color(palette.accent_fg),
-                )
-                .fill(palette.accent)
-                .stroke(Stroke::NONE)
-                .corner_radius(palette.small_radius()),
-            )
-            .on_hover_text("Run realistic tracker + asset sub-requests through your .wbl rules")
-            .clicked()
-        {
-            actions.push(ViewportAction::SimulateProbe);
-        }
 
         if ui
             .add(
@@ -1290,7 +1300,7 @@ fn render_page_surface(
             "LIVE ENGINE VIEWS",
             &format!("{} active", stats.active_views),
             &format!(
-                "Process RSS: {:.1} MB · Tab footprint ~{:.1} MB",
+                "Process memory: {:.1} MB · Tab footprint ~{:.1} MB",
                 stats.process_ram_mb, tab.estimated_ram_mb
             ),
             palette.accent,

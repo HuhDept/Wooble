@@ -8,7 +8,7 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn name(&self) -> &'static str {
-        "Servo 0.9.0 · Software WebRender (0% GPU Idle)"
+        "Servo 0.9.0 · WebRender (OpenGL)"
     }
 
     fn create_view(&mut self, tab_id: u64, url: &str, width: u32, height: u32, js_enabled: bool) {
@@ -27,7 +27,7 @@ impl WebEngineBackend for ServoEngine {
         let is_private = self.private_tabs.contains(&tab_id);
         if !self.temporary_storage && is_private {
             let (ua, renderer, early_content) = self.tab_private_settings(tab_id);
-            if self.private_worker.create_view(
+            self.private_worker.create_view(
                 tab_id,
                 url,
                 width,
@@ -36,9 +36,8 @@ impl WebEngineBackend for ServoEngine {
                 ua,
                 renderer,
                 &early_content,
-            ) {
-                return;
-            }
+            );
+            return;
         }
 
         let w = width.max(64);
@@ -111,7 +110,7 @@ impl WebEngineBackend for ServoEngine {
             content.manager = Some(user_content_manager.clone());
             content.sync_to_manager(js_enabled, cosmetic.as_ref());
         }
-        let Some((rendering_context, actual_mode)) =
+        let Some((rendering_context, reader, actual_mode)) =
             Self::create_rendering_context(renderer, width, height)
         else {
             return false;
@@ -119,6 +118,7 @@ impl WebEngineBackend for ServoEngine {
         let webview = request
             .builder(rendering_context.clone())
             .user_content_manager(user_content_manager)
+            .scripting_enabled(js_enabled)
             .hidpi_scale_factor(Scale::new(scale_factor))
             .delegate(self.delegate.clone())
             .build();
@@ -153,7 +153,7 @@ impl WebEngineBackend for ServoEngine {
                 },
                 live: Some(LiveServoView {
                     webview,
-                    reader: FrameReader::new(rendering_context.clone()),
+                    reader,
                     rendering_context,
                     renderer_mode: actual_mode,
                     frame: None,
@@ -459,6 +459,9 @@ impl WebEngineBackend for ServoEngine {
         }
         if let Some(slot) = self.slots.get_mut(&tab_id) {
             slot.info.js_enabled = enabled;
+            if let Some(live) = &slot.live {
+                live.webview.set_scripting_enabled(enabled);
+            }
         }
     }
 
@@ -1113,7 +1116,8 @@ impl WebEngineBackend for ServoEngine {
                 self.delegate.capture_scroll_y(tab_id, &live.webview, true);
                 // Immediately drop the large uncompressed RGBA frame buffer (8-15 MiB)
                 // when a tab goes to background, retaining only a compact thumbnail for hibernation.
-                let shown = live.frame.take();
+                let shown = live.reader.shared_thumbnail().or_else(|| live.frame.take());
+                live.frame = None;
                 if live.reader.release() {
                     self.shared.borrow_mut().deferred_hidden_frames.insert(tab_id);
                 }
@@ -1315,11 +1319,13 @@ impl WebEngineBackend for ServoEngine {
         }
         for tab_id in dirty {
             if let Some(live) = self.slots.get_mut(&tab_id).and_then(|s| s.live.as_mut())
-                && !live.reader.capture()
+                && !live.reader.capture(&mut live.frame, &mut live.generation)
             {
                 self.shared.borrow_mut().dirty_frames.insert(tab_id);
             }
         }
         restore_host_gl_context();
+        // Closed tabs may still be on screen until this frame's UI pass, so free them here.
+        crate::frame_gl::delete_retired_textures();
     }
 }

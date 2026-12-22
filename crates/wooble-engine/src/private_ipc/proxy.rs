@@ -130,6 +130,7 @@ impl PrivateWorkerProxy {
                                                 height,
                                                 rgba,
                                                 generation,
+                                                texture: None,
                                             };
                                             if tx.send(IncomingPacket::Frame { tab_id, frame }).is_err() {
                                                 break;
@@ -173,6 +174,7 @@ impl PrivateWorkerProxy {
                                     height,
                                     rgba,
                                     generation,
+                                    texture: None,
                                 };
                                 if tx.send(IncomingPacket::Frame { tab_id, frame }).is_err() {
                                     break;
@@ -336,7 +338,7 @@ impl PrivateWorkerProxy {
     }
 
     pub(crate) fn has_pending_activity(&self) -> bool {
-        self.process.is_some() && (self.pending_activity || !self.events.is_empty())
+        !self.events.is_empty() || (self.process.is_some() && self.pending_activity)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -350,11 +352,13 @@ impl PrivateWorkerProxy {
         user_agent: Option<String>,
         renderer: RendererMode,
         early_content: &[PageInjection],
-    ) -> bool {
+    ) {
         let w = width.max(64);
         let h = height.max(64);
-        if !is_internal_url(url) && !self.ensure_started() {
-            return false;
+        // Without a worker the tab stays empty: the normal engine must never load a private page.
+        let failed = !is_internal_url(url) && !self.ensure_started();
+        if failed {
+            self.report_start_failure(tab_id);
         }
         self.slots.insert(
             tab_id,
@@ -364,7 +368,7 @@ impl PrivateWorkerProxy {
                 width: w,
                 height: h,
                 js_enabled,
-                loaded: is_internal_url(url),
+                loaded: failed || is_internal_url(url),
                 renderer,
                 private: true,
             },
@@ -382,7 +386,13 @@ impl PrivateWorkerProxy {
                 early_content: early_content.iter().map(WireInjection::from).collect(),
             });
         }
-        true
+    }
+
+    fn report_start_failure(&mut self, tab_id: u64) {
+        self.events.push(EngineEvent::Crashed {
+            tab_id,
+            reason: "The private browsing process could not start".into(),
+        });
     }
 
     pub(crate) fn accept_new_view(&mut self, opener_id: u64, tab_id: u64) -> bool {
@@ -443,6 +453,7 @@ impl PrivateWorkerProxy {
         let (w, h, js_enabled) = (info.width, info.height, info.js_enabled);
         let was_stopped = self.process.is_none();
         if !self.ensure_started() {
+            self.report_start_failure(tab_id);
             return;
         }
         if was_stopped {

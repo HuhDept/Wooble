@@ -165,3 +165,17 @@ pub(super) fn map_servo_cursor(cursor: Cursor) -> EngineCursor {
         _ => EngineCursor::Default,
     }
 }
+
+/// Same registrable domain: `static.example.co.uk` belongs to `www.example.co.uk`.
+pub(super) fn is_same_site(host: &str, page_host: &str) -> bool {
+    host == page_host
+        || (host.parse::<std::net::IpAddr>().is_err()
+            && servo::reg_suffix(host) == servo::reg_suffix(page_host))
+}
+
+#[test]
+fn same_site_uses_the_registrable_domain() {
+    assert!(is_same_site("static.example.co.uk", "www.example.co.uk"));
+    assert!(!is_same_site("other.co.uk", "www.example.co.uk"));
+    assert!(!is_same_site("10.0.0.1", "10.1.0.1"));
+}

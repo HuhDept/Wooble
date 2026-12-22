@@ -126,24 +126,25 @@ impl ServoEngine {
         mode: RendererMode,
         width: u32,
         height: u32,
-    ) -> Option<(Rc<dyn RenderingContext>, RendererMode)> {
+    ) -> Option<(Rc<dyn RenderingContext>, FrameReader, RendererMode)> {
         let size = PhysicalSize { width, height };
-        if mode == RendererMode::Gpu {
-            match HardwareRenderingContext::new(size) {
-                Ok(ctx) => {
-                    let _ = ctx.make_current();
-                    return Some((Rc::new(ctx), RendererMode::Gpu));
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Wooble GPU renderer unavailable ({err:?}); falling back to SoftwareRenderingContext"
-                    );
-                }
+        match HardwareRenderingContext::new(size, mode) {
+            Ok(ctx) => {
+                let _ = ctx.make_current();
+                let shared = ctx.shares_with_window();
+                let ctx: Rc<dyn RenderingContext> = Rc::new(ctx);
+                return Some((ctx.clone(), FrameReader::new(ctx, shared), mode));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Wooble {mode:?} renderer unavailable ({err:?}); falling back to SoftwareRenderingContext"
+                );
             }
         }
         let ctx = SoftwareRenderingContext::new(size).ok()?;
         let _ = ctx.make_current();
-        Some((Rc::new(ctx), RendererMode::Software))
+        let ctx: Rc<dyn RenderingContext> = Rc::new(ctx);
+        Some((ctx.clone(), FrameReader::new(ctx, false), RendererMode::Software))
     }
 
     pub(super) fn spawn_live_view(
@@ -165,7 +166,7 @@ impl ServoEngine {
             .get(&tab_id)
             .copied()
             .unwrap_or_default();
-        let (rendering_context, actual_mode) = Self::create_rendering_context(requested_mode, w, h)?;
+        let (rendering_context, reader, actual_mode) = Self::create_rendering_context(requested_mode, w, h)?;
 
         let parsed_url = Url::parse(url_str)
             .or_else(|_| Url::parse("about:blank"))
@@ -198,7 +199,9 @@ impl ServoEngine {
             parsed_url
         };
 
+        let js_enabled = self.shared.borrow().tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
+            .scripting_enabled(js_enabled)
             .url(initial_url)
             .user_content_manager(user_content_manager)
             .hidpi_scale_factor(Scale::new(scale_factor.max(0.5)))
@@ -222,7 +225,7 @@ impl ServoEngine {
 
         Some(LiveServoView {
             webview,
-            reader: FrameReader::new(rendering_context.clone()),
+            reader,
             rendering_context,
             renderer_mode: actual_mode,
             frame: None,

@@ -700,7 +700,9 @@ impl ScriptThread {
 
         // Step 7. Let newDocument be the result of evaluating a javascript: URL given targetNavigable,
         // url, initiatorOrigin, and userInvolvement.
-        if !Self::evaluate_a_javascript_url(cx, target_global, load_data) {
+        if !target_global.as_window().Document().scripting_enabled() ||
+            !Self::evaluate_a_javascript_url(cx, target_global, load_data)
+        {
             // Step 8. If newDocument is null:
             let window_proxy = target_global.as_window().window_proxy();
             if let Some(frame_element) = window_proxy

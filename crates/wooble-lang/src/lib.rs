@@ -37,7 +37,7 @@ theme "midnight" {
 
 memory {
     hibernate_after: 3m
-    ram_budget: 512mb
+    ram_budget: 2048mb
     max_active_tabs: 4
     keep_alive: ["music.*", "web.telegram.org", "localhost"]
     suspend_media_in_bg: true
@@ -225,7 +225,8 @@ impl ScriptEngine for WoobleRuntime {
         }
 
         let final_decision = decision.unwrap_or_else(|| {
-            if self.domains.blocks(&req.host) || self.managed_domains.blocks(&req.host) {
+            if self.domains.blocks(&req.host, req.is_third_party)
+                || self.managed_domains.blocks(&req.host, req.is_third_party) {
                 RuleDecision::Block
             } else {
                 RuleDecision::Allow
@@ -273,7 +274,8 @@ impl ScriptEngine for WoobleRuntime {
                     }
                 }
             }
-            if domains.blocks(&req.host) || managed.blocks(&req.host) {
+            if domains.blocks(&req.host, req.is_third_party)
+                || managed.blocks(&req.host, req.is_third_party) {
                 RuleDecision::Block
             } else {
                 RuleDecision::Allow
@@ -397,6 +399,8 @@ mod tests {
             concat!(
                 "! Title: Mini EasyList\n",
                 "||ad.blocked.example^\n",
+                "||widget.example^$third-party\n",
+                "||popup-only.example^$popup\n",
                 "##.global-ad-banner\n",
                 "##div:has-text(unsafe-procedural)\n",
                 "news.example.org##.sponsored-card\n",
@@ -407,7 +411,7 @@ mod tests {
 
         let mut rt = WoobleRuntime::default_runtime();
         let (domains, cosmetic) = rt.load_managed_blocklists(&[list.clone()]);
-        assert_eq!(domains, 1);
+        assert_eq!(domains, 2);
         assert_eq!(cosmetic, 3);
         assert_eq!(
             rt.eval_request(&sample_req("sub.ad.blocked.example", "/a.js", "script", true)).0,
@@ -423,11 +427,20 @@ mod tests {
         let safe_css = cosmetic_fn("safe.example.org").unwrap();
         assert!(!safe_css.contains(".global-ad-banner"));
 
-        // Reloading user script preserves managed blocklists AND warm .wooble-cache v3 works.
+        // Reloading user script preserves managed blocklists AND warm .wooble-cache works.
         rt.reload(DEFAULT_SCRIPT).unwrap();
-        assert_eq!(rt.blocklist_counts(), (1, 3));
+        assert_eq!(rt.blocklist_counts(), (2, 3));
         let mut rt2 = WoobleRuntime::default_runtime();
-        assert_eq!(rt2.load_managed_blocklists(&[list]), (1, 3));
+        assert_eq!(rt2.load_managed_blocklists(&[list]), (2, 3));
+        // Same verdicts from freshly parsed rules and from the disk cache.
+        for runtime in [&rt, &rt2] {
+            let verdict = |host, third_party| {
+                runtime.eval_request(&sample_req(host, "/", "script", third_party)).0
+            };
+            assert_eq!(verdict("cdn.widget.example", true), RuleDecision::Block);
+            assert_eq!(verdict("widget.example", false), RuleDecision::Allow);
+            assert_eq!(verdict("popup-only.example", true), RuleDecision::Allow);
+        }
     }
 
     fn sample_req(host: &str, path: &str, resource_type: &str, third_party: bool) -> RequestInfo {

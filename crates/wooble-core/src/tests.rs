@@ -234,6 +234,13 @@ fn history_navigation_and_tab_open_js_policy_work() {
     core.navigate_tab(id, "https://docs.rs/servo", &script);
     assert!(!core.tab(id).unwrap().can_go_forward());
     assert_eq!(core.tab(id).unwrap().history.len(), 3);
+
+    let tab = core.tab_mut(id).unwrap();
+    for page in 0..200 {
+        tab.push_history(format!("https://example.org/{page}"));
+    }
+    assert_eq!((tab.history.len(), tab.history_index), (50, 49));
+    assert_eq!(tab.history[49], "https://example.org/199");
 }
 
 #[test]
@@ -257,29 +264,12 @@ fn network_shield_blocks_redirects_and_bounds_log_to_40_entries() {
     );
     assert_eq!(core.network.redirected_count, 1);
 
-    // Run probe 6 times (54 requests) and ensure log stays bounded at 40.
-    for _ in 0..6 {
-        let (b, a) = core.simulate_tracker_probe(&script);
-        assert_eq!(b, 5);
-        assert_eq!(a, 4);
+    let request = address::build_request_info("https://cdn.example.com/app.css", "stylesheet", false);
+    for _ in 0..MAX_NETWORK_LOG + 5 {
+        core.network.record(&request, &RuleDecision::Allow);
     }
-
     assert_eq!(core.network.recent().len(), MAX_NETWORK_LOG);
-    assert_eq!(core.network.blocked_count, 1 + 6 * 5);
-    assert_eq!(core.network.allowed_count, 6 * 4);
-}
-
-#[test]
-fn seed_default_tabs_populates_workspaces_and_metrics() {
-    let script = MockScript::default();
-    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
-    core.seed_default_tabs(&script);
-
-    let stats = core.stats();
-    assert!(stats.total_tabs >= 6);
-    assert!(stats.hibernated_tabs >= 3);
-    assert_eq!(stats.active_views, stats.active_tabs + stats.background_tabs);
-    assert!(stats.estimated_ram_saved_mb > 100.0);
+    assert_eq!(core.network.allowed_count, MAX_NETWORK_LOG as u64 + 5);
 }
 
 #[test]
@@ -378,6 +368,13 @@ fn reopen_closed_tabs_dirty_form_protection_and_compact_rgb565_preview() {
     assert_eq!(slept, 1);
     assert!(core.tab(t1).unwrap().state.is_hibernated());
     assert!(!core.tab(t2).unwrap().state.is_hibernated(), "dirty form must be protected from idle sleep");
+
+    // Going over the RAM budget must not discard typed text either.
+    script.policy.ram_budget_mib = Some(0);
+    core.enforce_memory_policy(&script);
+    assert!(!core.tab(t2).unwrap().state.is_hibernated(), "over budget: dirty form must survive");
+    assert!(!core.policy_may_hibernate(core.tab(t2).unwrap(), &script.policy));
+    script.policy.ram_budget_mib = None;
 
     // Closing normal tab records it for Ctrl+Shift+T; private tabs are never recorded.
     core.close_tab(t2);

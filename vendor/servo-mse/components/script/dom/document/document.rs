@@ -1681,7 +1681,9 @@ impl Document {
         // set does not have its sandboxed scripts browsing context flag set.
             !self.has_active_sandboxing_flag(
                 SandboxingFlagSet::SANDBOXED_SCRIPTS_BROWSING_CONTEXT_FLAG,
-            )
+            ) &&
+            // Wooble: the user can turn scripts off for a tab.
+            crate::embedder_allows_scripting(self.webview_id())
     }
 
     /// Handles any updates when the document's title has changed.

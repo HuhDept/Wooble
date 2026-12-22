@@ -54,9 +54,7 @@ impl BrowserCore {
             };
 
             if tab.url != final_url {
-                tab.history.truncate(tab.history_index + 1);
-                tab.history.push(final_url.clone());
-                tab.history_index = tab.history.len() - 1;
+                tab.push_history(final_url.clone());
             }
             tab.url = final_url.clone();
             tab.title = title;
@@ -202,44 +200,5 @@ impl BrowserCore {
         for action in remaining_open_actions {
             self.apply_tab_scoped_action(tab_id, action, script);
         }
-    }
-
-    /// Simulate a realistic batch of page sub-requests (trackers + legitimate assets)
-    /// through `.wbl` `on request` rules and record verdicts in [`NetworkShield`].
-    pub fn simulate_tracker_probe(&mut self, script: &dyn ScriptEngine) -> (usize, usize) {
-        let probe_requests = [
-            ("https://ads.example.com/banner.js", "script", true),
-            ("https://stats.doubleclick.net/pixel.gif", "image", true),
-            ("https://mc.yandex.ru/metrika/tag.js", "script", true),
-            ("https://www.google-analytics.com/g/collect", "xhr", true),
-            ("https://pixel.facebook.com/tr?id=42", "image", true),
-            ("https://cdn.wooble.dev/styles/app.css", "stylesheet", false),
-            ("https://fonts.wooble.dev/inter-var.woff2", "font", false),
-            ("https://api.wooble.dev/v1/articles.json", "fetch", false),
-            ("https://images.wooble.dev/hero-banner.webp", "image", false),
-        ];
-
-        let mut blocked = 0usize;
-        let mut allowed = 0usize;
-
-        for (url, rtype, third_party) in probe_requests {
-            let req = build_request_info(url, rtype, third_party);
-            let (decision, actions) = script.eval_request(&req);
-            self.network.record(&req, &decision);
-            match decision {
-                RuleDecision::Block => blocked += 1,
-                RuleDecision::Allow | RuleDecision::Redirect(_) => allowed += 1,
-            }
-            for action in actions {
-                if let Action::Notify(msg) = action {
-                    self.push_toast(msg);
-                }
-            }
-        }
-
-        self.push_toast(format!(
-            "Shield probe: {blocked} blocked, {allowed} allowed"
-        ));
-        (blocked, allowed)
     }
 }

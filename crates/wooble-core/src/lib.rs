@@ -23,7 +23,7 @@ use wooble_engine::{
     BackendKind, EngineEvent, EngineInput, PageInjection, RendererMode, WebEngineBackend,
 };
 use wooble_types::{
-    Action, RequestInfo, RuleDecision, ScriptEngine, extract_host, glob_match,
+    Action, MemoryPolicy, RequestInfo, RuleDecision, ScriptEngine, TabSnapshot, extract_host, glob_match,
 };
 
 use address::*;

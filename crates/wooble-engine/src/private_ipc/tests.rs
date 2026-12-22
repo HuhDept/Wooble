@@ -1,3 +1,4 @@
+use super::*;
 use super::win_shm::{ShmReadSlot, ShmWriterPool};
 
 #[test]
@@ -26,4 +27,18 @@ fn windows_shm_frame_roundtrip_resize_and_seqlock() {
 
     pool.clear();
     assert!(pool.is_empty());
+}
+
+#[test]
+fn private_tab_stays_empty_when_the_worker_cannot_start() {
+    // An existing file that is not a program.
+    unsafe { std::env::set_var("WOOBLE_PRIVATE_WORKER_EXE", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")) };
+    let mut proxy = PrivateWorkerProxy::new(Arc::default());
+    proxy.create_view(1, "https://example.com/", 100, 100, true, None, RendererMode::Software, &[]);
+    unsafe { std::env::remove_var("WOOBLE_PRIVATE_WORKER_EXE") };
+
+    // The proxy keeps owning the tab, so nothing hands it to the normal engine.
+    assert!(proxy.has_tab(1));
+    assert!(proxy.view_info(1).unwrap().loaded);
+    assert!(matches!(proxy.drain_events()[..], [EngineEvent::Crashed { tab_id: 1, .. }]));
 }

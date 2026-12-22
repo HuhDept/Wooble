@@ -1,12 +1,12 @@
-//! Real Servo 0.9.0 engine backend using per-tab `SoftwareRenderingContext`.
+//! Real Servo 0.9.0 engine backend using one offscreen GL context per tab.
 //!
 //! Architecture highlights:
-//! - **Zero Chromium/WebView2 GPU process overhead:** renders each active tab into a
-//!   CPU-backed `SoftwareRenderingContext` and only updates the `FrameBuffer` when Servo
-//!   signals `notify_new_frame_ready`. Static/idle pages cost 0% GPU.
+//! - **Zero Chromium/WebView2 GPU process overhead:** renders each active tab into an
+//!   offscreen GL context and only updates the `FrameBuffer` when Servo signals
+//!   `notify_new_frame_ready`, so static pages cost nothing.
 //! - **True hibernation memory reclamation:** calling `destroy_view(tab_id)` drops both
 //!   Servo's `WebView` (closing its constellation pipeline and display lists) and its
-//!   `SoftwareRenderingContext` pixel buffer.
+//!   rendering context.
 //! - **Live `.wbl` bytecode ad/tracker blocking:** `WebViewDelegate::load_web_resource`
 //!   evaluates every HTTP/HTTPS request through the live `wooble-lang` `RequestFilter`
 //!   and cancels blocked loads directly inside Servo's network layer.
@@ -135,17 +135,23 @@ fn configure_bundled_media() {
 struct PageLog {
     started: Option<Instant>,
     rows: std::collections::VecDeque<String>,
+    bytes: usize,
 }
+
+/// Always recorded, so each tab's log is capped by size as well as by row count.
+const MAX_PAGE_LOG_BYTES: usize = 128 * 1024;
 
 impl PageLog {
     fn push(&mut self, kind: &str, message: &str) {
-        if self.rows.len() >= 1024 {
-            self.rows.pop_front();
-        }
         let ms = self.started.get_or_insert_with(Instant::now).elapsed().as_millis();
         let text: String = message.chars().take(1500)
             .map(|c| if c.is_control() { ' ' } else { c }).collect();
-        self.rows.push_back(format!("{ms:>7}ms [{kind}] {text}"));
+        let row = format!("{ms:>7}ms [{kind}] {text}");
+        self.bytes += row.len();
+        self.rows.push_back(row);
+        while self.rows.len() > 1024 || self.bytes > MAX_PAGE_LOG_BYTES {
+            self.bytes -= self.rows.pop_front().map_or(0, |row| row.len());
+        }
     }
 }
 

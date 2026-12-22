@@ -3,12 +3,12 @@
 use crate::*;
 
 impl BrowserCore {
-    /// Immediately trigger Servo GC + cache purge, compact OS heap / working set, and refresh memory report.
+    /// Immediately trigger Servo GC + cache purge, compact the OS heap / working set, and refresh memory report.
     pub fn trim_memory_now(&mut self) {
         self.engine.trigger_memory_pressure();
         self.ram_monitor
             .set_auxiliary_pids(&self.engine.auxiliary_pids());
-        self.ram_monitor.trim_if_cooled_down(true);
+        self.ram_monitor.trim();
         self.engine.request_memory_report();
     }
 
@@ -109,10 +109,24 @@ impl BrowserCore {
             }
         }
         if count > 0 {
+            self.last_pressure = Some(Instant::now());
             self.engine.trigger_memory_pressure();
-            self.ram_monitor.trim_if_cooled_down(false);
         }
         count
+    }
+
+    /// Whether the memory policy may put `tab` to sleep. The UI idle timer uses the same rule,
+    /// so tabs that can never be hibernated do not keep waking the window.
+    pub fn policy_may_hibernate(&self, tab: &Tab, policy: &MemoryPolicy) -> bool {
+        let host = tab.host();
+        !tab.state.is_hibernated()
+            && Some(tab.id) != self.active_tab_id
+            && Some(tab.id) != self.split_tab_id
+            && !tab.pinned
+            && !tab.form_dirty
+            && !(tab.has_audio && !policy.suspend_media_in_bg)
+            && !self.site_prefs(&host).keep_alive
+            && !policy.keep_alive.iter().any(|pattern| glob_match(pattern, &host))
     }
 
     /// Enforce both declarative `memory { ... }` policy (`keep_alive`, `hibernate_after_secs`,
@@ -161,15 +175,11 @@ impl BrowserCore {
                 }
             }
 
-            let media_protected = tab.has_audio && !policy.suspend_media_in_bg;
-            let form_protected = tab.form_dirty;
-            let policy_timed_out = !tab.pinned
-                && !media_protected
-                && !form_protected
+            let policy_timed_out = self.policy_may_hibernate(tab, &policy)
                 && policy.hibernate_after_secs > 0
                 && tab.idle_secs() >= policy.hibernate_after_secs;
 
-            if (hook_requested_hibernate && !form_protected) || policy_timed_out {
+            if (hook_requested_hibernate && !tab.form_dirty) || policy_timed_out {
                 to_hibernate.push(tab.id);
             }
         }
@@ -199,18 +209,7 @@ impl BrowserCore {
         let severe_ram_overage = policy
             .ram_budget_mib
             .is_some_and(|mib| process_ram_mb > (mib as f32) * 1.5);
-        // A forced GC stalls the page (visible stutter during active video playback):
-        // rate limit it and defer while a visible tab is playing media unless RAM is severely over.
-        if should_trigger_memory_pressure(
-            over_ram_budget,
-            self.last_pressure,
-            visible_media_playing,
-            severe_ram_overage,
-        ) {
-            self.last_pressure = Some(Instant::now());
-            self.engine.trigger_memory_pressure();
-        }
-        // RSS can lag behind engine teardown. Give Servo one sweep to release memory.
+        // Memory use can lag behind engine teardown. Give Servo one sweep to release memory.
         let mut evict_for_ram = over_ram_budget && hibernated == 0;
         let limit = policy.max_active_tabs.max(1);
         loop {
@@ -226,19 +225,7 @@ impl BrowserCore {
             let victim = self
                 .tabs
                 .iter()
-                .filter(|t| {
-                    !t.state.is_hibernated()
-                        && Some(t.id) != self.active_tab_id
-                        && Some(t.id) != self.split_tab_id
-                        && !t.pinned
-                        && !self.site_keeps_alive(t.id)
-                        && !(t.has_audio && !policy.suspend_media_in_bg)
-                        && !(t.form_dirty && !over_ram_budget)
-                        && !policy
-                            .keep_alive
-                            .iter()
-                            .any(|pattern| glob_match(pattern, &t.host()))
-                })
+                .filter(|t| self.policy_may_hibernate(t, &policy))
                 .max_by(|a, b| {
                     a.idle_secs()
                         .cmp(&b.idle_secs())
@@ -256,19 +243,23 @@ impl BrowserCore {
             }
         }
 
-        // Trim only after freeing a tab, and skip OS working-set eviction while a visible
-        // tab is playing media so decoder/compositor buffers are not faulted straight back in.
-        if hibernated > 0 {
+        // A forced GC stalls the page and drops the HTTP cache: rate limit it and defer while a
+        // visible tab is playing media unless RAM is severely over. Runs after evictions so it
+        // also collects what they left behind.
+        if should_trigger_memory_pressure(
+            over_ram_budget,
+            self.last_pressure,
+            visible_media_playing,
+            severe_ram_overage,
+        ) {
+            self.last_pressure = Some(Instant::now());
             self.engine.trigger_memory_pressure();
-            if !visible_media_playing {
-                self.ram_monitor.trim_if_cooled_down(false);
-            }
         }
 
         hibernated
     }
 
-    /// Compute live metrics combining real OS process RSS (main + private workers) and tab telemetry.
+    /// Compute live metrics combining real private process memory (main + private workers) and tab telemetry.
     pub fn stats(&mut self) -> BrowserMetrics {
         self.ram_monitor
             .set_auxiliary_pids(&self.engine.auxiliary_pids());

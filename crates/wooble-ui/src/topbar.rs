@@ -57,7 +57,6 @@ pub fn render_topbar(
     let mut nav_reload = false;
     let mut submit_url: Option<String> = None;
     let mut switch_to_tab = None;
-    let mut run_probe = false;
     let mut clear_shield_log = false;
     let mut update_filters = false;
     let mut toggle_split = false;
@@ -156,7 +155,7 @@ pub fn render_topbar(
                                         .strong(),
                                 );
                                 ui.separator();
-                                ui.monospace(format!("Total RSS:        {:.1} MB", stats.process_ram_mb));
+                                ui.monospace(format!("Total memory:     {:.1} MB", stats.process_ram_mb));
                                 ui.monospace(format!("Main process:     {:.1} MB", stats.main_ram_mb));
                                 if stats.worker_ram_mb > 0.05 {
                                     ui.monospace(format!(
@@ -250,7 +249,7 @@ pub fn render_topbar(
                                 .stroke(shield_stroke)
                                 .corner_radius(palette.small_radius()),
                             )
-                            .on_hover_text("Wooble Network Shield — inspect blocked trackers & test rules");
+                            .on_hover_text("Wooble Network Shield — inspect blocked trackers");
 
                         Popup::from_toggle_button_response(&shield_btn)
                             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -277,22 +276,6 @@ pub fn render_topbar(
                                                 .clicked()
                                             {
                                                 clear_shield_log = true;
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Test Rules")
-                                                            .small()
-                                                            .strong()
-                                                            .color(palette.accent_fg),
-                                                    )
-                                                    .fill(palette.accent)
-                                                    .stroke(Stroke::NONE)
-                                                    .corner_radius(palette.small_radius()),
-                                                )
-                                                .clicked()
-                                            {
-                                                run_probe = true;
                                             }
                                         });
                                     });
@@ -612,7 +595,7 @@ pub fn render_topbar(
                                                         {
                                                             "Hardware GPU"
                                                         } else {
-                                                            "Software (0% GPU idle)"
+                                                            "Standard (low-power GPU)"
                                                         },
                                                     );
                                                 });
@@ -756,9 +739,6 @@ pub fn render_topbar(
     if let Some(tab) = switch_to_tab {
         core.activate_tab(tab);
         *url_synced_id = None;
-    }
-    if run_probe {
-        core.simulate_tracker_probe(script);
     }
     if clear_shield_log {
         core.network.clear_log();

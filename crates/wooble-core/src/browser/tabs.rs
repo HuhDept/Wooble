@@ -3,65 +3,6 @@
 use crate::*;
 
 impl BrowserCore {
-    /// Seed starter tabs across Main, Dev, and Media workspaces, leaving several
-    /// background tabs pre-hibernated so Wooble's memory savings are visible immediately.
-    pub fn seed_default_tabs(&mut self, script: &dyn ScriptEngine) {
-        if !self.tabs.is_empty() {
-            return;
-        }
-
-        // Workspace 0: Main
-        let start_id = self.open_tab_in_workspace(0, "wooble://start", true, script);
-        if let Some(t) = self.tab_mut(start_id) {
-            t.title = "Wooble Start".to_string();
-        }
-
-        let docs_id = self.open_tab_in_workspace(0, "https://docs.rs/servo", false, script);
-        if let Some(t) = self.tab_mut(docs_id) {
-            t.title = "Servo Engine Docs".to_string();
-        }
-
-        let hn_id = self.open_tab_in_workspace(0, "https://news.ycombinator.com", false, script);
-        if let Some(t) = self.tab_mut(hn_id) {
-            t.title = "Hacker News".to_string();
-        }
-        self.hibernate_tab(hn_id);
-
-        let news_id =
-            self.open_tab_in_workspace(0, "https://world.news.example/today", false, script);
-        if let Some(t) = self.tab_mut(news_id) {
-            t.title = "World News Digest".to_string();
-        }
-        self.hibernate_tab(news_id);
-
-        // Workspace 1: Dev
-        let gh_id =
-            self.open_tab_in_workspace(1, "https://github.com/servo/servo", false, script);
-        if let Some(t) = self.tab_mut(gh_id) {
-            t.title = "servo/servo · GitHub".to_string();
-        }
-        self.hibernate_tab(gh_id);
-
-        let local_id = self.open_tab_in_workspace(1, "http://localhost:3000", false, script);
-        if let Some(t) = self.tab_mut(local_id) {
-            t.title = "Local Dev Server".to_string();
-            t.pinned = true;
-        }
-
-        // Workspace 2: Media
-        let music_id =
-            self.open_tab_in_workspace(2, "https://music.example.com/focus", false, script);
-        if let Some(t) = self.tab_mut(music_id) {
-            t.title = "Focus Lo-Fi Stream".to_string();
-            t.has_audio = true;
-        }
-
-        // Keep startup quiet on toasts, focused on Main -> Wooble Start.
-        self.toasts.clear();
-        self.active_workspace = 0;
-        self.activate_tab(start_id);
-    }
-
     /// Open a new tab in the active workspace, evaluate `.wbl` request & tab-open rules,
     /// create its engine view, and focus it.
     pub fn open_tab(&mut self, raw_url: &str, script: &dyn ScriptEngine) -> u64 {

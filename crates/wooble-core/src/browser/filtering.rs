@@ -8,7 +8,7 @@ impl BrowserCore {
         self.engine
             .set_request_filter(script.snapshot_request_filter());
         self.engine
-            .set_tab_open_filter(script.snapshot_tab_open_filter());
+            .set_tab_open_filter(self.with_site_js_prefs(script.snapshot_tab_open_filter()));
         self.engine
             .set_cosmetic_filter(script.snapshot_cosmetic_filter());
         self.engine

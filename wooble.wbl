@@ -16,7 +16,7 @@ theme "midnight" {
 
 memory {
     hibernate_after: 3m
-    ram_budget: 512mb
+    ram_budget: 2048mb
     max_active_tabs: 4
     keep_alive: ["music.*", "web.telegram.org", "localhost"]
     suspend_media_in_bg: true

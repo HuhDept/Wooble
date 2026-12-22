@@ -44,6 +44,7 @@ panic = "abort"
 [patch.crates-io]
 servo-paint = { path = "vendor/tmp-servo-paint" }
 servo-fonts = { path = "vendor/servo-fonts" }
+servo-net = { path = "vendor/servo-net" }
 servo = { path = "vendor/servo-mse/components/servo" }
 servo-config = { path = "vendor/servo-mse/components/config" }
 servo-media = { path = "vendor/servo-mse/components/media/servo-media" }

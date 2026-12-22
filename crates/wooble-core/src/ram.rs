@@ -1,13 +1,13 @@
-//! Throttled resident memory (RSS) monitor powered by `sysinfo` + OS working-set trimming.
+//! Throttled private memory monitor powered by `sysinfo` + manual OS working-set trimming.
+//!
+//! Private (committed) bytes are what the process really holds. The working set also shrinks when
+//! Windows merely pages memory out, so it would make the RAM budget meaningless.
 
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 
 /// Minimum interval between OS process memory queries so UI frames remain lightweight.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
-
-/// Minimum interval between OS working-set trim passes so page-fault overhead stays negligible.
-const TRIM_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -23,7 +23,8 @@ unsafe extern "system" {
 }
 
 /// Ask the OS heap and virtual memory manager to compact free blocks and release
-/// unused resident pages back to the system after tab hibernation or cache clearing.
+/// unused resident pages back to the system. Only for an explicit user request: evicted pages
+/// that are still needed are faulted straight back in.
 pub fn trim_os_memory() {
     #[cfg(windows)]
     unsafe {
@@ -36,13 +37,12 @@ pub fn trim_os_memory() {
     }
 }
 
-/// Measures real resident memory (RSS in MiB) of Wooble and any isolated child engine workers.
+/// Measures private memory (MiB) of Wooble and any isolated child engine workers.
 pub struct RamMonitor {
     system: Option<System>,
     pid: Option<Pid>,
     extra_pids: Vec<Pid>,
     last_refresh: Option<Instant>,
-    last_trim: Option<Instant>,
     cached_main_mb: f32,
     cached_worker_mb: f32,
 }
@@ -60,7 +60,6 @@ impl RamMonitor {
             pid: get_current_pid().ok(),
             extra_pids: Vec::new(),
             last_refresh: None,
-            last_trim: None,
             cached_main_mb: 0.0,
             cached_worker_mb: 0.0,
         };
@@ -68,7 +67,7 @@ impl RamMonitor {
         monitor
     }
 
-    /// Update the list of auxiliary child process PIDs (e.g. `--private-engine`) included in RSS.
+    /// Update the list of auxiliary child process PIDs (e.g. `--private-engine`) included in the total.
     pub fn set_auxiliary_pids(&mut self, pids: &[u32]) {
         let next: Vec<Pid> = pids.iter().map(|&p| Pid::from_u32(p)).collect();
         if self.extra_pids != next {
@@ -77,7 +76,7 @@ impl RamMonitor {
         }
     }
 
-    /// Return combined resident memory (main process + child engine workers) in MiB,
+    /// Return combined private memory (main process + child engine workers) in MiB,
     /// refreshing at most every 1.5 seconds.
     pub fn process_ram_mb(&mut self) -> f32 {
         let should_refresh = match self.last_refresh {
@@ -92,32 +91,23 @@ impl RamMonitor {
         self.cached_main_mb + self.cached_worker_mb
     }
 
-    /// Resident memory of the primary browser process alone (MiB).
+    /// Private memory of the primary browser process alone (MiB).
     pub fn main_process_ram_mb(&self) -> f32 {
         self.cached_main_mb
     }
 
-    /// Resident memory of auxiliary child workers (e.g. Private Workspace Servo process, MiB).
+    /// Private memory of auxiliary child workers (e.g. Private Workspace Servo process, MiB).
     pub fn worker_ram_mb(&self) -> f32 {
         self.cached_worker_mb
     }
 
-    /// Throttled OS heap compaction and working-set trim after freeing webviews/caches.
-    pub fn trim_if_cooled_down(&mut self, force: bool) -> bool {
-        let ready = force
-            || self
-                .last_trim
-                .is_none_or(|prev| prev.elapsed() >= TRIM_COOLDOWN);
-        if !ready {
-            return false;
-        }
-        self.last_trim = Some(Instant::now());
+    /// OS heap compaction and working-set trim, requested by the user.
+    pub fn trim(&mut self) {
         trim_os_memory();
         self.refresh_now();
-        true
     }
 
-    /// Force an immediate RSS measurement for Wooble and its tracked child workers.
+    /// Force an immediate memory measurement for Wooble and its tracked child workers.
     pub fn refresh_now(&mut self) {
         self.last_refresh = Some(Instant::now());
         let (Some(system), Some(main_pid)) = (&mut self.system, self.pid) else {
@@ -135,12 +125,17 @@ impl RamMonitor {
         );
 
         let to_mib = |bytes: u64| (bytes as f64 / (1024.0 * 1024.0)) as f32;
-        self.cached_main_mb = system.process(main_pid).map_or(0.0, |p| to_mib(p.memory()));
+        self.cached_main_mb = system.process(main_pid).map_or(0.0, |p| to_mib(private_bytes(p)));
         self.cached_worker_mb = self
             .extra_pids
             .iter()
             .filter_map(|pid| system.process(*pid))
-            .map(|p| to_mib(p.memory()))
+            .map(|p| to_mib(private_bytes(p)))
             .sum();
     }
+}
+
+/// `virtual_memory()` is the private commit charge on Windows, but the whole address space elsewhere.
+fn private_bytes(process: &sysinfo::Process) -> u64 {
+    if cfg!(windows) { process.virtual_memory() } else { process.memory() }
 }
