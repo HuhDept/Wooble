@@ -87,9 +87,9 @@ pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, resu
             throw_range_error(cx, &message);
         },
 
-        Err(JsEngineError::JSFailed) => {
-            assert!(JS_IsExceptionPending(cx));
-        },
+        // Without a pending exception the script was terminated from outside, for example by
+        // `Worker.terminate()`. Wooble: upstream asserts here, which any page can trigger.
+        Err(JsEngineError::JSFailed) => {},
     }
 }
 
@@ -417,14 +417,18 @@ pub(crate) trait ErrorToJsval {
 
 impl ErrorToJsval for Error {
     /// Convert this error value to a JS value, consuming it in the process.
-    fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, rval: MutableHandleValue) {
+    fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, mut rval: MutableHandleValue) {
         match self {
             Error::JSFailed => (),
             _ => assert!(!JS_IsExceptionPending(cx)),
         }
         throw_dom_exception(cx, global, self);
         unsafe {
-            assert!(JS_IsExceptionPending(cx));
+            // Nothing is pending when the script was terminated (see `throw_dom_exception`).
+            if !JS_IsExceptionPending(cx) {
+                rval.set(UndefinedValue());
+                return;
+            }
             assert!(JS_GetPendingException(cx, rval));
             JS_ClearPendingException(cx);
         }

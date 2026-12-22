@@ -22,7 +22,7 @@ memory {
     suspend_media_in_bg: true
 }
 
-on request where host.is_tracker() or host.matches("ads.*") or host.matches("*.doubleclick.net") {
+on request where host.is_tracker() {
     block()
 }
 

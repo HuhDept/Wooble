@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// A profile folder with this file is emptied before Servo starts.
+pub(super) const ERASE_MARKER: &str = "erase-site-data";
+
+/// Empty the Servo profile if the user asked for it. The marker goes last, so a failure is retried.
+pub(super) fn erase_marked_profile(dir: &std::path::Path) -> std::io::Result<()> {
+    let marker = dir.join(ERASE_MARKER);
+    if !marker.is_file() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path() == marker {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_file(marker)
+}
+
 impl ServoEngine {
     pub fn new() -> Self {
         Self::with_temporary_storage(false)
@@ -54,6 +77,7 @@ impl ServoEngine {
             self.profile_dir.clone()
         };
         let ram_budget_mib = self.ram_budget_mib;
+        let gate = self.shared.borrow().gate.clone();
         let woken = self.woken.clone();
         let repaint_waker = self.repaint_waker.clone();
         self.servo
@@ -62,7 +86,11 @@ impl ServoEngine {
                 #[cfg(all(windows, feature = "media-gstreamer"))]
                 configure_bundled_media();
                 let waker = WoobleWaker { woken, repaint_waker };
+                servo::set_request_gate(Arc::new(move |id, request| gate.lets_through(id, request)));
                 if let Some(dir) = &profile_dir {
+                    if let Err(error) = erase_marked_profile(dir) {
+                        eprintln!("Could not erase all site data, will retry at the next start: {error}");
+                    }
                     let _ = std::fs::create_dir_all(dir);
                 }
                 let disk_cache_path = profile_dir
@@ -74,7 +102,7 @@ impl ServoEngine {
                     .unwrap_or(4);
                 let js_max_mb = ram_budget_mib
                     .map(|mib| (mib / 2).clamp(96, 1024) as i64)
-                    .unwrap_or(256);
+                    .unwrap_or(1024);
                 // Low-RAM Servo 0.9.0 tuning:
                 // - session_history_max_length=2 (down from 20) prevents huge per-tab bfcache trees
                 // - tighter SpiderMonkey GC growth & per-zone GC + 0 retained empty chunks
@@ -126,24 +154,25 @@ impl ServoEngine {
         mode: RendererMode,
         width: u32,
         height: u32,
-    ) -> Option<(Rc<dyn RenderingContext>, RendererMode)> {
+    ) -> Option<(Rc<dyn RenderingContext>, FrameReader, RendererMode)> {
         let size = PhysicalSize { width, height };
-        if mode == RendererMode::Gpu {
-            match HardwareRenderingContext::new(size) {
-                Ok(ctx) => {
-                    let _ = ctx.make_current();
-                    return Some((Rc::new(ctx), RendererMode::Gpu));
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Wooble GPU renderer unavailable ({err:?}); falling back to SoftwareRenderingContext"
-                    );
-                }
+        match HardwareRenderingContext::new(size, mode) {
+            Ok(ctx) => {
+                let _ = ctx.make_current();
+                let shared = ctx.shares_with_window();
+                let ctx: Rc<dyn RenderingContext> = Rc::new(ctx);
+                return Some((ctx.clone(), FrameReader::new(ctx, shared), mode));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Wooble {mode:?} renderer unavailable ({err:?}); falling back to SoftwareRenderingContext"
+                );
             }
         }
         let ctx = SoftwareRenderingContext::new(size).ok()?;
         let _ = ctx.make_current();
-        Some((Rc::new(ctx), RendererMode::Software))
+        let ctx: Rc<dyn RenderingContext> = Rc::new(ctx);
+        Some((ctx.clone(), FrameReader::new(ctx, false), RendererMode::Software))
     }
 
     pub(super) fn spawn_live_view(
@@ -165,14 +194,14 @@ impl ServoEngine {
             .get(&tab_id)
             .copied()
             .unwrap_or_default();
-        let (rendering_context, actual_mode) = Self::create_rendering_context(requested_mode, w, h)?;
+        let (rendering_context, reader, actual_mode) = Self::create_rendering_context(requested_mode, w, h)?;
 
         let parsed_url = Url::parse(url_str)
             .or_else(|_| Url::parse("about:blank"))
             .ok()?;
 
         let user_content_manager = Rc::new(UserContentManager::new(&servo));
-        let custom_ua = {
+        {
             let mut state = self.shared.borrow_mut();
             let js_enabled = state.tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
             let cosmetic = state.cosmetic_filter.clone();
@@ -180,26 +209,13 @@ impl ServoEngine {
             content.clear_registered();
             content.host = extract_host(url_str);
             content.manager = Some(user_content_manager.clone());
-            let ua = content.user_agent.clone();
-            let needs_ua_trampoline = ua.is_some() && matches!(parsed_url.scheme(), "http" | "https");
-            if !needs_ua_trampoline {
-                content.sync_to_manager(js_enabled, cosmetic.as_ref());
-            }
-            if needs_ua_trampoline { ua } else { None }
-        };
+            content.sync_to_manager(js_enabled, cosmetic.as_ref());
+        }
 
-        let initial_url = if let Some(ua) = custom_ua {
-            self.shared
-                .borrow_mut()
-                .pending_initial_loads
-                .insert(tab_id, (parsed_url, ua));
-            Url::parse("about:blank").expect("about:blank must parse")
-        } else {
-            parsed_url
-        };
-
+        let js_enabled = self.shared.borrow().tab_js_enabled.get(&tab_id).copied().unwrap_or(true);
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
-            .url(initial_url)
+            .scripting_enabled(js_enabled)
+            .url(parsed_url)
             .user_content_manager(user_content_manager)
             .hidpi_scale_factor(Scale::new(scale_factor.max(0.5)))
             .delegate(self.delegate.clone())
@@ -214,6 +230,7 @@ impl ServoEngine {
         let is_visible = {
             let mut state = self.shared.borrow_mut();
             state.webview_to_tab.insert(webview.id(), tab_id);
+            state.gate.update_page(webview.id(), |page| page.js_blocked = !js_enabled);
             state.is_tab_visible(tab_id)
         };
         if !is_visible {
@@ -222,7 +239,7 @@ impl ServoEngine {
 
         Some(LiveServoView {
             webview,
-            reader: FrameReader::new(rendering_context.clone()),
+            reader,
             rendering_context,
             renderer_mode: actual_mode,
             frame: None,
@@ -236,9 +253,10 @@ impl ServoEngine {
             let wv_id = live_view.webview.id();
             let mut state = self.shared.borrow_mut();
             state.webview_to_tab.remove(&wv_id);
+            state.gate.forget_page(wv_id);
             state.logs.remove(&tab_id);
-            state.pending_initial_loads.remove(&tab_id);
-            state.allowed_ua_navigations.remove(&tab_id);
+            state.history_positions.remove(&tab_id);
+            state.activations.remove(&tab_id);
             if let Some(content) = state.tab_content.get_mut(&tab_id) {
                 content.clear_registered();
                 content.manager = None;
@@ -247,6 +265,7 @@ impl ServoEngine {
             state.deferred_hidden_frames.remove(&tab_id);
             state.scroll_positions.remove(&tab_id);
             state.restore_scroll.remove(&tab_id);
+            state.reloaded_after_break.remove(&tab_id);
             state.new_views.remove(&tab_id);
             state.pending_clicks.remove(&tab_id);
             state.ime_areas.remove(&tab_id);

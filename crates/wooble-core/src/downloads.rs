@@ -39,6 +39,13 @@ pub struct DownloadRequestHeaders {
     pub referer: Option<String>,
 }
 
+/// The tab whose page started a download, as opposed to an explicit "save" by the user.
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadSource {
+    pub tab_id: u64,
+    pub private: bool,
+}
+
 /// Lifecycle state of a single download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadStatus {
@@ -59,6 +66,9 @@ pub struct DownloadItem {
     pub total_bytes: Option<u64>,
     pub speed_bytes_per_sec: f64,
     pub status: DownloadStatus,
+    /// Kept in memory until the download completes so a retry stays signed in.
+    headers: DownloadRequestHeaders,
+    source: Option<DownloadSource>,
 }
 
 impl DownloadItem {
@@ -180,6 +190,7 @@ pub fn sanitize_filename(raw: &str) -> String {
         .chars()
         .filter(|&c| {
             !c.is_control()
+                && !is_invisible(c)
                 && !matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
         })
         .collect();
@@ -340,6 +351,10 @@ enum WorkerEvent {
     Cancelled {
         id: DownloadId,
     },
+    /// The server answered with a web page instead of a file.
+    IsPage {
+        id: DownloadId,
+    },
 }
 
 /// Non-blocking streaming download manager driven by lightweight background threads.
@@ -348,6 +363,7 @@ pub struct DownloadManager {
     items: Vec<DownloadItem>,
     next_id: DownloadId,
     cancel_flags: HashMap<DownloadId, Arc<AtomicBool>>,
+    pages: Vec<(u64, String)>,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 }
@@ -380,6 +396,7 @@ impl DownloadManager {
             items: Vec::new(),
             next_id: 1,
             cancel_flags: HashMap::new(),
+            pages: Vec::new(),
             tx,
             rx,
         }
@@ -399,7 +416,12 @@ impl DownloadManager {
         url: impl Into<String>,
         suggested_filename: Option<&str>,
     ) -> DownloadId {
-        self.start_download_with_headers(url, suggested_filename, DownloadRequestHeaders::default())
+        self.start_download_with_headers(
+            url,
+            suggested_filename,
+            DownloadRequestHeaders::default(),
+            None,
+        )
     }
 
     /// Start streaming `url` to disk using cookies / User-Agent / Referer from the browser session.
@@ -408,6 +430,7 @@ impl DownloadManager {
         url: impl Into<String>,
         suggested_filename: Option<&str>,
         headers: DownloadRequestHeaders,
+        source: Option<DownloadSource>,
     ) -> DownloadId {
         let url = url.into();
         let id = self.next_id;
@@ -430,6 +453,8 @@ impl DownloadManager {
             total_bytes: None,
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Downloading,
+            headers: headers.clone(),
+            source,
         };
         self.items.insert(0, item);
 
@@ -442,7 +467,8 @@ impl DownloadManager {
         let spawn_result = thread::Builder::new()
             .name(format!("wooble-dl-{id}"))
             .spawn(move || {
-                run_download_worker(id, url, initial_filename, headers, dir, cancel, tx);
+                let from_page = source.is_some();
+                run_download_worker(id, url, initial_filename, headers, from_page, dir, cancel, tx);
             });
 
         if let Err(err) = spawn_result {
@@ -504,7 +530,8 @@ impl DownloadManager {
                         item.total_bytes = Some(total_bytes);
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Completed;
-                        toasts.push(format!("Downloaded {}", item.filename));
+                        item.headers = DownloadRequestHeaders::default();
+                        toasts.push(format!("Загружено: {}", item.filename));
                     }
                 }
                 WorkerEvent::Failed { id, error } => {
@@ -512,7 +539,14 @@ impl DownloadManager {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Failed(error.clone());
-                        toasts.push(format!("Download failed ({}): {}", item.filename, error));
+                        toasts.push(format!("Не удалось загрузить {}: {}", item.filename, error));
+                    }
+                }
+                WorkerEvent::IsPage { id } => {
+                    self.cancel_flags.remove(&id);
+                    if let Some(pos) = self.items.iter().position(|i| i.id == id) {
+                        let item = self.items.remove(pos);
+                        self.pages.extend(item.source.map(|source| (source.tab_id, item.url)));
                     }
                 }
                 WorkerEvent::Cancelled { id } => {
@@ -520,7 +554,7 @@ impl DownloadManager {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Cancelled;
-                        toasts.push(format!("Cancelled {}", item.filename));
+                        toasts.push(format!("Загрузка отменена: {}", item.filename));
                     }
                 }
             }
@@ -548,8 +582,19 @@ impl DownloadManager {
         ) {
             return None;
         }
-        let url = self.items.remove(pos).url;
-        Some(self.start_download(url, None))
+        let item = self.items.remove(pos);
+        Some(self.start_download_with_headers(item.url, None, item.headers, item.source))
+    }
+
+    /// Links that looked like files but lead to pages: the tab to open each one in and its URL.
+    pub(crate) fn take_pages(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.pages)
+    }
+
+    /// Drop private downloads from the list when the private session ends. One that is still
+    /// running finishes unlisted: the user asked for that file.
+    pub(crate) fn forget_private(&mut self) {
+        self.items.retain(|item| !item.source.is_some_and(|source| source.private));
     }
 
     /// Remove all finished (completed, failed, or cancelled) items from the list.
@@ -602,6 +647,7 @@ fn run_download_worker(
     url: String,
     initial_filename: String,
     headers: DownloadRequestHeaders,
+    from_page: bool,
     dir: PathBuf,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerEvent>,
@@ -669,11 +715,24 @@ fn run_download_worker(
             .and_then(|s| s.trim().parse::<u64>().ok())
     });
 
-    let header_filename = response
+    let disposition = response
         .headers()
         .get("content-disposition")
         .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_disposition_filename)
+        .unwrap_or_default();
+    let is_html = response.body().mime_type().is_some_and(|mime| {
+        mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+    });
+    // A page may be named like a file, e.g. github.com/user/repo/blob/main/data.csv.
+    if from_page
+        && is_html
+        && !disposition.trim_start().to_ascii_lowercase().starts_with("attachment")
+    {
+        let _ = tx.send(WorkerEvent::IsPage { id });
+        return;
+    }
+
+    let header_filename = parse_content_disposition_filename(disposition)
         .map(|name| sanitize_filename(&name));
 
     let chosen_name = header_filename.unwrap_or(initial_filename);
@@ -810,6 +869,7 @@ fn run_download_worker(
 
     // Close the file handle before renaming (required on Windows).
     drop(file);
+    mark_from_internet(&part);
 
     if let Err(first_err) = fs::rename(&part, &dest_path) {
         // Handle rare race where another file claimed `dest_path` mid-download.
@@ -846,6 +906,22 @@ fn run_download_worker(
         dest_path,
         total_bytes: downloaded,
     });
+}
+
+/// Let Windows check the file when it is opened (SmartScreen, Office protected view).
+fn mark_from_internet(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        // Fails on file systems without alternate streams, such as FAT32 drives.
+        let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
+/// Invisible characters that can hide the real extension: `invoice\u{202E}fdp.exe` looks like a PDF.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
 }
 
 fn format_ureq_error(err: &ureq::Error) -> String {
@@ -1124,6 +1200,47 @@ mod tests {
     }
 
     #[test]
+    fn hidden_characters_cannot_disguise_the_extension() {
+        assert_eq!(sanitize_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(sanitize_filename("photo.jpg\u{200B}.exe"), "photo.jpg.exe");
+    }
+
+    #[test]
+    fn a_page_named_like_a_file_opens_in_its_tab() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/blob/main/data.csv", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                drain_http_request(&mut stream);
+                let body = "<!doctype html><title>data.csv</title>";
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let dir = TestTempDir::new("page");
+        let mut mgr = DownloadManager::with_dir(dir.path().to_path_buf());
+        let source = DownloadSource { tab_id: 7, private: false };
+        let headers = DownloadRequestHeaders::default();
+        mgr.start_download_with_headers(url.clone(), Some("data.csv"), headers, Some(source));
+        // Saving the same address on purpose still gives a file.
+        mgr.start_download(url.clone(), None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mgr.has_active() && Instant::now() < deadline {
+            mgr.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        server.join().unwrap();
+        assert_eq!(mgr.take_pages(), [(7, url)]);
+        assert_eq!(mgr.items().len(), 1);
+        let saved = &mgr.items()[0].dest_path;
+        assert!(saved.is_file());
+        if cfg!(windows) {
+            let zone = fs::read_to_string(format!("{}:Zone.Identifier", saved.display())).unwrap();
+            assert!(zone.contains("ZoneId=3"), "{zone}");
+        }
+    }
+
+    #[test]
     fn parse_content_disposition_supports_quoted_unquoted_and_rfc5987() {
         assert_eq!(
             parse_content_disposition_filename(r#"attachment; filename="report.pdf""#).as_deref(),
@@ -1218,6 +1335,8 @@ mod tests {
             total_bytes: Some(1024 * 1024),
             speed_bytes_per_sec: 2.0 * 1024.0 * 1024.0,
             status: DownloadStatus::Downloading,
+            headers: Default::default(),
+            source: None,
         };
         assert!(item.is_active());
         assert_eq!(item.progress(), Some(0.5));
@@ -1361,7 +1480,7 @@ mod tests {
         assert!(!target_path.exists());
         assert!(!part_path(&target_path).exists());
         assert!(
-            toasts.iter().any(|t| t.contains("Cancelled")),
+            toasts.iter().any(|t| t.contains("отменена")),
             "expected cancellation toast, got: {toasts:?}"
         );
     }
@@ -1383,7 +1502,10 @@ mod tests {
 
             // Attempt 2: 200 OK
             let (mut s2, _) = listener.accept().expect("accept attempt 2");
-            drain_http_request(&mut s2);
+            let mut request = [0u8; 4096];
+            let read = s2.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            assert!(request.contains("cookie: session=1"), "retry lost the cookie: {request}");
             let body = b"retry-succeeded";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"recovered.txt\"\r\nConnection: close\r\n\r\n",
@@ -1395,7 +1517,12 @@ mod tests {
         });
 
         let mut mgr = DownloadManager::with_dir(dir.path().to_path_buf());
-        let first_id = mgr.start_download(format!("http://{addr}/missing.txt"), None);
+        let first_id = mgr.start_download_with_headers(
+            format!("http://{addr}/missing.txt"),
+            None,
+            DownloadRequestHeaders { cookie: Some("session=1".into()), ..Default::default() },
+            None,
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while mgr.has_active() && Instant::now() < deadline {
@@ -1449,6 +1576,8 @@ mod tests {
             total_bytes: Some(100),
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Downloading,
+            headers: Default::default(),
+            source: None,
         });
         mgr.items.push(DownloadItem {
             id: 2,
@@ -1459,6 +1588,8 @@ mod tests {
             total_bytes: Some(300),
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Downloading,
+            headers: Default::default(),
+            source: None,
         });
         // Completed item should not affect aggregate active progress.
         mgr.items.push(DownloadItem {
@@ -1470,6 +1601,8 @@ mod tests {
             total_bytes: Some(1000),
             speed_bytes_per_sec: 0.0,
             status: DownloadStatus::Completed,
+            headers: Default::default(),
+            source: None,
         });
 
         let agg = mgr.aggregate_progress().expect("known active total");

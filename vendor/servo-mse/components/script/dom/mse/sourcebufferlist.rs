@@ -51,6 +51,18 @@ impl SourceBufferList {
         true
     }
 
+    /// Detach and remove every buffer, and queue a task to fire `removesourcebuffer` if there were any.
+    pub(crate) fn clear(&self) {
+        let buffers = std::mem::take(&mut *self.buffers.borrow_mut());
+        if buffers.is_empty() {
+            return;
+        }
+        for buffer in buffers.iter() {
+            buffer.detach();
+        }
+        self.queue_event("removesourcebuffer");
+    }
+
     pub(crate) fn is_any_updating(&self) -> bool {
         self.buffers.borrow().iter().any(|buffer| buffer.Updating())
     }

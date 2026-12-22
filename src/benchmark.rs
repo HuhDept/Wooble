@@ -7,8 +7,9 @@ use wooble_lang::WoobleRuntime;
 
 const FIXTURE: &str = "data:text/html,<title>Wooble fixture</title><main><h1>Browser fixture</h1><p>A static local document for the headless resource measurement.</p></main>";
 
-/// Realistic heavy SPA-like fixture: builds 1,500 DOM nodes, allocates a 4 MiB JS heap buffer,
-/// and paints a canvas graphic so memory measurements reflect real-world web apps rather than empty pages.
+/// Heavy SPA-like fixture: 15,000 cards, a JS object graph with garbage and a 4 MiB buffer.
+/// `#` and `%` must stay escaped, a bare `#` would cut the page off there.
+/// Memory measurements then reflect real-world web apps rather than empty pages.
 const HEAVY_FIXTURE: &str = concat!(
     "data:text/html,<!doctype html><title>Wooble heavy fixture</title>",
     "<style>body{margin:0;font:14px sans-serif}.card{padding:6px;border-bottom:1px solid %23ddd}</style>",
@@ -19,8 +20,10 @@ const HEAVY_FIXTURE: &str = concat!(
     "const ctx = document.getElementById('c').getContext('2d');",
     "if (ctx) { ctx.fillStyle = '%233366ff'; ctx.fillRect(0, 0, 640, 360); }",
     "const frag = document.createDocumentFragment();",
-    "for (let i = 0; i < 1500; i++) { const d = document.createElement('div'); d.className='card'; d.textContent = 'Feed item #' + i; frag.appendChild(d); }",
+    "for (let i = 0; i < 15000; i++) { const d = document.createElement('div'); d.className='card'; d.innerHTML = '<b>Feed item %23' + i + '</b> <span>by <i>user ' + i %25 97 + '</i></span>'; frag.appendChild(d); }",
     "document.getElementById('feed').appendChild(frag);",
+    "window.__state = Array.from({ length: 150000 }, (_, i) => ({ id: i, name: 'item ' + i, tags: [i, i + 1] }));",
+    "for (let i = 0; i < 40; i++) JSON.parse(JSON.stringify(window.__state.slice(0, 20000)));",
     "document.title = 'Wooble heavy ready';",
     "</script>",
 );
@@ -55,7 +58,7 @@ fn run_fixture(
             core.hibernate_tab(id);
         }
     }
-    core.ram_monitor.trim_if_cooled_down(true);
+    core.ram_monitor.trim();
     while start.elapsed() < Duration::from_secs(30) {
         core.tick(&script);
         if visible.iter().all(|&id| {

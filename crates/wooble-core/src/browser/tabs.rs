@@ -3,65 +3,6 @@
 use crate::*;
 
 impl BrowserCore {
-    /// Seed starter tabs across Main, Dev, and Media workspaces, leaving several
-    /// background tabs pre-hibernated so Wooble's memory savings are visible immediately.
-    pub fn seed_default_tabs(&mut self, script: &dyn ScriptEngine) {
-        if !self.tabs.is_empty() {
-            return;
-        }
-
-        // Workspace 0: Main
-        let start_id = self.open_tab_in_workspace(0, "wooble://start", true, script);
-        if let Some(t) = self.tab_mut(start_id) {
-            t.title = "Wooble Start".to_string();
-        }
-
-        let docs_id = self.open_tab_in_workspace(0, "https://docs.rs/servo", false, script);
-        if let Some(t) = self.tab_mut(docs_id) {
-            t.title = "Servo Engine Docs".to_string();
-        }
-
-        let hn_id = self.open_tab_in_workspace(0, "https://news.ycombinator.com", false, script);
-        if let Some(t) = self.tab_mut(hn_id) {
-            t.title = "Hacker News".to_string();
-        }
-        self.hibernate_tab(hn_id);
-
-        let news_id =
-            self.open_tab_in_workspace(0, "https://world.news.example/today", false, script);
-        if let Some(t) = self.tab_mut(news_id) {
-            t.title = "World News Digest".to_string();
-        }
-        self.hibernate_tab(news_id);
-
-        // Workspace 1: Dev
-        let gh_id =
-            self.open_tab_in_workspace(1, "https://github.com/servo/servo", false, script);
-        if let Some(t) = self.tab_mut(gh_id) {
-            t.title = "servo/servo · GitHub".to_string();
-        }
-        self.hibernate_tab(gh_id);
-
-        let local_id = self.open_tab_in_workspace(1, "http://localhost:3000", false, script);
-        if let Some(t) = self.tab_mut(local_id) {
-            t.title = "Local Dev Server".to_string();
-            t.pinned = true;
-        }
-
-        // Workspace 2: Media
-        let music_id =
-            self.open_tab_in_workspace(2, "https://music.example.com/focus", false, script);
-        if let Some(t) = self.tab_mut(music_id) {
-            t.title = "Focus Lo-Fi Stream".to_string();
-            t.has_audio = true;
-        }
-
-        // Keep startup quiet on toasts, focused on Main -> Wooble Start.
-        self.toasts.clear();
-        self.active_workspace = 0;
-        self.activate_tab(start_id);
-    }
-
     /// Open a new tab in the active workspace, evaluate `.wbl` request & tab-open rules,
     /// create its engine view, and focus it.
     pub fn open_tab(&mut self, raw_url: &str, script: &dyn ScriptEngine) -> u64 {
@@ -96,7 +37,7 @@ impl BrowserCore {
 
         let req = build_request_info(&url, "document", false);
         let (decision, req_actions) = script.eval_request(&req);
-        self.network.record(&req, &decision);
+        self.network.record(&req, &decision, is_private);
 
         let mut js_enabled = true;
         let (final_url, title) = match decision {
@@ -106,7 +47,7 @@ impl BrowserCore {
             }
             RuleDecision::Redirect(target) => {
                 let title = derive_title(&target);
-                self.push_toast(format!("Redirected to {}", extract_host(&target)));
+                self.push_toast(format!("Перенаправлено на {}", extract_host(&target)));
                 (target, title)
             }
             RuleDecision::Block => {
@@ -116,8 +57,8 @@ impl BrowserCore {
                 } else {
                     req.host.clone()
                 };
-                self.push_toast(format!("Shield blocked {host}"));
-                (format!("wooble://blocked/{host}"), format!("Blocked · {host}"))
+                self.push_toast(format!("Защита заблокировала {host}"));
+                (format!("wooble://blocked/{host}"), format!("Заблокировано: {host}"))
             }
         };
 
@@ -210,6 +151,7 @@ impl BrowserCore {
 
         if was_private && !self.tabs.iter().any(|t| self.is_workspace_private(t.workspace_id)) {
             self.engine.reset_private_session();
+            self.downloads.forget_private();
         }
 
         if self.split_tab_id == Some(id) {
@@ -218,10 +160,10 @@ impl BrowserCore {
 
         if self.active_tab_id == Some(id) {
             self.active_tab_id = None;
-            // Prefer a neighbor in the same workspace, else any remaining tab.
-            let next_id = self
-                .tabs
+            // Prefer the next neighbor in the same workspace, then the previous one.
+            let next_id = self.tabs[pos..]
                 .iter()
+                .chain(self.tabs[..pos].iter().rev())
                 .find(|t| t.workspace_id == closed_ws)
                 .or_else(|| self.tabs.first())
                 .map(|t| t.id);
@@ -252,12 +194,14 @@ impl BrowserCore {
         let ws = {
             let tab = &mut self.tabs[idx];
             if tab.state.is_hibernated() || self.engine.view_info(id).is_none() {
-                wake_tab_view(self.engine.as_mut(), tab, is_private, w, h);
+                let rules = self.tab_open_rules.as_ref();
+                wake_tab_view(self.engine.as_mut(), tab, is_private, rules, w, h);
             }
             tab.state = TabState::Active;
             tab.estimated_ram_mb = ACTIVE_TAB_RAM_MB;
             tab.last_active = Instant::now();
             tab.extra_idle_secs = 0;
+            tab.idle_ran.clear();
             tab.workspace_id
         };
 
@@ -270,13 +214,13 @@ impl BrowserCore {
     pub fn reopen_closed_tab(&mut self, script: &dyn ScriptEngine) -> Option<u64> {
         let closed = self.recently_closed.pop()?;
         let id = self.open_url_in_workspace(closed.workspace_id, closed.url, true, script);
+        self.set_js(id, closed.js_enabled);
+        self.set_tab_zoom(id, closed.zoom_percent);
         if let Some(tab) = self.tab_mut(id) {
             if !closed.title.is_empty() {
                 tab.title = closed.title;
             }
             tab.pinned = closed.pinned;
-            tab.js_enabled = closed.js_enabled;
-            tab.zoom_percent = closed.zoom_percent;
             if !closed.history.is_empty() {
                 tab.history = closed.history;
                 tab.history_index = closed.history_index.min(tab.history.len().saturating_sub(1));

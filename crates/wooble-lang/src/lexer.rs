@@ -119,6 +119,8 @@ impl TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    /// Byte offsets in the source.
+    pub range: std::ops::Range<usize>,
 }
 
 /// Tokenize a `.wbl` source string into tokens or collect all lexical diagnostics.
@@ -136,6 +138,7 @@ struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    token_start: usize,
     line: usize,
     col: usize,
     tokens: Vec<Token>,
@@ -148,6 +151,7 @@ impl<'a> Lexer<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            token_start: 0,
             line: 1,
             col: 1,
             tokens: Vec::new(),
@@ -198,13 +202,14 @@ impl<'a> Lexer<'a> {
     }
 
     fn push_token(&mut self, kind: TokenKind, span: Span) {
-        self.tokens.push(Token { kind, span });
+        self.tokens.push(Token { kind, span, range: self.token_start..self.pos });
     }
 
     fn lex_all(&mut self) {
         loop {
             self.skip_whitespace_and_comments();
             let span = self.span();
+            self.token_start = self.pos;
             let Some(b) = self.peek_byte() else {
                 self.push_token(TokenKind::Eof, span);
                 break;

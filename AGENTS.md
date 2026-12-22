@@ -1,7 +1,7 @@
 # Wooble: guide for AI agents
 
 Native Windows browser in Rust on a patched Servo, UI in egui, customised by its own language (`.wbl`).
-Repository: `HuhDept/Wooble` (private).
+Repository: `HuhDept/Wooble`.
 
 ## Build and test
 
@@ -19,10 +19,14 @@ cargo test --workspace --lib --bins --no-fail-fast
   on a fresh clone point `$sdk` at your own GStreamer 1.28.10 MSVC install.
 - Known flaky: one of the `tests::servo_*` tests in `src/main.rs` can fail with `Already initialized`
   (Servo options are process-wide and tests share a process). Run that test alone to check it.
+- `tests::servo_opens_auxiliary_views_in_the_openers_workspace` starts the private worker, so it needs a current
+  `target/debug/wooble.exe`: run `cargo build` first.
+- `.cargo/config.toml` enlarges the stack of Servo's style threads: without it debug builds overflow on github.com.
 - Doc-tests cannot run here (`rustdoc` is missing from the toolchain), hence `--lib --bins`.
 - Warnings from `vendor/` are expected.
 - `build.rs` needs `rc.exe` for release builds (Visual Studio Developer prompt).
-- Packaging: `scripts/package.ps1` (see `docs/WINDOWS.md`).
+- Packaging: `scripts/package.ps1` (see `docs/WINDOWS.md`). It swaps the GPL FFmpeg of the SDK for an LGPL build and
+  fails when a GPL library is left.
 
 ## Where things are
 
@@ -39,7 +43,7 @@ everything shares `types` (`storage` uses no other Wooble crate).
 | `crates/wooble-core` | `BrowserCore` state: tabs, workspaces, hibernation, downloads, filters |
 | `crates/wooble-engine` | `WebEngineBackend` trait + `StubEngine` (`lib.rs`), Servo backend, private worker |
 | `crates/wooble-ui` | egui shell, one file per surface |
-| `vendor/` | Patched Servo crates (see `[patch.crates-io]`); do not reformat or "tidy" |
+| `vendor/` | Patched Servo crates (see `[patch.crates-io]`; local changes to `servo-net` are listed in its `WOOBLE.md`); do not reformat or "tidy" |
 | `wooble.wbl` | Default user config |
 
 ### `wooble-core/src`
@@ -52,7 +56,8 @@ everything shares `types` (`storage` uses no other Wooble crate).
 ### `wooble-engine/src`
 
 - `servo_backend.rs`: structs and state. In `servo_backend/`: `backend` (trait impl), `lifecycle`
-  (start Servo, spawn/destroy views), `delegate` (Servo callbacks), `user_content`, `convert`.
+  (start Servo, spawn/destroy views), `delegate` (Servo callbacks), `request_gate` (request rules on
+  network threads), `user_content`, `convert`.
 - `private_ipc.rs`: private tabs run in a `--private-engine` child process. In `private_ipc/`:
   `proxy` (parent), `worker` (child), `wire` (protocol), `win_shm` (frames).
 - `*.js`: scripts injected into pages.

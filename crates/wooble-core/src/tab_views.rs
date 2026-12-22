@@ -25,6 +25,30 @@ pub(crate) fn apply_pre_load_tab_actions(
     (injections, remaining)
 }
 
+/// Give a page its `.wbl` rules when it loads without a script at hand: waking, Back and Forward.
+/// A tab moving to another site starts from that site's saved preferences; otherwise it keeps the
+/// JavaScript, zoom and User-Agent it has.
+pub(crate) fn apply_page_rules(
+    engine: &mut dyn WebEngineBackend,
+    tab: &mut Tab,
+    rules: Option<&TabOpenFilter>,
+    new_site: Option<wooble_storage::SitePrefs>,
+) {
+    let keep = new_site.is_none();
+    if let Some(prefs) = new_site {
+        tab.js_enabled = prefs.js_enabled.unwrap_or(true);
+        tab.zoom_percent = prefs.zoom_percent.unwrap_or(100);
+        tab.user_agent = None;
+        tab.renderer = RendererMode::Software;
+    }
+    let mut actions = rules.map(|rules| rules(&tab.snapshot())).unwrap_or_default();
+    actions.retain(|action| !(keep && matches!(action, Action::SetJs(_) | Action::SetZoom(_))));
+    let (early_content, _) = apply_pre_load_tab_actions(tab, actions);
+    engine.set_tab_user_agent(tab.id, tab.user_agent.clone());
+    engine.set_tab_renderer(tab.id, tab.renderer);
+    engine.set_early_page_content(tab.id, early_content);
+}
+
 pub(crate) fn create_tab_view(
     engine: &mut dyn WebEngineBackend,
     tab: &mut Tab,
@@ -46,10 +70,12 @@ pub(crate) fn wake_tab_view(
     engine: &mut dyn WebEngineBackend,
     tab: &mut Tab,
     private: bool,
+    rules: Option<&TabOpenFilter>,
     width: u32,
     height: u32,
 ) {
     let previous = tab.state;
+    apply_page_rules(engine, tab, rules, None);
     create_tab_view(engine, tab, private, width, height);
     if let TabState::Hibernated { saved_scroll_y } = previous {
         engine.restore_scroll_after_load(tab.id, saved_scroll_y);

@@ -20,11 +20,13 @@ use crate::theme::UiPalette;
 pub struct LibraryPageState {
     pub history_query: String,
     pub confirm_clear_history: bool,
+    pub confirm_clear_site_data: bool,
     pub bookmarks_query: String,
     pub selected_folder: Option<String>,
     pub editing_bookmark_url: Option<String>,
     pub edit_folder: String,
     pub edit_tags: String,
+    pub(crate) offer_filter_lists: bool,
     detected_browsers: Option<Vec<DetectedBrowserProfile>>,
     windows_registered: Option<bool>,
 }
@@ -56,6 +58,7 @@ pub(crate) enum LibraryAction {
     OpenNewTab { url: String },
     DeleteHistory(String),
     ClearHistory,
+    ClearSiteData,
     DeleteBookmark(String),
     EditBookmark { url: String, details: BookmarkDetails },
     ImportChromium { label: String, path: PathBuf },
@@ -63,6 +66,7 @@ pub(crate) enum LibraryAction {
     ImportBookmarksFile,
     ExportBookmarks(&'static str),
     RegisterDefaultBrowser,
+    DownloadFilterLists,
 }
 
 /// Render a reusable 1-click "Import from Chrome / Edge" menu button.
@@ -74,24 +78,24 @@ pub(crate) fn render_chromium_import_menu(
     actions: &mut Vec<LibraryAction>,
 ) {
     let label = if importing {
-        "Importing…"
+        "Импорт…"
     } else {
-        "Import from Chrome / Edge"
+        "Импорт из Chrome или Edge"
     };
     ui.add_enabled_ui(!importing, |ui| {
         ui.menu_button(
-            RichText::new(label).strong().color(palette.accent),
+            RichText::new(label).color(palette.muted),
             |ui| {
                 let profiles = state.detected_browsers().to_vec();
                 if profiles.is_empty() {
                     ui.label(
-                        RichText::new("No Chrome / Edge / Brave profiles auto-detected.")
+                        RichText::new("Профили Chrome, Edge и Brave не найдены.")
                             .small()
                             .color(palette.muted),
                     );
                 } else {
                     ui.label(
-                        RichText::new("DETECTED BROWSERS (BOOKMARKS + HISTORY)")
+                        RichText::new("Найденные браузеры")
                             .monospace()
                             .size(10.0)
                             .color(palette.muted),
@@ -101,12 +105,12 @@ pub(crate) fn render_chromium_import_menu(
                         let label = profile.display_label();
                         let mut contents = Vec::new();
                         if profile.has_bookmarks {
-                            contents.push("Bookmarks");
+                            contents.push("закладки");
                         }
                         if profile.has_history {
-                            contents.push("History");
+                            contents.push("история");
                         }
-                        let btn_text = format!("{label}  ({})", contents.join(" + "));
+                        let btn_text = format!("{label}  ({})", contents.join(", "));
                         if ui
                             .button(btn_text)
                             .on_hover_text(profile.path.display().to_string())
@@ -121,20 +125,48 @@ pub(crate) fn render_chromium_import_menu(
                     }
                     ui.separator();
                 }
-                if ui.button("Choose Chrome/Edge Profile Folder…").clicked() {
+                if ui.button("Выбрать папку профиля…").clicked() {
                     actions.push(LibraryAction::ImportChromiumFolder);
                     ui.close();
                 }
-                if ui.button("Import Bookmarks HTML / JSON…").clicked() {
+                if ui.button("Закладки из файла HTML или JSON…").clicked() {
                     actions.push(LibraryAction::ImportBookmarksFile);
                     ui.close();
                 }
-                if ui.small_button("Rescan Browsers").clicked() {
+                if ui.small_button("Искать снова").clicked() {
                     state.refresh_detected_browsers();
                 }
             },
         );
     });
+}
+
+/// A button for something that cannot be undone: true after the second click.
+fn confirmed_button(
+    ui: &mut Ui,
+    palette: &UiPalette,
+    enabled: bool,
+    asking: &mut bool,
+    label: &str,
+    confirm: &str,
+) -> bool {
+    if !*asking {
+        let button = egui::Button::new(RichText::new(label).color(palette.danger))
+            .fill(palette.bg_deep)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(palette.small_radius());
+        *asking = ui.add_enabled(enabled, button).clicked();
+        return false;
+    }
+    let button = egui::Button::new(RichText::new(confirm).strong().color(palette.danger))
+        .fill(palette.danger_soft)
+        .stroke(Stroke::new(1.0, palette.danger))
+        .corner_radius(palette.small_radius());
+    let confirmed = ui.add(button).clicked();
+    if confirmed || ui.button("Отмена").clicked() {
+        *asking = false;
+    }
+    confirmed
 }
 
 /// Render the native `wooble://history` page inside a viewport pane.
@@ -151,14 +183,14 @@ pub(crate) fn render_history_page(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
-                RichText::new("Browsing History")
+                RichText::new("История")
                     .size(palette.font_size + 8.0)
                     .strong()
                     .color(palette.fg),
             );
             ui.label(
                 RichText::new(format!(
-                    "wooble://history · {} shown · Zero-RAM native view (Ctrl+H)",
+                    "Показано: {}",
                     records.len()
                 ))
                 .monospace()
@@ -167,37 +199,17 @@ pub(crate) fn render_history_page(
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if state.confirm_clear_history {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Confirm Clear All")
-                                .strong()
-                                .color(palette.danger),
-                        )
-                        .fill(palette.danger_soft)
-                        .stroke(Stroke::new(1.0, palette.danger))
-                        .corner_radius(palette.small_radius()),
-                    )
-                    .clicked()
-                {
-                    actions.push(LibraryAction::ClearHistory);
-                    state.confirm_clear_history = false;
-                }
-                if ui.button("Cancel").clicked() {
-                    state.confirm_clear_history = false;
-                }
-            } else if ui
-                .add_enabled(
-                    !records.is_empty(),
-                    egui::Button::new(RichText::new("Clear History").color(palette.danger))
-                        .fill(palette.bg_deep)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(palette.small_radius()),
-                )
-                .clicked()
-            {
-                state.confirm_clear_history = true;
+            if confirmed_button(
+                ui, palette, !records.is_empty(), &mut state.confirm_clear_history,
+                "Очистить историю", "Точно удалить всю историю",
+            ) {
+                actions.push(LibraryAction::ClearHistory);
+            }
+            if confirmed_button(
+                ui, palette, true, &mut state.confirm_clear_site_data,
+                "Удалить данные сайтов", "Удалить cookies и выйти из всех аккаунтов",
+            ) {
+                actions.push(LibraryAction::ClearSiteData);
             }
 
             render_chromium_import_menu(ui, state, importing, palette, actions);
@@ -218,9 +230,9 @@ pub(crate) fn render_history_page(
                     Vec2::new((ui.available_width() - 60.0).max(160.0), 20.0),
                     TextEdit::singleline(&mut state.history_query)
                         .frame(Frame::NONE)
-                        .hint_text("Search history by page title or URL (SQLite FTS5)…"),
+                        .hint_text("Поиск по названию или адресу"),
                 );
-                if !state.history_query.is_empty() && ui.small_button("Clear").clicked() {
+                if !state.history_query.is_empty() && ui.small_button("Сбросить").clicked() {
                     state.history_query.clear();
                 }
                 if pending {
@@ -240,9 +252,9 @@ pub(crate) fn render_history_page(
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(if state.history_query.trim().is_empty() {
-                        "No browsing history yet. Visit pages or import your history from Chrome / Edge above."
+                        "История пуста. Её можно импортировать из Chrome или Edge кнопкой выше."
                     } else {
-                        "No history entries matched your search query."
+                        "Ничего не найдено."
                     })
                     .color(palette.muted),
                 );
@@ -293,14 +305,14 @@ pub(crate) fn render_history_page(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .small_button("x")
-                            .on_hover_text("Remove from history")
+                            .on_hover_text("Удалить из истории")
                             .clicked()
                         {
                             actions.push(LibraryAction::DeleteHistory(entry.url.clone()));
                         }
                         if ui
-                            .small_button("New Tab")
-                            .on_hover_text("Open in a new tab")
+                            .small_button("В новой вкладке")
+                            .on_hover_text("Открыть в новой вкладке")
                             .clicked()
                         {
                             actions.push(LibraryAction::OpenNewTab {
@@ -343,14 +355,14 @@ pub(crate) fn render_bookmarks_page(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
-                RichText::new("Bookmarks Manager")
+                RichText::new("Закладки")
                     .size(palette.font_size + 8.0)
                     .strong()
                     .color(palette.fg),
             );
             ui.label(
                 RichText::new(format!(
-                    "wooble://bookmarks · {} bookmarks · Zero-RAM native view (Ctrl+Shift+O)",
+                    "Всего: {}",
                     records.len()
                 ))
                 .monospace()
@@ -359,12 +371,12 @@ pub(crate) fn render_bookmarks_page(
             );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.menu_button("Export", |ui| {
-                if ui.button("Export as Netscape HTML…").clicked() {
+            ui.menu_button("Экспорт", |ui| {
+                if ui.button("В HTML…").clicked() {
                     actions.push(LibraryAction::ExportBookmarks("html"));
                     ui.close();
                 }
-                if ui.button("Export as JSON…").clicked() {
+                if ui.button("В JSON…").clicked() {
                     actions.push(LibraryAction::ExportBookmarks("json"));
                     ui.close();
                 }
@@ -387,9 +399,9 @@ pub(crate) fn render_bookmarks_page(
                     Vec2::new((ui.available_width() - 60.0).max(160.0), 20.0),
                     TextEdit::singleline(&mut state.bookmarks_query)
                         .frame(Frame::NONE)
-                        .hint_text("Search bookmarks by title, URL, folder, or tags…"),
+                        .hint_text("Поиск по названию, адресу, папке или меткам"),
                 );
-                if !state.bookmarks_query.is_empty() && ui.small_button("Clear").clicked() {
+                if !state.bookmarks_query.is_empty() && ui.small_button("Сбросить").clicked() {
                     state.bookmarks_query.clear();
                 }
                 if pending {
@@ -409,7 +421,7 @@ pub(crate) fn render_bookmarks_page(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
             let all_selected = state.selected_folder.is_none();
-            if folder_chip(ui, &format!("All ({})", records.len()), all_selected, palette).clicked()
+            if folder_chip(ui, &format!("Все ({})", records.len()), all_selected, palette).clicked()
             {
                 state.selected_folder = None;
             }
@@ -445,7 +457,7 @@ pub(crate) fn render_bookmarks_page(
             .show(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "No bookmarks found. Star any page (☆) in the address bar or import from Chrome / Edge above.",
+                        "Закладок нет. Добавьте страницу звездой в адресной строке или импортируйте из Chrome или Edge.",
                     )
                     .color(palette.muted),
                 );
@@ -525,12 +537,12 @@ pub(crate) fn render_bookmarks_page(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .small_button("x")
-                            .on_hover_text("Delete bookmark")
+                            .on_hover_text("Удалить закладку")
                             .clicked()
                         {
                             actions.push(LibraryAction::DeleteBookmark(item.url.clone()));
                         }
-                        if ui.small_button("Edit").clicked() {
+                        if ui.small_button("Изменить").clicked() {
                             if is_editing {
                                 state.editing_bookmark_url = None;
                             } else {
@@ -539,7 +551,7 @@ pub(crate) fn render_bookmarks_page(
                                 state.edit_tags = item.tags.clone();
                             }
                         }
-                        if ui.small_button("New Tab").clicked() {
+                        if ui.small_button("В новой вкладке").clicked() {
                             actions.push(LibraryAction::OpenNewTab {
                                 url: item.url.clone(),
                             });
@@ -552,13 +564,13 @@ pub(crate) fn render_bookmarks_page(
                     ui.separator();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Folder:").small().color(palette.muted));
+                        ui.label(RichText::new("Папка:").small().color(palette.muted));
                         ui.add(
                             TextEdit::singleline(&mut state.edit_folder).desired_width(170.0),
                         );
-                        ui.label(RichText::new("Tags:").small().color(palette.muted));
+                        ui.label(RichText::new("Метки:").small().color(palette.muted));
                         ui.add(TextEdit::singleline(&mut state.edit_tags).desired_width(160.0));
-                        if ui.small_button("Save").clicked() {
+                        if ui.small_button("Сохранить").clicked() {
                             actions.push(LibraryAction::EditBookmark {
                                 url: item.url.clone(),
                                 details: BookmarkDetails {
@@ -568,7 +580,7 @@ pub(crate) fn render_bookmarks_page(
                             });
                             state.editing_bookmark_url = None;
                         }
-                        if ui.small_button("Cancel").clicked() {
+                        if ui.small_button("Отмена").clicked() {
                             state.editing_bookmark_url = None;
                         }
                     });
@@ -593,6 +605,7 @@ pub(crate) fn apply_library_actions(
             }
             LibraryAction::DeleteHistory(url) => core.delete_history_entry(&url),
             LibraryAction::ClearHistory => core.clear_all_history(),
+            LibraryAction::ClearSiteData => core.clear_site_data(),
             LibraryAction::DeleteBookmark(url) => core.delete_bookmark_entry(&url),
             LibraryAction::EditBookmark { url, details } => {
                 core.edit_bookmark_entry(&url, details);
@@ -602,7 +615,7 @@ pub(crate) fn apply_library_actions(
             }
             LibraryAction::ImportChromiumFolder => {
                 if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Select Chrome / Edge / Brave User Profile Folder (containing Bookmarks / History)")
+                    .set_title("Папка профиля Chrome, Edge или Brave (с файлами Bookmarks и History)")
                     .pick_folder()
                 {
                     let label = dir
@@ -615,7 +628,7 @@ pub(crate) fn apply_library_actions(
             }
             LibraryAction::ImportBookmarksFile => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Bookmark files", &["html", "htm", "json"])
+                    .add_filter("Файлы закладок", &["html", "htm", "json"])
                     .pick_file()
                 {
                     core.transfer_bookmarks(path, true);
@@ -623,7 +636,7 @@ pub(crate) fn apply_library_actions(
             }
             LibraryAction::ExportBookmarks(extension) => {
                 if let Some(mut path) = rfd::FileDialog::new()
-                    .add_filter("Bookmark file", &[extension])
+                    .add_filter("Файл закладок", &[extension])
                     .set_file_name(format!("bookmarks.{extension}"))
                     .save_file()
                 {
@@ -633,6 +646,7 @@ pub(crate) fn apply_library_actions(
                     core.transfer_bookmarks(path, false);
                 }
             }
+            LibraryAction::DownloadFilterLists => core.start_filter_update(),
             LibraryAction::RegisterDefaultBrowser => {
                 core.register_as_default_browser();
                 state.mark_windows_registered();
@@ -694,17 +708,17 @@ fn unix_now_secs() -> i64 {
 
 fn format_visit_time(timestamp: i64, now: i64) -> String {
     if timestamp <= 0 {
-        return "Earlier".to_string();
+        return "Раньше".to_string();
     }
     let delta = now.saturating_sub(timestamp);
     if delta < 60 {
-        return "Just now".to_string();
+        return "Только что".to_string();
     }
     if delta < 3600 {
-        return format!("{}m ago", delta / 60);
+        return format!("{} мин назад", delta / 60);
     }
     if delta < 86_400 {
-        return format!("{}h ago", delta / 3600);
+        return format!("{} ч назад", delta / 3600);
     }
     let (year, month, day) = civil_from_days(timestamp.div_euclid(86_400));
     format!("{year:04}-{month:02}-{day:02}")
@@ -732,9 +746,9 @@ mod tests {
     #[test]
     fn formats_relative_and_calendar_timestamps() {
         let now = 1_767_225_600; // 2026-01-01 00:00:00 UTC
-        assert_eq!(format_visit_time(now - 10, now), "Just now");
-        assert_eq!(format_visit_time(now - 300, now), "5m ago");
-        assert_eq!(format_visit_time(now - 7200, now), "2h ago");
+        assert_eq!(format_visit_time(now - 10, now), "Только что");
+        assert_eq!(format_visit_time(now - 300, now), "5 мин назад");
+        assert_eq!(format_visit_time(now - 7200, now), "2 ч назад");
         assert_eq!(format_visit_time(1_767_225_600 - 86_400, now), "2025-12-31");
         assert_eq!(civil_from_days(0), (1970, 1, 1));
     }

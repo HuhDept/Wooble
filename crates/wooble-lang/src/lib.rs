@@ -3,6 +3,7 @@
 
 pub mod ast;
 pub mod compiler;
+pub mod edit;
 pub mod lexer;
 mod modules;
 pub mod parser;
@@ -10,7 +11,7 @@ pub mod trackers;
 pub mod vm;
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use wooble_types::{
     Action, CosmeticFilter, KeyBinding, LangDiagnostic, MemoryPolicy, RequestFilter, RequestInfo,
     RuleDecision, ScriptEngine, StatusBarConfig, TabOpenFilter, TabSnapshot, ThemeConfig,
@@ -43,7 +44,7 @@ memory {
     suspend_media_in_bg: true
 }
 
-on request where host.is_tracker() or host.matches("ads.*") or host.matches("*.doubleclick.net") {
+on request where host.is_tracker() {
     block()
 }
 
@@ -89,8 +90,8 @@ pub struct BlocklistStats {
 pub struct WoobleRuntime {
     source: String,
     config_path: Option<PathBuf>,
-    domains: Rc<modules::DomainRules>,
-    managed_domains: Rc<modules::DomainRules>,
+    domains: Arc<modules::DomainRules>,
+    managed_domains: Arc<modules::DomainRules>,
     theme: ThemeConfig,
     memory: MemoryPolicy,
     status_bar: StatusBarConfig,
@@ -120,8 +121,8 @@ impl WoobleRuntime {
         Ok(Self {
             source: source.to_string(),
             config_path: path.map(Path::to_path_buf),
-            domains: Rc::new(domains),
-            managed_domains: Rc::new(modules::DomainRules::default()),
+            domains: Arc::new(domains),
+            managed_domains: Arc::new(modules::DomainRules::default()),
             theme: compiled.theme,
             memory: compiled.memory,
             status_bar: compiled.status_bar,
@@ -156,7 +157,7 @@ impl Default for WoobleRuntime {
 
 impl ScriptEngine for WoobleRuntime {
     fn reload(&mut self, source: &str) -> Result<(), Vec<LangDiagnostic>> {
-        let managed = Rc::clone(&self.managed_domains);
+        let managed = Arc::clone(&self.managed_domains);
         let mut next = Self::compile_source(source, self.config_path.as_deref())?;
         next.managed_domains = managed;
         *self = next;
@@ -225,7 +226,8 @@ impl ScriptEngine for WoobleRuntime {
         }
 
         let final_decision = decision.unwrap_or_else(|| {
-            if self.domains.blocks(&req.host) || self.managed_domains.blocks(&req.host) {
+            if self.domains.blocks(&req.host, req.is_third_party)
+                || self.managed_domains.blocks(&req.host, req.is_third_party) {
                 RuleDecision::Block
             } else {
                 RuleDecision::Allow
@@ -254,9 +256,9 @@ impl ScriptEngine for WoobleRuntime {
 
     fn snapshot_request_filter(&self) -> Option<RequestFilter> {
         let hooks = self.request_hooks.clone();
-        let domains = Rc::clone(&self.domains);
-        let managed = Rc::clone(&self.managed_domains);
-        Some(std::rc::Rc::new(move |req: &RequestInfo| {
+        let domains = Arc::clone(&self.domains);
+        let managed = Arc::clone(&self.managed_domains);
+        Some(Arc::new(move |req: &RequestInfo| {
             let ctx = EvalContext::Request(req);
             for hook in &hooks {
                 for action in vm::execute(&hook.chunk, &ctx).into_actions() {
@@ -273,7 +275,8 @@ impl ScriptEngine for WoobleRuntime {
                     }
                 }
             }
-            if domains.blocks(&req.host) || managed.blocks(&req.host) {
+            if domains.blocks(&req.host, req.is_third_party)
+                || managed.blocks(&req.host, req.is_third_party) {
                 RuleDecision::Block
             } else {
                 RuleDecision::Allow
@@ -294,8 +297,8 @@ impl ScriptEngine for WoobleRuntime {
     }
 
     fn snapshot_cosmetic_filter(&self) -> Option<CosmeticFilter> {
-        let domains = Rc::clone(&self.domains);
-        let managed = Rc::clone(&self.managed_domains);
+        let domains = Arc::clone(&self.domains);
+        let managed = Arc::clone(&self.managed_domains);
         let has_request_blocking = !self.request_hooks.is_empty()
             || domains.blocked_count() > 0
             || managed.blocked_count() > 0;
@@ -314,7 +317,7 @@ impl ScriptEngine for WoobleRuntime {
     fn load_managed_blocklists(&mut self, paths: &[PathBuf]) -> (usize, usize) {
         let loaded = modules::load_managed_files(paths);
         let counts = (loaded.blocked_count(), loaded.cosmetic_count());
-        self.managed_domains = Rc::new(loaded);
+        self.managed_domains = Arc::new(loaded);
         counts
     }
 
@@ -397,6 +400,8 @@ mod tests {
             concat!(
                 "! Title: Mini EasyList\n",
                 "||ad.blocked.example^\n",
+                "||widget.example^$third-party\n",
+                "||popup-only.example^$popup\n",
                 "##.global-ad-banner\n",
                 "##div:has-text(unsafe-procedural)\n",
                 "news.example.org##.sponsored-card\n",
@@ -407,7 +412,7 @@ mod tests {
 
         let mut rt = WoobleRuntime::default_runtime();
         let (domains, cosmetic) = rt.load_managed_blocklists(&[list.clone()]);
-        assert_eq!(domains, 1);
+        assert_eq!(domains, 2);
         assert_eq!(cosmetic, 3);
         assert_eq!(
             rt.eval_request(&sample_req("sub.ad.blocked.example", "/a.js", "script", true)).0,
@@ -423,11 +428,20 @@ mod tests {
         let safe_css = cosmetic_fn("safe.example.org").unwrap();
         assert!(!safe_css.contains(".global-ad-banner"));
 
-        // Reloading user script preserves managed blocklists AND warm .wooble-cache v3 works.
+        // Reloading user script preserves managed blocklists AND warm .wooble-cache works.
         rt.reload(DEFAULT_SCRIPT).unwrap();
-        assert_eq!(rt.blocklist_counts(), (1, 3));
+        assert_eq!(rt.blocklist_counts(), (2, 3));
         let mut rt2 = WoobleRuntime::default_runtime();
-        assert_eq!(rt2.load_managed_blocklists(&[list]), (1, 3));
+        assert_eq!(rt2.load_managed_blocklists(&[list]), (2, 3));
+        // Same verdicts from freshly parsed rules and from the disk cache.
+        for runtime in [&rt, &rt2] {
+            let verdict = |host, third_party| {
+                runtime.eval_request(&sample_req(host, "/", "script", third_party)).0
+            };
+            assert_eq!(verdict("cdn.widget.example", true), RuleDecision::Block);
+            assert_eq!(verdict("widget.example", false), RuleDecision::Allow);
+            assert_eq!(verdict("popup-only.example", true), RuleDecision::Allow);
+        }
     }
 
     fn sample_req(host: &str, path: &str, resource_type: &str, third_party: bool) -> RequestInfo {
@@ -1008,6 +1022,17 @@ on tab.open where not host == "trusted.dev" and !tab.pinned {
         let (dec, actions) = rt.eval_request(&req);
         assert_eq!(dec, RuleDecision::Block);
         assert_eq!(actions, vec![Action::BlockRequest]);
+    }
+
+    #[test]
+    fn pages_named_like_trackers_open_when_the_user_goes_there() {
+        let rt = WoobleRuntime::default_runtime();
+        for host in ["ads.google.com", "analytics.google.com", "hotjar.com"] {
+            let decision = |kind| rt.eval_request(&sample_req(host, "/", kind, true)).0;
+            assert_eq!(decision("document"), RuleDecision::Allow, "{host}");
+            assert_eq!(decision("script"), RuleDecision::Block, "{host}");
+            assert_eq!(decision("iframe"), RuleDecision::Block, "{host}");
+        }
     }
 
     #[test]

@@ -1,21 +1,49 @@
 # Wooble
 
-Нативный браузер для Windows на Rust и Servo с собственным языком настройки `.wbl`. Приватный репозиторий команды HuhDept.
+[Русская версия](README.ru.md)
 
-## Получить и собрать
+A lightweight native Windows browser written in Rust. Pages are rendered by a patched [Servo](https://servo.org), the interface is [egui](https://github.com/emilk/egui), and everything is customised with one small language, `.wbl`, instead of extensions.
 
-```powershell
-git clone https://github.com/HuhDept/Wooble.git
-```
+![Wooble start page](docs/screenshot.png)
 
-Нужны Rust (MSVC), Visual Studio Build Tools, LLVM, Ninja, Python и SDK GStreamer 1.28.10. Подробности: [docs/WINDOWS.md](docs/WINDOWS.md).
+> [!WARNING]
+> Wooble is experimental. Servo runs in one process **without a sandbox**, so a hole in the engine exposes your whole Windows account. Do not use it for banking or other important accounts. Some sites do not work yet.
+
+## Features
+
+- Background tabs go to sleep and give their memory back; a RAM budget is set in the config.
+- Tracker and ad blocking: a built-in list, plus EasyList, EasyPrivacy and Peter Lowe's list on demand.
+- Private tabs in a separate process with a temporary profile.
+- Workspaces, split view, command palette (`Ctrl+K`), reader mode (`Alt+R`), full-text history search.
+- Import of bookmarks and history from Chrome, Edge, Brave and other Chromium browsers.
+- Themes, shortcuts, request rules and per-site CSS and JS in a [`wooble.wbl`](docs/WOOBLE-LANG.md) file that reloads on save.
+
+The interface is in Russian. Measurements against Chrome are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Limitations
+
+- Windows 10 and 11, x64 only.
+- No sandbox, extensions, password manager, sync or automatic updates.
+- The builds are not signed, so SmartScreen may warn about them.
+
+## Install
+
+Download the archive from [Releases](https://github.com/HuhDept/Wooble/releases), unpack all of it and run `wooble.exe`. The profile is kept in `%LOCALAPPDATA%\Wooble`; with `--portable` it stays next to the program.
+
+## Build
+
+You need Rust 1.99 or newer (MSVC), Visual Studio Build Tools, LLVM, Ninja, Python 3.11 or newer and the GStreamer 1.28.10 SDK. Details: [docs/WINDOWS.md](docs/WINDOWS.md) (in Russian). From a Visual Studio developer shell:
 
 ```powershell
 .\scripts\package.ps1
 ```
 
-Команда выполняется из Visual Studio Developer Command Prompt и создаёт `dist/Wooble-v0.1.0-win64.zip`. Первая сборка долгая: Servo компилируется с нуля.
+This creates `dist/Wooble-v0.1.0-win64.zip`. The first build takes long, because it compiles Servo.
 
-## Разработка
+## Contributing
 
-Карта кода, команды тестов и известные проблемы: [AGENTS.md](AGENTS.md). Язык настройки: [docs/WOOBLE-LANG.md](docs/WOOBLE-LANG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MPL-2.0](LICENSE). The bundled media libraries have their own licenses, see [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md).

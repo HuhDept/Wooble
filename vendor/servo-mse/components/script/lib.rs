@@ -63,3 +63,63 @@ pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_
 pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
 pub use crate::engine::handle::JSEngineSetup;
 pub use crate::engine::init::init;
+
+/// WebViews whose embedder turned page scripts off.
+// shortcut: process-wide, works only while Servo runs single-process (Wooble's setup). Send this
+// through the constellation if `multiprocess` is ever enabled.
+static SCRIPTING_DISABLED: std::sync::RwLock<Vec<servo_base::id::WebViewId>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Allow or forbid scripts written by the pages of a WebView: elements, inline event handlers and
+/// `javascript:` URLs. Embedder user scripts and `evaluate_javascript` are not affected.
+pub fn set_scripting_enabled(webview_id: servo_base::id::WebViewId, enabled: bool) {
+    let mut disabled = SCRIPTING_DISABLED.write().unwrap();
+    disabled.retain(|id| *id != webview_id);
+    if !enabled {
+        disabled.push(webview_id);
+    }
+}
+
+pub(crate) fn embedder_allows_scripting(webview_id: servo_base::id::WebViewId) -> bool {
+    !SCRIPTING_DISABLED.read().unwrap().contains(&webview_id)
+}
+
+/// JavaScript contexts of the script threads. The flag lives as long as its thread.
+static SCRIPT_CONTEXTS: std::sync::Mutex<
+    Vec<(std::sync::Weak<std::sync::atomic::AtomicBool>, js::rust::ThreadSafeJSContext)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// Closed WebViews whose scripts must not go on.
+static STOPPED_WEBVIEWS: std::sync::RwLock<Vec<servo_base::id::WebViewId>> =
+    std::sync::RwLock::new(Vec::new());
+
+pub(crate) fn register_script_context(
+    alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    context: js::rust::ThreadSafeJSContext,
+) {
+    let mut contexts = SCRIPT_CONTEXTS.lock().unwrap();
+    contexts.retain(|(alive, _)| alive.strong_count() > 0);
+    contexts.push((std::sync::Arc::downgrade(alive), context));
+}
+
+/// Stop the scripts of a closed WebView that never return, such as `while (true) alert()`: their
+/// thread cannot get to the message that closes the page. The delay leaves time for `pagehide`.
+pub fn stop_scripts_of_closed(webview_id: servo_base::id::WebViewId) {
+    let stop = move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        STOPPED_WEBVIEWS.write().unwrap().push(webview_id);
+        // The next task of the page may hang as well.
+        for _ in 0..5 {
+            for (_, context) in &*SCRIPT_CONTEXTS.lock().unwrap() {
+                context.request_interrupt_callback();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        STOPPED_WEBVIEWS.write().unwrap().retain(|id| *id != webview_id);
+    };
+    let _ = std::thread::Builder::new().name("StopScripts".into()).spawn(stop);
+}
+
+pub(crate) fn must_stop_scripts(webview_id: servo_base::id::WebViewId) -> bool {
+    STOPPED_WEBVIEWS.read().unwrap().contains(&webview_id)
+}

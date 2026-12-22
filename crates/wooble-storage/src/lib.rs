@@ -178,6 +178,7 @@ impl Storage {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -2000;
+             PRAGMA secure_delete = ON;
              PRAGMA foreign_keys = ON;",
         )?;
         migrate(&mut db)?;
@@ -582,7 +583,13 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
                 }
             }
             Ok(Command::ClearHistory) => {
-                if let Err(error) = db.execute("DELETE FROM history", []) {
+                // VACUUM and the checkpoint remove the old copies of the rows from the files.
+                if let Err(error) = db.execute_batch(
+                    "DELETE FROM history;
+                     INSERT INTO history_fts(history_fts) VALUES('delete-all');
+                     VACUUM;
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                ) {
                     eprintln!("Wooble could not clear history: {error}");
                 }
             }
@@ -776,28 +783,34 @@ fn search_history(db: &Connection, query: &str) -> rusqlite::Result<Vec<HistoryE
             })?
             .collect();
     }
-    let terms = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .take(8)
-        .map(|term| format!("\"{term}\"*"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let terms = fts_terms(query);
     if terms.is_empty() {
-        return Ok(Vec::new());
+        let page = |url, title, bookmarked| HistoryEntry { url, title, bookmarked };
+        let bookmarks = list_bookmark_records(db, query)?.into_iter().map(|b| page(b.url, b.title, true));
+        let history = list_history_records(db, query, 12)?.into_iter().map(|h| page(h.url, h.title, false));
+        let mut found: Vec<HistoryEntry> = Vec::new();
+        for entry in bookmarks.chain(history) {
+            if found.len() < 12 && !found.iter().any(|known| known.url == entry.url) {
+                found.push(entry);
+            }
+        }
+        return Ok(found);
     }
     db.prepare_cached(
         "WITH matching_bookmarks AS (
              SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH ?1 ORDER BY rowid DESC LIMIT 64
          ), matching_history AS (
-             SELECT rowid FROM history_fts WHERE history_fts MATCH ?1 ORDER BY rowid DESC LIMIT 128
+             SELECT h.id, h.url, h.title,
+                 h.visit_count * 1.0 / (1 + (unixepoch() - h.last_visited) / 86400.0) AS score
+             FROM history_fts f JOIN history h ON h.id = f.rowid
+             WHERE history_fts MATCH ?1 ORDER BY score DESC LIMIT 128
          )
          SELECT url, title, bookmarked FROM (
          SELECT b.url AS url, b.title AS title, 1 AS bookmarked, 0.0 AS score, b.id AS tie
          FROM matching_bookmarks m JOIN bookmarks b ON b.id = m.rowid
          UNION ALL
-         SELECT h.url, h.title, 0, h.visit_count * 1.0 / (1 + (unixepoch() - h.last_visited) / 86400.0), h.id
-         FROM matching_history m JOIN history h ON h.id = m.rowid
+         SELECT h.url, h.title, 0, h.score, h.id
+         FROM matching_history h
          WHERE NOT EXISTS (SELECT 1 FROM bookmarks WHERE url = h.url)
          )
          ORDER BY bookmarked DESC, score DESC, tie DESC
@@ -973,6 +986,32 @@ mod tests {
                 .unwrap()
                 .contains("Dev & Research")
         );
+    }
+
+    #[test]
+    fn suggestions_prefer_frequent_pages_and_cleared_history_leaves_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("profile.sqlite3");
+        let (storage, _) = Storage::open(&database).unwrap();
+        for _ in 0..50 {
+            storage.record_visit("https://popular.test/".into(), "Rust forum".into());
+        }
+        for i in 0..200 {
+            storage.record_visit(format!("https://once.test/{i}"), "Rust page".into());
+        }
+        let found = storage.search_history("rust".into()).recv().unwrap();
+        assert_eq!(found[0].url, "https://popular.test/");
+        assert!(storage.search_history("---".into()).recv().unwrap().is_empty());
+        assert_eq!(storage.search_history("://".into()).recv().unwrap().len(), 12);
+
+        storage.clear_history();
+        assert!(storage.search_history("rust".into()).recv().unwrap().is_empty());
+        for suffix in ["", "-wal"] {
+            let bytes = std::fs::read(format!("{}{suffix}", database.display())).unwrap_or_default();
+            assert!(!bytes.windows(12).any(|part| part == b"popular.test"), "left in {suffix:?}");
+        }
+        storage.record_visit("https://popular.test/".into(), "Rust forum".into());
+        assert_eq!(storage.search_history("rust".into()).recv().unwrap().len(), 1);
     }
 
     #[test]

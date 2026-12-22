@@ -42,7 +42,7 @@ fn verify_clipboard_selection_and_cyrillic_ime(engine: &mut ServoEngine) {
             .delegate(engine.delegate.clone())
             .clipboard_delegate(clipboard.clone())
             .build(),
-        reader: FrameReader::new(old.rendering_context.clone()),
+        reader: FrameReader::new(old.rendering_context.clone(), false),
         rendering_context: old.rendering_context.clone(),
         renderer_mode: old.renderer_mode,
         frame: None,
@@ -201,6 +201,9 @@ fn servo_renders_debounces_resize_and_handles_web_field_input() {
     verify_hidden_tab_skips_read_to_image(&mut engine);
     verify_hybrid_gpu_renderer_renders_or_falls_back(&mut engine);
     verify_inline_svg_takes_css_colors(&mut engine);
+    verify_js_toggle_stops_inline_scripts(&mut engine);
+    #[cfg(windows)]
+    verify_window_draws_the_page_texture(&mut engine);
 }
 
 fn verify_inline_svg_takes_css_colors(engine: &mut ServoEngine) {
@@ -276,4 +279,86 @@ fn verify_hidden_tab_skips_read_to_image(engine: &mut ServoEngine) {
 
     engine.destroy_view(10);
     engine.destroy_view(11);
+}
+
+fn verify_js_toggle_stops_inline_scripts(engine: &mut ServoEngine) {
+    // The page paints red when any of its own scripts run, green through <noscript> otherwise.
+    const PAGE: &str = concat!(
+        "data:text/html,<body style='margin:0;background:white'>",
+        "<script>document.body.style.background='red'</script>",
+        "<noscript><style>body{background:lime !important}</style></noscript>",
+        "<img src='data:,' onerror=\"document.body.style.background='red'\">",
+    );
+    fn color(engine: &ServoEngine) -> Option<[u8; 3]> {
+        engine.frame_buffer(40).map(|fb| {
+            let center = (fb.height / 2 * fb.width + fb.width / 2) as usize * 4;
+            [fb.rgba[center], fb.rgba[center + 1], fb.rgba[center + 2]]
+        })
+    }
+    engine.set_visible_views(&[40]);
+    engine.create_view(40, PAGE, 200, 100, false);
+    spin_until(engine, |engine| color(engine) == Some([0, 255, 0]));
+    engine.set_js_enabled(40, true);
+    engine.reload(40);
+    spin_until(engine, |engine| color(engine) == Some([255, 0, 0]));
+    engine.set_js_enabled(40, false);
+    engine.reload(40);
+    spin_until(engine, |engine| color(engine) == Some([0, 255, 0]));
+    engine.destroy_view(40);
+}
+
+#[cfg(windows)]
+fn verify_window_draws_the_page_texture(engine: &mut ServoEngine) {
+    use glow::HasContext;
+
+    // Any context can stand in for the browser window.
+    let window =
+        HardwareRenderingContext::new(PhysicalSize::new(64, 64), RendererMode::Software).unwrap();
+    window.make_current().unwrap();
+    crate::capture_host_gl_context();
+
+    let page = "data:text/html,<body style='margin:0;background:blue'><div style='height:50px;background:red'>";
+    engine.set_visible_views(&[50]);
+    engine.create_view(50, page, 200, 100, true);
+    let gl = window.glow_gl_api();
+    let mut pixels = vec![0u8; 200 * 100 * 4];
+    spin_until(engine, |engine| {
+        let Some(frame) = engine.frame_buffer(50) else { return false };
+        assert!(frame.rgba.is_empty(), "the frame went through RAM");
+        let texture = glow::NativeTexture(frame.texture.expect("shared texture"));
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.get_tex_image(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+        }
+        // Top-down: the first row is the top of the page.
+        pixels[..3] == [255, 0, 0] && pixels[99 * 200 * 4..][..3] == [0, 0, 255]
+    });
+
+    engine.set_visible_views(&[]);
+    assert!(engine.frame_buffer(50).is_none());
+    let (width, height, rgba) = engine.cached_hidden_preview(50).expect("preview of a hidden tab");
+    assert_eq!((width, height), (160, 80));
+    assert_eq!(rgba[..3], [255, 0, 0]);
+    assert_eq!(rgba[rgba.len() - 4..][..3], [0, 0, 255]);
+
+    engine.set_visible_views(&[50]);
+    spin_until(engine, |engine| engine.frame_buffer(50).is_some());
+    let texture = glow::NativeTexture(engine.frame_buffer(50).unwrap().texture.unwrap());
+    engine.destroy_view(50);
+    // The stand-in window does not keep its DC, so it cannot be restored like a real one.
+    window.make_current().unwrap();
+    crate::capture_host_gl_context();
+    assert!(unsafe { gl.is_texture(texture) }, "the window may still draw it in this frame");
+    engine.tick();
+    window.make_current().unwrap();
+    assert!(!unsafe { gl.is_texture(texture) }, "the closed tab's texture leaked");
+    assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+    drop(window);
+    crate::capture_host_gl_context();
 }

@@ -142,7 +142,7 @@ struct PlayerInner {
     source: Option<PlayerSource>,
     #[cfg(feature = "mse")]
     #[ignore_malloc_size_of = "External Type"]
-    media_source: Option<gstreamer_mse::MediaSource>,
+    media_source: Option<crate::mse::GStreamerMediaSource>,
     #[ignore_malloc_size_of = "External Type"]
     video_sink: gstreamer_app::AppSink,
     input_size: u64,
@@ -202,7 +202,7 @@ impl PlayerInner {
     }
 
     pub fn set_playback_rate(&mut self, playback_rate: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
 
@@ -243,10 +243,6 @@ impl PlayerInner {
         self.can_resume.set(false);
         self.last_metadata = None;
         self.source = None;
-        #[cfg(feature = "mse")]
-        {
-            self.media_source = None;
-        }
         Ok(())
     }
 
@@ -286,7 +282,7 @@ impl PlayerInner {
     }
 
     pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
         if let Some(ref metadata) = self.last_metadata &&
@@ -337,7 +333,7 @@ impl PlayerInner {
     pub fn buffered(&self) -> Vec<Range<f64>> {
         #[cfg(feature = "mse")]
         if let Some(source) = &self.media_source {
-            return crate::mse::media_source_ranges(source);
+            return source.buffered();
         }
         let mut buffered_ranges = vec![];
 
@@ -447,7 +443,7 @@ impl PlayerInner {
             return Err(PlayerError::SetStreamFailed);
         };
         source.attach(src);
-        self.media_source = Some(source.source());
+        self.media_source = Some(source.clone());
         Ok(())
     }
 }
@@ -1232,6 +1228,11 @@ impl Drop for GStreamerPlayer {
             // SAFETY: nobody uses the player after this moment. Handlers keep weak refs.
             unsafe {
                 player.run_dispose();
+            }
+            // The pipeline is gone, so nothing reads from the media source any more.
+            #[cfg(feature = "mse")]
+            if let Some(source) = inner.lock().unwrap().media_source.take() {
+                source.detach();
             }
             // Let's ensure the safety we claim above.
             let unique = Arc::try_unwrap(inner).is_ok();

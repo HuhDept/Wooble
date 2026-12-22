@@ -22,7 +22,9 @@ pub fn normalize_url_input(raw: &str) -> String {
         || authority == "[::1]"
         || authority.starts_with("[::1]:")
         || authority.split(':').next().is_some_and(|host| {
-            host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+            // Routers and other home network devices rarely answer over HTTPS.
+            host.parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_link_local())
         });
     let looks_like_host = !input.contains(char::is_whitespace)
         && (authority.contains('.') || local);
@@ -58,19 +60,19 @@ pub(crate) fn percent_encode_query(input: &str) -> String {
 /// Derive a crisp human-readable tab title from a URL.
 pub fn derive_title(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("wooble://blocked/") {
-        return format!("Blocked · {rest}");
+        return format!("Заблокировано: {rest}");
     }
     if matches!(url, "wooble://start" | "https://wooble.dev/start") {
-        return "Wooble Start".to_string();
+        return "Новая вкладка".to_string();
     }
     if matches!(url, "wooble://newtab" | "https://wooble.dev/newtab") {
-        return "New Tab".to_string();
+        return "Новая вкладка".to_string();
     }
     if url == "wooble://history" {
-        return "History".to_string();
+        return "История".to_string();
     }
     if url == "wooble://bookmarks" {
-        return "Bookmarks".to_string();
+        return "Закладки".to_string();
     }
     let host = extract_host(url);
     if host.is_empty() {
@@ -80,10 +82,10 @@ pub fn derive_title(url: &str) -> String {
     let clean_path = path.trim_matches('/');
     if clean_path.is_empty() {
         host
-    } else if clean_path.len() <= 24 {
+    } else if clean_path.chars().count() <= 24 {
         format!("{host}/{clean_path}")
     } else {
-        format!("{host}/{}…", &clean_path[..23])
+        format!("{host}/{}…", clean_path.chars().take(23).collect::<String>())
     }
 }
 
@@ -121,8 +123,19 @@ mod address_normalization_tests {
         assert_eq!(normalize_url_input("localhost:8080/a"), "http://localhost:8080/a");
         assert_eq!(normalize_url_input("[::1]:8080/a"), "http://[::1]:8080/a");
         assert_eq!(normalize_url_input("127.0.0.2/a"), "http://127.0.0.2/a");
+        assert_eq!(normalize_url_input("192.168.1.1/admin"), "http://192.168.1.1/admin");
+        assert_eq!(normalize_url_input("8.8.8.8"), "https://8.8.8.8");
         assert_eq!(normalize_url_input("localhost.example/a"), "https://localhost.example/a");
         assert_eq!(normalize_url_input("data:text/html,hello"), "data:text/html,hello");
         assert_eq!(normalize_url_input("hello world"), "https://duckduckgo.com/?q=hello+world");
+    }
+
+    #[test]
+    fn titles_cut_long_cyrillic_paths_between_letters() {
+        assert_eq!(
+            super::derive_title("https://ru.wikipedia.org/wiki/Санкт-Петербургский_район"),
+            "ru.wikipedia.org/wiki/Санкт-Петербургски…"
+        );
+        assert_eq!(super::derive_title("http://[::1]:8080/a"), "[::1]/a");
     }
 }
