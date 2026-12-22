@@ -11,6 +11,7 @@ use wooble_lang::{DEFAULT_SCRIPT, WoobleRuntime};
 use wooble_types::ScriptEngine;
 
 mod single_instance;
+mod update;
 
 #[cfg(feature = "servo-backend")]
 mod benchmark;
@@ -31,7 +32,7 @@ fn config_path(exe: &Path, cwd: &Path) -> PathBuf {
 }
 
 fn resolve_config_path() -> std::io::Result<PathBuf> {
-    Ok(config_path(&std::env::current_exe()?, &std::env::current_dir()?))
+    Ok(config_path(&update::home_exe(&std::env::current_exe()?), &std::env::current_dir()?))
 }
 
 fn load_runtime(config_path: &std::path::Path) -> WoobleRuntime {
@@ -84,6 +85,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use wooble_ui::BrowserProfile;
 
     let process_start = Instant::now();
+
+    // First, because the installer starts the program with hooks that must end here. An update is
+    // never applied at the start: that would kill a Wooble that is already open.
+    velopack::VelopackApp::build().set_auto_apply_on_startup(false).run();
 
     #[cfg(windows)]
     if std::env::args_os().any(|argument| {
@@ -165,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let portable = !benchmark_window && std::env::args_os().any(|argument| argument == "--portable");
     if !private {
         let log = if portable {
-            std::env::current_exe()?.with_file_name("WoobleProfile").join("crash.log")
+            update::home_exe(&std::env::current_exe()?).with_file_name("WoobleProfile").join("crash.log")
         } else {
             wooble_core::default_servo_profile_dir().with_file_name("crash.log")
         };
@@ -175,7 +180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config_path, profile, servo_profile_dir, single_instance_key) = if private {
         (resolve_config_path()?, BrowserProfile::Private, None, None)
     } else if portable {
-        let executable = std::env::current_exe()?;
+        let executable = update::home_exe(&std::env::current_exe()?);
         let directory = executable.parent().ok_or("Wooble executable has no directory")?;
         let profile_root = directory.join("WoobleProfile");
         let db_path = profile_root.join("profile.sqlite3");
@@ -231,6 +236,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = create_backend_with_profile(private, servo_profile_dir);
     engine.set_ram_budget_mib(runtime.memory_policy().ram_budget_mib);
 
+    if !private {
+        update::download_in_background();
+    }
     wooble_ui::run_wooble_with_ipc(
         engine,
         Box::new(runtime),
@@ -239,6 +247,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         benchmark_window.then_some(process_start),
         launch_ipc,
     )?;
+    if !private {
+        update::apply_on_exit();
+    }
     Ok(())
 }
 

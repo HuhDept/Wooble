@@ -23,12 +23,12 @@ The interface is in Russian. Measurements against Chrome are in [docs/BENCHMARKS
 ## Limitations
 
 - Windows 10 and 11, x64 only.
-- No sandbox, extensions, password manager, sync or automatic updates.
+- No sandbox, extensions, password manager or sync.
 - The builds are not signed, so SmartScreen may warn about them.
 
 ## Install
 
-Download the archive from [Releases](https://github.com/HuhDept/Wooble/releases), unpack all of it and run `wooble.exe`. The profile is kept in `%LOCALAPPDATA%\Wooble`; with `--portable` it stays next to the program.
+Download `WoobleApp-win-Setup.exe` from [Releases](https://github.com/HuhDept/Wooble/releases) and run it. An installed Wooble checks GitHub at start, downloads a new version and installs it after you close the browser. The zip archive does not update itself: unpack all of it and run `wooble.exe`. The profile is kept in `%LOCALAPPDATA%\Wooble`; with `--portable` it stays with the program.
 
 ## Build
 
@@ -38,7 +38,7 @@ You need Rust 1.99 or newer (MSVC), Visual Studio Build Tools, LLVM, Ninja, Pyth
 .\scripts\package.ps1
 ```
 
-This creates `dist/Wooble-v0.0.1-beta-win64.zip`. The first build takes long, because it compiles Servo.
+This creates `dist/Wooble-v0.0.2-beta-win64.zip`. The first build takes long, because it compiles Servo.
 
 ## Contributing
 

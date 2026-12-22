@@ -20,7 +20,7 @@ Cookies, входы и остальные данные сайтов удаляе
 .\scripts\package.ps1
 ```
 
-Скрипт собирает обычный release Wooble, компилирует исправленную библиотеку MSE, заменяет FFmpeg из SDK сборкой под LGPL, собирает лицензии и создаёт `dist/Wooble-v0.0.1-beta-win64.zip`. Для проверки распакованного экземпляра выполните команду из папки архива.
+Скрипт собирает обычный release Wooble, компилирует исправленную библиотеку MSE, заменяет FFmpeg из SDK сборкой под LGPL, собирает лицензии и создаёт `dist/Wooble-v0.0.2-beta-win64.zip`. Для проверки распакованного экземпляра выполните команду из папки архива.
 
 ```powershell
 .\wooble.exe --verify-youtube
@@ -35,6 +35,30 @@ $env:PKG_CONFIG_PATH = "$env:WOOBLE_GSTREAMER_SDK\lib\pkgconfig"
 cargo test --workspace --lib --bins
 cargo test -p wooble servo_public_site_smoke_matrix -- --ignored --nocapture
 ```
+
+## Установщик и обновления
+
+Wooble, установленный через `WoobleApp-win-Setup.exe`, при запуске проверяет [выпуски на GitHub](https://github.com/HuhDept/Wooble/releases), скачивает новую версию в фоне и ставит её после закрытия браузера. Распакованный zip и сборки из исходников не обновляются и за обновлениями в сеть не ходят. Настройка `wooble.wbl` и профиль `--portable` лежат в корне установки, рядом с `Update.exe`: папку `current` обновление заменяет целиком. Удаление программы стирает корень установки вместе с ними.
+
+Выпуск новой версии: поднимите `version` в `Cargo.toml`, затем по очереди выполните команды. `vpk` должен быть той же версии, что крейт `velopack` в `Cargo.lock`. Первая команда нужна для дельта-пакетов и пропускается в самом первом выпуске.
+
+```powershell
+dotnet tool install -g vpk --version 1.2.161
+```
+
+```powershell
+vpk download github --repoUrl https://github.com/HuhDept/Wooble --pre --outputDir dist/velopack
+```
+
+```powershell
+.\scripts\package.ps1 -Velopack dist/velopack
+```
+
+```powershell
+vpk upload github --repoUrl https://github.com/HuhDept/Wooble --outputDir dist/velopack --publish --pre --tag v0.0.3-beta --releaseName "Wooble 0.0.3 Beta" --token (gh auth token)
+```
+
+Репозиторий должен быть публичным: программа читает выпуски без токена.
 
 ## Диагностика Servo
 

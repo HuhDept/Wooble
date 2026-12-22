@@ -27,6 +27,10 @@ pub struct LibraryPageState {
     pub edit_folder: String,
     pub edit_tags: String,
     pub(crate) offer_filter_lists: bool,
+    /// The first start of a profile: the start page offers the setup steps.
+    pub(crate) welcome: bool,
+    /// A theme picked there, waiting to be written into the `.wbl` file.
+    pub(crate) save_theme: Option<&'static str>,
     detected_browsers: Option<Vec<DetectedBrowserProfile>>,
     windows_registered: Option<bool>,
 }
