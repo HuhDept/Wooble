@@ -55,7 +55,7 @@ vpk download github --repoUrl https://github.com/HuhDept/Wooble --pre --outputDi
 ```
 
 ```powershell
-vpk upload github --repoUrl https://github.com/HuhDept/Wooble --outputDir dist/velopack --publish --pre --tag v0.0.3-beta --releaseName "Wooble 0.0.3 Beta" --token (gh auth token)
+vpk upload github --repoUrl https://github.com/HuhDept/Wooble --outputDir dist/velopack --publish --tag v0.0.3-beta --releaseName "Wooble 0.0.3 Beta" --token (gh auth token)
 ```
 
 Репозиторий должен быть публичным: программа читает выпуски без токена.
