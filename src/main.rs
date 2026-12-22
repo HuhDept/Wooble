@@ -266,6 +266,98 @@ mod tests {
 
     #[cfg(feature = "servo-backend")]
     #[test]
+    #[ignore = "waits up to 45 seconds for the periodic cookie save"]
+    fn cookies_are_saved_while_running() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::cookies_are_saved_while_running") { return; }
+        let profile = std::env::temp_dir().join(format!("wooble-cookies-{}", std::process::id()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nSet-Cookie: login=kept; Max-Age=9999\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let mut engine = super::create_backend_with_profile(false, Some(profile.clone()));
+        engine.create_view(1, &format!("http://{address}/"), 200, 100, true);
+        let deadline = Instant::now() + Duration::from_secs(45);
+        // The engine is still alive here: nothing has asked Servo to exit.
+        while !std::fs::read_to_string(profile.join("cookie_jar.json"))
+            .is_ok_and(|jar| jar.contains("kept"))
+        {
+            assert!(Instant::now() < deadline, "the cookie was not saved");
+            engine.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(profile);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo against local servers"]
+    fn js_setting_follows_the_site() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::js_setting_follows_the_site") { return; }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // The iframe must not switch scripts back on for the page around it.
+            let body = format!(
+                "<title>js-off</title><iframe src='http://localhost:{port}/frame'></iframe><script>document.title='js-on'</script>"
+            );
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if request[..read].starts_with(b"GET /frame") { "frame" } else { &body };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let script = WoobleRuntime::compile(
+            r#"on tab.open where host == "127.0.0.1" { tab.set_js(false) }"#,
+        ).unwrap();
+        let mut core = BrowserCore::new(super::create_backend(true));
+        core.sync_request_filter(&script);
+        let blocked = format!("http://127.0.0.1:{port}/");
+        let allowed = format!("http://localhost:{port}/");
+        let tab = core.open_tab(&allowed, &script);
+        let mut expect = |core: &mut BrowserCore, url: &str, title: &str| {
+            let start = Instant::now();
+            let mut settled = None;
+            // Keep watching for a moment: a late script would still change the title.
+            while settled.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(700)) {
+                core.tick(&script);
+                let state = core.tab(tab).unwrap();
+                if state.url == url && !state.loading && state.title == title {
+                    settled.get_or_insert_with(Instant::now);
+                } else {
+                    assert!(settled.is_none(), "{url}: title became {}", state.title);
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "{url}: stuck at {} {}", state.url, state.title);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        expect(&mut core, &allowed, "js-on");
+        // In-page navigation, as if a link was clicked.
+        core.engine.navigate(tab, &blocked);
+        expect(&mut core, &blocked, "js-off");
+        assert!(!core.tab(tab).unwrap().js_enabled);
+        core.engine.navigate(tab, &allowed);
+        expect(&mut core, &allowed, "js-on");
+        assert!(core.tab(tab).unwrap().js_enabled);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
     #[ignore = "loads YouTube through Servo for 15 seconds"]
     fn youtube_diagnostics() {
         if isolated_diagnostic("tests::youtube_diagnostics") { return; }
@@ -1024,15 +1116,23 @@ mod tests {
         let rt = WoobleRuntime::compile(root_script).expect("compile wooble.wbl");
         let mut core = BrowserCore::new(Box::new(StubEngine::new()));
 
-        core.seed_default_tabs(&rt);
-        core.simulate_tracker_probe(&rt);
-        assert!(
-            core.network.blocked_count > 0,
-            "wooble.wbl rules should block trackers in probe"
+        let decision = |url: &str, resource_type: &str| {
+            rt.eval_request(&wooble_types::RequestInfo {
+                url: url.into(),
+                host: wooble_types::extract_host(url),
+                path: "/".into(),
+                resource_type: resource_type.into(),
+                is_third_party: true,
+            })
+            .0
+        };
+        assert_eq!(
+            decision("https://stats.doubleclick.net/", "image"),
+            wooble_types::RuleDecision::Block
         );
-        assert!(
-            core.network.allowed_count > 0,
-            "legitimate sub-requests should remain allowed"
+        assert_eq!(
+            decision("https://cdn.wooble.dev/", "stylesheet"),
+            wooble_types::RuleDecision::Allow
         );
 
         let news_id = core.open_tab("https://daily.news.example.org/world", &rt);

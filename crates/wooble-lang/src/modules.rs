@@ -294,13 +294,15 @@ impl CosmeticRules {
 #[derive(Debug, Default)]
 pub(super) struct DomainRules {
     blocked: CompactDomainSet,
+    /// `||domain^$third-party`: blocked only when another site requests it.
+    third_party: CompactDomainSet,
     allowed: CompactDomainSet,
     cosmetic: CosmeticRules,
 }
 
 impl DomainRules {
-    pub(super) fn blocks(&self, host: &str) -> bool {
-        if self.blocked.len() == 0 {
+    pub(super) fn blocks(&self, host: &str, is_third_party: bool) -> bool {
+        if self.blocked_count() == 0 {
             return false;
         }
         let host = host.trim_end_matches('.');
@@ -317,7 +319,10 @@ impl DomainRules {
         !suffixes.clone().any(|suffix| self.allowed.contains(suffix))
             && suffixes
                 .into_iter()
-                .any(|suffix| self.blocked.contains(suffix))
+                .any(|suffix| {
+                    self.blocked.contains(suffix)
+                        || (is_third_party && self.third_party.contains(suffix))
+                })
     }
 
     pub(super) fn cosmetic_css(&self, host: &str, include_builtins: bool) -> Option<String> {
@@ -325,7 +330,7 @@ impl DomainRules {
     }
 
     pub(super) fn blocked_count(&self) -> usize {
-        self.blocked.len()
+        self.blocked.len() + self.third_party.len()
     }
 
     pub(super) fn allowed_count(&self) -> usize {
@@ -337,11 +342,16 @@ impl DomainRules {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.blocked.heap_bytes() + self.allowed.heap_bytes() + self.cosmetic.heap_bytes()
+        self.blocked.heap_bytes()
+            + self.third_party.heap_bytes()
+            + self.allowed.heap_bytes()
+            + self.cosmetic.heap_bytes()
     }
 
     pub(super) fn merge_from(&mut self, other: Self) {
         self.blocked = CompactDomainSet::merge(std::mem::take(&mut self.blocked), other.blocked);
+        self.third_party =
+            CompactDomainSet::merge(std::mem::take(&mut self.third_party), other.third_party);
         self.allowed = CompactDomainSet::merge(std::mem::take(&mut self.allowed), other.allowed);
         self.cosmetic.merge(other.cosmetic);
     }
@@ -350,6 +360,7 @@ impl DomainRules {
 #[derive(Default)]
 struct DomainRulesBuilder {
     blocked: BTreeSet<String>,
+    third_party: BTreeSet<String>,
     allowed: BTreeSet<String>,
     generic_cosmetic: BTreeSet<String>,
     domain_hide: BTreeMap<String, BTreeSet<String>>,
@@ -415,7 +426,10 @@ impl DomainRulesBuilder {
             }
             let (set, domain) = match line {
                 l if l.starts_with("@@||") => (&mut self.allowed, extract_abp_domain(&l[4..])),
-                l if l.starts_with("||") => (&mut self.blocked, extract_abp_domain(&l[2..])),
+                l if l.starts_with("||") => match l[2..].split_once("^$") {
+                    Some((domain, "third-party" | "3p")) => (&mut self.third_party, Some(domain)),
+                    _ => (&mut self.blocked, extract_abp_domain(&l[2..])),
+                },
                 l => {
                     let mut words = l.split('#').next().unwrap_or("").split_whitespace();
                     let first = words.next().unwrap_or("");
@@ -438,6 +452,7 @@ impl DomainRulesBuilder {
     fn finish(self) -> DomainRules {
         DomainRules {
             blocked: CompactDomainSet::from_btree(self.blocked),
+            third_party: CompactDomainSet::from_btree(self.third_party),
             allowed: CompactDomainSet::from_btree(self.allowed),
             cosmetic: CosmeticRules {
                 generic: self.generic_cosmetic.into_iter().collect(),
@@ -518,7 +533,7 @@ fn extract_abp_domain(rest: &str) -> Option<&str> {
         return Some(domain);
     }
     if let Some((domain, opts)) = rest.split_once("^$") {
-        if matches!(opts, "all" | "document" | "popup") {
+        if matches!(opts, "all" | "document") {
             return Some(domain);
         }
     }
@@ -546,7 +561,7 @@ pub(super) fn load(
 }
 
 /// Load and merge external managed filter list files (e.g. downloaded EasyList / EasyPrivacy)
-/// utilizing the same `.wooble-cache` v3 accelerator.
+/// utilizing the same `.wooble-cache` accelerator.
 pub(super) fn load_managed_files(paths: &[PathBuf]) -> DomainRules {
     let mut merged = DomainRules::default();
     for path in paths {
@@ -611,7 +626,7 @@ fn load_domain_cache(path: &Path, text: &str) -> DomainRules {
     let cache = directory.join(format!("{:016x}.domains", id.finish()));
     let mut digest = DefaultHasher::new();
     text.hash(&mut digest);
-    let header = format!("wooble-domains-3 {:016x}\n", digest.finish());
+    let header = format!("wooble-domains-4 {:016x}\n", digest.finish());
     if let Ok(contents) = std::fs::read_to_string(&cache)
         && let Some(compiled) = contents.strip_prefix(&header)
         && let Some(rules) = parse_sorted_cache(compiled)
@@ -627,6 +642,7 @@ fn load_domain_cache(path: &Path, text: &str) -> DomainRules {
 
 fn parse_sorted_cache(body: &str) -> Option<DomainRules> {
     let mut blocked = Vec::new();
+    let mut third_party = Vec::new();
     let mut allowed = Vec::new();
     let mut cosmetic = CosmeticRules::default();
     for line in body.lines() {
@@ -644,6 +660,16 @@ fn parse_sorted_cache(body: &str) -> Option<DomainRules> {
                 return None;
             }
             blocked.push(domain);
+        } else if let Some(domain) = line
+            .strip_prefix("||")
+            .and_then(|s| s.strip_suffix("^$third-party"))
+        {
+            if let Some(&prev) = third_party.last()
+                && prev >= domain
+            {
+                return None;
+            }
+            third_party.push(domain);
         } else if let Some(sel) = line.strip_prefix("##") {
             cosmetic.generic.push(sel.to_string());
         } else if let Some((domain, sel)) = line.split_once("#@#") {
@@ -662,6 +688,7 @@ fn parse_sorted_cache(body: &str) -> Option<DomainRules> {
     }
     Some(DomainRules {
         blocked: CompactDomainSet::from_sorted_iter(blocked),
+        third_party: CompactDomainSet::from_sorted_iter(third_party),
         allowed: CompactDomainSet::from_sorted_iter(allowed),
         cosmetic,
     })
@@ -682,6 +709,11 @@ fn write_domain_cache(
             output.write_all(b"||")?;
             output.write_all(rules.blocked.get(i))?;
             output.write_all(b"^\n")?;
+        }
+        for i in 0..rules.third_party.len() {
+            output.write_all(b"||")?;
+            output.write_all(rules.third_party.get(i))?;
+            output.write_all(b"^$third-party\n")?;
         }
         for i in 0..rules.allowed.len() {
             output.write_all(b"@@||")?;

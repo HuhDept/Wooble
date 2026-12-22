@@ -809,7 +809,7 @@ impl Paint {
         self.webxr_main_thread.borrow_mut().run_one_frame();
 
         for painter in &self.painters {
-            let st_ = std::time::Instant::now(); painter.borrow_mut().perform_updates(); if st_.elapsed().as_millis() > 30 { eprintln!("SERVO painter.perform_updates {}ms", st_.elapsed().as_millis()); }
+            painter.borrow_mut().perform_updates();
         }
 
         self.shutdown_state() != ShutdownState::FinishedShuttingDown

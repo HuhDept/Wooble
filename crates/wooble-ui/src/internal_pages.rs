@@ -25,6 +25,7 @@ pub struct LibraryPageState {
     pub editing_bookmark_url: Option<String>,
     pub edit_folder: String,
     pub edit_tags: String,
+    pub(crate) offer_filter_lists: bool,
     detected_browsers: Option<Vec<DetectedBrowserProfile>>,
     windows_registered: Option<bool>,
 }
@@ -63,6 +64,7 @@ pub(crate) enum LibraryAction {
     ImportBookmarksFile,
     ExportBookmarks(&'static str),
     RegisterDefaultBrowser,
+    DownloadFilterLists,
 }
 
 /// Render a reusable 1-click "Import from Chrome / Edge" menu button.
@@ -633,6 +635,7 @@ pub(crate) fn apply_library_actions(
                     core.transfer_bookmarks(path, false);
                 }
             }
+            LibraryAction::DownloadFilterLists => core.start_filter_update(),
             LibraryAction::RegisterDefaultBrowser => {
                 core.register_as_default_browser();
                 state.mark_windows_registered();

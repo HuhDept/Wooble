@@ -1,8 +1,8 @@
-//! Optional hardware-accelerated offscreen `RenderingContext` backed by `surfman`'s
-//! hardware GPU adapter (`tab.set_renderer(gpu)` in `.wbl`).
+//! Offscreen `RenderingContext` backed by a `surfman` GPU adapter. When the browser window exists,
+//! its GL context can draw this context's textures, so page frames never travel through RAM.
 //!
-//! Kept strictly opt-in per tab so Wooble defaults to `SoftwareRenderingContext` (0% GPU idle)
-//! and only spins up a hardware GL/ANGLE context for tabs explicitly configured for GPU rendering.
+//! `tab.set_renderer(gpu)` in `.wbl` picks the high-performance adapter. Every other tab uses the
+//! low-power one, which is also what `SoftwareRenderingContext` runs on under Windows.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,6 +14,7 @@ use euclid::default::Size2D as UntypedSize2D;
 use gleam::gl::{self, Gl};
 use glow::NativeFramebuffer;
 use servo::{DeviceIntRect, RenderingContext, RgbaImage};
+use wooble_types::RendererMode;
 use surfman::chains::{PreserveBuffer, SwapChain};
 use surfman::{
     Adapter, Connection, Context, ContextAttributeFlags, ContextAttributes, Device, Error, GLApi,
@@ -27,18 +28,27 @@ pub struct HardwareRenderingContext {
     device: RefCell<Device>,
     context: RefCell<Context>,
     swap_chain: SwapChain<Device>,
+    shares_with_window: bool,
 }
 
 impl HardwareRenderingContext {
-    pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
+    /// Whether textures of this context can be drawn by the browser window.
+    pub fn shares_with_window(&self) -> bool {
+        self.shares_with_window
+    }
+
+    pub fn new(size: PhysicalSize<u32>, mode: RendererMode) -> Result<Self, Error> {
         if size.width == 0 || size.height == 0 {
             return Err(Error::Failed);
         }
 
         let connection = Connection::new()?;
-        let adapter = connection
-            .create_hardware_adapter()
-            .or_else(|_| connection.create_adapter())?;
+        let adapter = match mode {
+            RendererMode::Gpu => connection
+                .create_hardware_adapter()
+                .or_else(|_| connection.create_adapter())?,
+            RendererMode::Software => connection.create_software_adapter()?,
+        };
         let mut device = connection.create_device(&adapter)?;
 
         let flags = ContextAttributeFlags::ALPHA
@@ -51,6 +61,12 @@ impl HardwareRenderingContext {
         };
         let descriptor = device.create_context_descriptor(&ContextAttributes { flags, version })?;
         let mut context = device.create_context(&descriptor, None)?;
+        // Must happen before the new context owns any objects.
+        #[cfg(windows)]
+        let shares_with_window =
+            crate::host_gl::share_context_with_host(device.native_context(&context).0.cast());
+        #[cfg(not(windows))]
+        let shares_with_window = false;
 
         if let Err(err) = device.make_context_current(&context) {
             let _ = device.destroy_context(&mut context);
@@ -108,6 +124,7 @@ impl HardwareRenderingContext {
             device: RefCell::new(device),
             context: RefCell::new(context),
             swap_chain,
+            shares_with_window,
         })
     }
 

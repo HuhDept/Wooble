@@ -19,7 +19,6 @@ enum PaletteItemAction {
     ActivateTab(u64),
     BrowserAction(Action),
     SwapSplit,
-    RunShieldProbe,
     SwitchWorkspace(usize),
     NavigateQuery(String),
     ImportBookmarks,
@@ -280,7 +279,6 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
         ("Toggle Split View", "Show two tabs side-by-side", "Alt+S", PaletteItemAction::BrowserAction(Action::ToggleSplitView)),
         ("Swap Split Panes", "Exchange primary and split tabs", "SPLIT", PaletteItemAction::SwapSplit),
         ("Toggle Live .wbl Editor", "Edit theme, memory policy, rules, and bindings live", "Ctrl+E", PaletteItemAction::BrowserAction(Action::ToggleConfigEditor)),
-        ("Run Shield Tracker Probe", "Test .wbl network rules against sample trackers & assets", "SHIELD", PaletteItemAction::RunShieldProbe),
         ("Toggle Zen Mode", "Hide all chrome for distraction-free reading", "Ctrl+Shift+Z", PaletteItemAction::BrowserAction(Action::ToggleZenMode)),
         ("Toggle Sidebar", "Show or hide vertical tab sidebar", "Ctrl+B", PaletteItemAction::BrowserAction(Action::ToggleSidebar)),
         ("Close Current Tab", "Close active tab and free its engine view", "Ctrl+W", PaletteItemAction::BrowserAction(Action::CloseTab)),
@@ -329,9 +327,6 @@ fn execute_palette_action(
         PaletteItemAction::ActivateTab(id) => core.activate_tab(id),
         PaletteItemAction::BrowserAction(act) => core.apply_action(act, script),
         PaletteItemAction::SwapSplit => core.swap_split_tabs(),
-        PaletteItemAction::RunShieldProbe => {
-            core.simulate_tracker_probe(script);
-        }
         PaletteItemAction::SwitchWorkspace(ws) => core.switch_workspace(ws),
         PaletteItemAction::OpenPrivateWorkspace => {
             core.open_private_workspace(script);

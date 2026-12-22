@@ -157,6 +157,9 @@ pub struct ClosedTab {
     pub history_index: usize,
 }
 
+/// Back/forward entries kept (and saved to the session) per tab.
+const MAX_TAB_HISTORY: usize = 50;
+
 /// A browser tab managed by [`crate::BrowserCore`].
 #[derive(Debug, Clone)]
 pub struct Tab {
@@ -211,6 +214,15 @@ impl Tab {
             preview: None,
             favicon: None,
         }
+    }
+
+    /// Record a navigation: drops forward entries and keeps the newest [`MAX_TAB_HISTORY`].
+    pub fn push_history(&mut self, url: String) {
+        self.history.truncate(self.history_index + 1);
+        self.history.push(url);
+        let excess = self.history.len().saturating_sub(MAX_TAB_HISTORY);
+        self.history.drain(..excess);
+        self.history_index = self.history.len() - 1;
     }
 
     /// Lowercase hostname extracted from the current URL.

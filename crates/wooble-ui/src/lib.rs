@@ -50,6 +50,44 @@ const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum wait before re-checking idle tab hibernation policy when background tabs are live.
 const MAX_POLICY_REPAINT_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Shortest gap between redraws requested by the engine. Servo wakes the window several times per
+/// page frame, and without a gap each wake redraws everything at the monitor's full rate.
+/// A page frame takes two redraws, so from 8 ms up pages animate below 60 fps.
+const ENGINE_REPAINT_INTERVAL: Duration = Duration::from_millis(7);
+
+/// Redraws are not held back this long after user input, so scrolling and typing stay immediate.
+const INTERACTIVE_PERIOD: Duration = Duration::from_millis(500);
+
+/// Merges the engine's wake-ups into evenly spaced redraws.
+#[derive(Clone)]
+struct RepaintPacer {
+    ctx: egui::Context,
+    /// Earliest time of the next redraw the engine may cause.
+    next: Arc<Mutex<Instant>>,
+}
+
+impl RepaintPacer {
+    fn new(ctx: egui::Context) -> Self {
+        Self { ctx, next: Arc::new(Mutex::new(Instant::now())) }
+    }
+
+    fn frame_started(&self, now: Instant, last_input: Option<Instant>) {
+        let interactive = last_input.is_some_and(|at| now.duration_since(at) < INTERACTIVE_PERIOD);
+        let gap = if interactive { Duration::ZERO } else { ENGINE_REPAINT_INTERVAL };
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = now + gap;
+    }
+
+    fn delay(&self, now: Instant) -> Duration {
+        let next = *self.next.lock().unwrap_or_else(|e| e.into_inner());
+        // egui redraws twice for a zero delay.
+        next.saturating_duration_since(now).max(Duration::from_nanos(1))
+    }
+
+    fn request_repaint(&self) {
+        self.ctx.request_repaint_after(self.delay(Instant::now()));
+    }
+}
+
 /// Main eframe application shell hosting [`BrowserCore`] and the active [`ScriptEngine`].
 pub struct WoobleApp {
     inspector: inspector::Inspector,
@@ -78,6 +116,8 @@ pub struct WoobleApp {
     incoming_urls: Option<Receiver<String>>,
     benchmark_start: Option<Instant>,
     benchmark_frames: u8,
+    repaint_pacer: Option<RepaintPacer>,
+    last_input: Option<Instant>,
 }
 
 impl WoobleApp {
@@ -173,6 +213,8 @@ impl WoobleApp {
             incoming_urls,
             benchmark_start,
             benchmark_frames: 0,
+            repaint_pacer: None,
+            last_input: None,
         }
     }
 
@@ -182,11 +224,7 @@ impl WoobleApp {
         let timeout = policy.hibernate_after_secs;
         let mut soonest: Option<u64> = None;
         for tab in &self.core.tabs {
-            if tab.state.is_hibernated()
-                || Some(tab.id) == self.core.active_tab_id
-                || Some(tab.id) == self.core.split_tab_id
-                || tab.pinned
-            {
+            if !self.core.policy_may_hibernate(tab, policy) {
                 continue;
             }
             if timeout > 0 {
@@ -316,6 +354,13 @@ impl WoobleApp {
 impl eframe::App for WoobleApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        if ctx.input(|input| !input.events.is_empty()) {
+            self.last_input = Some(now);
+        }
+        if let Some(pacer) = &self.repaint_pacer {
+            pacer.frame_started(now, self.last_input);
+        }
 
         // 1. Background maintenance: external hot-reload, single-instance URLs, filter updates, engine tick.
         let visible_tabs = (self.core.active_tab_id, self.core.split_tab_id);
@@ -499,10 +544,13 @@ impl eframe::App for WoobleApp {
                 self.benchmark_start = None;
             }
         }
-        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id)
-            || self.core.engine.has_pending_activity()
-        {
+        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id) {
             ctx.request_repaint();
+        } else if self.core.engine.has_pending_activity() {
+            match &self.repaint_pacer {
+                Some(pacer) => pacer.request_repaint(),
+                None => ctx.request_repaint(),
+            }
         } else if !self.core.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(32));
         } else if self.core.downloads.items().iter().any(|item| item.is_active())
@@ -576,9 +624,10 @@ pub fn run_wooble_with_ipc(
         options,
         Box::new(move |cc| {
             wooble_engine::capture_host_gl_context();
-            let egui_ctx = cc.egui_ctx.clone();
+            let pacer = RepaintPacer::new(cc.egui_ctx.clone());
+            let waker_pacer = pacer.clone();
             let repaint_waker: Arc<dyn Fn() + Send + Sync> =
-                Arc::new(move || egui_ctx.request_repaint());
+                Arc::new(move || waker_pacer.request_repaint());
             engine.set_repaint_waker(repaint_waker.clone());
             if let Some(slot) = ipc.wake_slot
                 && let Ok(mut guard) = slot.lock()
@@ -606,7 +655,7 @@ pub fn run_wooble_with_ipc(
                 });
             cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
             apply_egui_theme(&cc.egui_ctx, script.theme());
-            Ok(Box::new(WoobleApp::new_with_profile(
+            let mut app = WoobleApp::new_with_profile(
                 engine,
                 script,
                 config_path,
@@ -614,7 +663,31 @@ pub fn run_wooble_with_ipc(
                 benchmark_start,
                 ipc.initial_urls,
                 ipc.incoming_urls,
-            )))
+            );
+            app.repaint_pacer = Some(pacer);
+            Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_repaints_are_spaced_except_after_input() {
+        let pacer = RepaintPacer::new(egui::Context::default());
+        let start = Instant::now() + Duration::from_secs(10);
+        let soon = start + Duration::from_millis(2);
+        let at_once = Duration::from_nanos(1);
+
+        pacer.frame_started(start, None);
+        assert_eq!(pacer.delay(soon), ENGINE_REPAINT_INTERVAL - Duration::from_millis(2));
+        assert_eq!(pacer.delay(start + Duration::from_secs(1)), at_once);
+
+        pacer.frame_started(start, Some(start));
+        assert_eq!(pacer.delay(soon), at_once);
+        pacer.frame_started(start, Some(start - INTERACTIVE_PERIOD));
+        assert!(pacer.delay(soon) > at_once);
+    }
 }

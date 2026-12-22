@@ -15,6 +15,33 @@ impl WoobleWebViewDelegate {
         self.state.borrow().webview_to_tab.get(&webview.id()).copied()
     }
 
+    /// A new site starts from its own JavaScript setting, not from the one of the page before it.
+    /// Decided here because only the document request tells the main frame apart from iframes.
+    fn apply_site_js_policy(&self, webview: &WebView, url: &str, host: &str, page_host: &str) {
+        let Some(tab_id) = self.tab_id_for(webview) else { return };
+        if page_host.is_empty() || host == page_host {
+            return;
+        }
+        let filter = self.state.borrow().tab_open_filter.clone();
+        let mut js_enabled = true;
+        for action in filter.map(|filter| filter(&TabSnapshot {
+            id: tab_id,
+            url: url.to_string(),
+            host: host.to_string(),
+            title: String::new(),
+            idle_secs: 0,
+            has_audio: false,
+            pinned: false,
+            js_enabled,
+        })).unwrap_or_default() {
+            if let Action::SetJs(enabled) = action {
+                js_enabled = enabled;
+            }
+        }
+        self.state.borrow_mut().tab_js_enabled.insert(tab_id, js_enabled);
+        webview.set_scripting_enabled(js_enabled);
+    }
+
     pub(super) fn capture_scroll_y(&self, tab_id: u64, webview: &WebView, force: bool) {
         let mut state = self.state.borrow_mut();
         let now = Instant::now();
@@ -262,7 +289,6 @@ impl WebViewDelegate for WoobleWebViewDelegate {
                         _ => {}
                     }
                 }
-                state.tab_js_enabled.insert(tab_id, next_js);
                 let cosmetic = state.cosmetic_filter.clone();
                 let content = state.tab_content.entry(tab_id).or_default();
                 content.host = extract_host(&url_str);
@@ -490,8 +516,7 @@ impl WebViewDelegate for WoobleWebViewDelegate {
         let is_third_party = !load.request.is_for_main_frame
             && !page_host.is_empty()
             && !host.is_empty()
-            && host != page_host
-            && !host.ends_with(&format!(".{page_host}"));
+            && !is_same_site(&host, &page_host);
 
         let req_info = RequestInfo {
             url: url_str.clone(),
@@ -500,6 +525,10 @@ impl WebViewDelegate for WoobleWebViewDelegate {
             resource_type: resource_type.clone(),
             is_third_party,
         };
+
+        if load.request.is_for_main_frame {
+            self.apply_site_js_policy(&webview, &url_str, &host, &page_host);
+        }
 
         let (js_enabled, filter) = {
             let state = self.state.borrow();

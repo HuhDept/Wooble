@@ -6,4 +6,6 @@ The GStreamer patch targets gst-plugins-bad 1.28.10. It releases the MSE source 
 
 The Servo patch also reports buffered ranges from the active tracks and keeps an already-playing media element playing when its metadata is refreshed. PlayBin's network buffering is disabled for MSE sources because the page supplies the media segments.
 
+Two further changes are not related to media. `WebViewBuilder::scripting_enabled` and `WebView::set_scripting_enabled` turn page scripts off, inline ones included; the flag is kept in a process-wide table in `components/script/lib.rs`, so it works only while Servo runs in a single process. `servo::reg_suffix` is re-exported so that Wooble can compare registrable domains.
+
 Build and package from a Visual Studio developer shell with `scripts/package.ps1`. Refer to `docs/WINDOWS.md` for SDK requirements and the playback check.

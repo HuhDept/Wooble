@@ -49,7 +49,7 @@ pub(crate) fn render_task_manager(
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 metric_pill(
                     ui,
-                    &format!("Total RSS: {:.1} MiB", stats.process_ram_mb),
+                    &format!("Total: {:.1} MiB", stats.process_ram_mb),
                     palette.accent,
                     palette.accent_soft,
                     palette,
@@ -106,7 +106,7 @@ pub(crate) fn render_task_manager(
 
             ui.add_space(8.0);
             let current = (
-                policy.ram_budget_mib.unwrap_or(512),
+                policy.ram_budget_mib.unwrap_or(2048),
                 policy.max_active_tabs,
                 (policy.hibernate_after_secs / 60).max(1),
             );
@@ -333,9 +333,7 @@ pub(crate) fn render_task_manager(
     for action in actions {
         match action {
             TaskAction::Hibernate(id) => {
-                if core.hibernate_tab(id) {
-                    core.ram_monitor.trim_if_cooled_down(false);
-                }
+                core.hibernate_tab(id);
             }
             TaskAction::Activate(id) => core.activate_tab(id),
             TaskAction::Close(id) => core.close_tab(id),

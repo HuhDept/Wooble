@@ -63,3 +63,23 @@ pub use crate::dom::html::form_controls::input_type::submit_input_type::DEFAULT_
 pub use crate::dom::serviceworker::serviceworker_manager::ServiceWorkerManager;
 pub use crate::engine::handle::JSEngineSetup;
 pub use crate::engine::init::init;
+
+/// WebViews whose embedder turned page scripts off.
+// shortcut: process-wide, works only while Servo runs single-process (Wooble's setup). Send this
+// through the constellation if `multiprocess` is ever enabled.
+static SCRIPTING_DISABLED: std::sync::RwLock<Vec<servo_base::id::WebViewId>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Allow or forbid scripts written by the pages of a WebView: elements, inline event handlers and
+/// `javascript:` URLs. Embedder user scripts and `evaluate_javascript` are not affected.
+pub fn set_scripting_enabled(webview_id: servo_base::id::WebViewId, enabled: bool) {
+    let mut disabled = SCRIPTING_DISABLED.write().unwrap();
+    disabled.retain(|id| *id != webview_id);
+    if !enabled {
+        disabled.push(webview_id);
+    }
+}
+
+pub(crate) fn embedder_allows_scripting(webview_id: servo_base::id::WebViewId) -> bool {
+    !SCRIPTING_DISABLED.read().unwrap().contains(&webview_id)
+}

@@ -41,7 +41,8 @@ pub fn run_private_worker_loop(
     let mut rgba_packet_buf: Vec<u8> = Vec::new();
     #[cfg(windows)]
     let mut shm_pool = win_shm::ShmWriterPool::new();
-    let mut last_state_push = Instant::now();
+    let mut last_state_check = Instant::now();
+    let mut last_state = Vec::new();
 
     loop {
         let mut shutdown = false;
@@ -287,8 +288,8 @@ pub fn run_private_worker_loop(
             }
         }
 
-        if had_events || sent_frame || last_state_push.elapsed() >= Duration::from_millis(60) {
-            last_state_push = Instant::now();
+        if had_events || sent_frame || last_state_check.elapsed() >= Duration::from_millis(60) {
+            last_state_check = Instant::now();
             let scroll_positions = tracked_tabs
                 .iter()
                 .map(|&tid| (tid, engine.cached_scroll_y(tid)))
@@ -376,7 +377,11 @@ pub fn run_private_worker_loop(
                 file_picker,
             })
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-            write_packet(&mut writer, FRAME_KIND_MSG, &payload)?;
+            // Every packet repaints the whole browser window, so stay silent while nothing changes.
+            if payload != last_state {
+                write_packet(&mut writer, FRAME_KIND_MSG, &payload)?;
+                last_state = payload;
+            }
         }
     }
 
