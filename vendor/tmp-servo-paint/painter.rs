@@ -115,6 +115,9 @@ pub(crate) struct Painter {
     /// The GL bindings for webrender
     webrender_gl: Rc<dyn gleam::gl::Gl>,
 
+    /// Release graphics memory once the frame without any visible `WebView` is built.
+    release_graphics_when_hidden: bool,
+
     /// The last position in the rendered view that the mouse moved over. This becomes `None`
     /// when the mouse leaves the rendered view.
     pub(crate) last_mouse_move_position: Option<DevicePoint>,
@@ -296,6 +299,7 @@ impl Painter {
             webrender_api,
             webrender_document,
             webrender_gl,
+            release_graphics_when_hidden: false,
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
             animation_image_cache: FxHashMap::default(),
@@ -1392,8 +1396,31 @@ impl Painter {
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
         }
+        self.release_graphics_when_hidden = hidden;
         self.send_root_pipeline_display_list();
         Ok(())
+    }
+
+    /// Release the textures and upload buffers of a painter whose `WebView`s were just hidden.
+    pub(crate) fn release_graphics_if_hidden(&mut self) {
+        if self.release_graphics_when_hidden &&
+            self.pending_frames.get() == 0 &&
+            self.webview_renderers.values().all(|webview| webview.hidden())
+        {
+            self.release_graphics_when_hidden = false;
+            self.webrender_api.notify_memory_pressure();
+            // The hit tester request only waits for the render backend to get past that message.
+            self.webrender_api
+                .request_hit_tester(self.webrender_document)
+                .resolve();
+            if let Err(error) = self.rendering_context.make_current() {
+                error!("Failed to make the rendering context current: {error:?}");
+                return;
+            }
+            if let Some(renderer) = self.webrender_renderer.as_mut() {
+                renderer.update();
+            }
+        }
     }
 
     pub(crate) fn set_hidpi_scale_factor(

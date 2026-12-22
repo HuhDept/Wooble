@@ -358,6 +358,225 @@ mod tests {
 
     #[cfg(feature = "servo-backend")]
     #[test]
+    #[ignore = "runs Servo against a local server"]
+    fn terminating_a_worker_inside_a_dom_call_does_not_panic() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::terminating_a_worker_inside_a_dom_call_does_not_panic") { return; }
+        // A panic in a Servo thread aborts the whole browser in release builds.
+        static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+            print(info);
+        }));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let (kind, body) = if request[..read].starts_with(b"GET /worker.js") {
+                    ("text/javascript", "const key = [0]; Object.defineProperty(key, 0, { get() { for (;;) {} } }); postMessage(0); indexedDB.cmp(key, 1);")
+                } else {
+                    ("text/html", "<script>const w = new Worker('worker.js'); w.onmessage = () => setTimeout(() => { w.terminate(); document.title = 'terminated' }, 200)</script>")
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, &format!("http://{address}/"), 200, 100, true);
+        let start = Instant::now();
+        let mut terminated: Option<Instant> = None;
+        while terminated.is_none_or(|at| at.elapsed() < Duration::from_secs(1)) {
+            assert!(start.elapsed() < Duration::from_secs(20), "the worker was not terminated");
+            engine.tick();
+            for event in engine.drain_events() {
+                if matches!(event, wooble_engine::EngineEvent::TitleChanged { title, .. } if title == "terminated") {
+                    terminated = Some(Instant::now());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Closing the engine used to wait forever for the dead thread.
+        drop(engine);
+        assert!(!PANICKED.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo against a local server"]
+    fn videos_load_only_when_played_or_near_the_viewport() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::videos_load_only_when_played_or_near_the_viewport") { return; }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+                let body = if path == "/" {
+                    "<video src=near></video><video src=hidden style='display:none'></video>\
+                     <video id=none preload=none src=none></video><div style='height:5000px'></div>\
+                     <video src=far></video><video src=far-autoplay autoplay muted></video>\
+                     <video id=played src=played></video>\
+                     <script>document.createElement('video').src = 'detached'; new Audio('audio');\
+                     onload = () => setTimeout(async () => { await fetch('marker-1');\
+                       none.play().catch(() => {}); played.play().catch(() => {});\
+                       setTimeout(async () => { await fetch('marker-2'); scrollTo(0, 9999); }, 1000); }, 1500)</script>"
+                } else {
+                    ""
+                };
+                let _ = sender.send(path);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, &format!("http://{address}/"), 400, 300, true);
+        let start = Instant::now();
+        let mut seen: Vec<String> = Vec::new();
+        let has = |seen: &[String], path: &str| seen.iter().any(|seen| seen == path);
+        while !(has(&seen, "/far") && has(&seen, "/far-autoplay")) {
+            assert!(start.elapsed() < Duration::from_secs(20), "the videos never loaded: {seen:?}");
+            engine.tick();
+            seen.extend(requests.try_iter());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let at = |path: &str| {
+            seen.iter().position(|seen| seen == path).unwrap_or_else(|| panic!("no {path} in {seen:?}"))
+        };
+        for path in ["/near", "/hidden", "/detached", "/audio"] {
+            assert!(at(path) < at("/marker-1"), "{path} must load at once: {seen:?}");
+        }
+        for path in ["/none", "/played"] {
+            assert!(at("/marker-1") < at(path) && at(path) < at("/marker-2"), "{path} must load when played: {seen:?}");
+        }
+        for path in ["/far", "/far-autoplay"] {
+            assert!(at(path) > at("/marker-2"), "{path} must wait for the scroll: {seen:?}");
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo"]
+    fn hidden_pages_release_graphics_and_are_redrawn() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::hidden_pages_release_graphics_and_are_redrawn") { return; }
+        let mut engine = super::create_backend(true);
+        // The text and the image use the glyph and image caches that are released.
+        let page = "data:text/html,<body style='margin:0;background:rgb(0,200,0)'><h1>Text</h1>\
+            <img src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><rect width='50' height='50' fill='blue'/></svg>\">";
+        let run = |engine: &mut dyn wooble_engine::WebEngineBackend, time: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < time {
+                engine.tick();
+                engine.drain_events();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        engine.set_visible_views(&[1]);
+        engine.create_view(1, page, 200, 150, true);
+        run(&mut *engine, Duration::from_secs(4));
+        let expected = engine.frame_buffer(1).expect("no first frame").rgba.clone();
+        let colors: std::collections::HashSet<_> = expected.chunks_exact(4).collect();
+        assert!(colors.len() > 2, "the page was not drawn");
+        for round in 0..3 {
+            // Hiding the page releases the caches.
+            engine.set_visible_views(&[]);
+            run(&mut *engine, Duration::from_secs(1));
+            engine.set_visible_views(&[1]);
+            run(&mut *engine, Duration::from_secs(1));
+            assert!(engine.frame_buffer(1).expect("no frame after showing").rgba == expected, "shown, round {round}");
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo"]
+    fn script_animations_have_a_playback_clock() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::script_animations_have_a_playback_clock") { return; }
+        let page = r#"data:text/html,<div id=box></div><script>(async () => {
+            const check = (ok, what) => { if (!ok) throw what; };
+            const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+            const frames = [{ opacity: 0 }, { opacity: 1 }];
+            const a = box.animate(frames, { duration: 300, id: 'a' });
+            check(a.playState === 'running' && a.id === 'a', 'starts running');
+            a.pause();
+            let finished = 0;
+            a.onfinish = () => finished++;
+            const paused = a.currentTime;
+            await wait(500);
+            check(a.playState === 'paused' && a.currentTime === paused && !finished, 'stays paused');
+            a.currentTime = 200;
+            check(a.currentTime === 200 && a.playState === 'paused', 'seeks');
+            a.play();
+            check(await a.finished === a && a.currentTime === 300, 'finishes');
+            await wait(20);
+            check(finished === 1 && a.playState === 'finished', 'fires finish once');
+            const b = box.animate(frames, { duration: 100, iterations: Infinity });
+            let canceled = false;
+            b.oncancel = () => canceled = true;
+            const rejected = b.finished.catch((error) => error.name);
+            await wait(300);
+            check(b.playState === 'running', 'repeats');
+            b.cancel();
+            check(b.playState === 'idle' && b.currentTime === null && await rejected === 'AbortError', 'cancels');
+            await wait(20);
+            check(canceled, 'fires cancel');
+        })().then(() => document.title = 'passed', (error) => document.title = 'failed: ' + error)</script>"#;
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, page, 200, 100, true);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(20), "the page never finished");
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event {
+                    if title == "passed" { return; }
+                    assert!(!title.starts_with("failed"), "{title}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo"]
+    fn removed_videos_are_garbage_collected() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::removed_videos_are_garbage_collected") { return; }
+        // Detached videos create their player at once.
+        let page = "data:text/html,<script>const videos = [];\
+            setInterval(() => { const video = document.createElement('video'); video.src = 'data:video/mp4,';\
+              videos.push(new WeakRef(video));\
+              const alive = videos.filter((video) => video.deref()).length;\
+              if (videos.length === 20) document.title = 'alive ' + alive; }, 200)</script>";
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, page, 200, 100, true);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(40), "the page never finished");
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event
+                    && let Some(alive) = title.strip_prefix("alive ")
+                {
+                    assert!(alive.parse::<u32>().unwrap() < 15, "{alive} of 20 videos were kept");
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
     #[ignore = "loads YouTube through Servo for 15 seconds"]
     fn youtube_diagnostics() {
         if isolated_diagnostic("tests::youtube_diagnostics") { return; }

@@ -8,6 +8,7 @@ use js::rust::HandleObject;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_media::ServoMedia;
 use servo_media::player::mse;
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::MediaSourceBinding::{
     EndOfStreamError, MediaSourceMethods, ReadyState,
@@ -45,7 +46,7 @@ impl MediaSource {
     ) -> DomRoot<MediaSource> {
         let source_buffers = SourceBufferList::new(cx, window);
         let active_source_buffers = SourceBufferList::new(cx, window);
-        let source = reflect_dom_object_with_proto(
+        reflect_dom_object_with_proto(
             cx,
             Box::new(MediaSource {
                 eventtarget: EventTarget::new_inherited(),
@@ -55,15 +56,37 @@ impl MediaSource {
             }),
             window,
             proto,
-        );
+        )
+    }
 
-        let target = source.upcast();
-        let backend = &source.backend;
-        backend.on_source_open(queue_event_callback(target, "sourceopen"));
-        backend.on_source_ended(queue_event_callback(target, "sourceended"));
-        backend.on_source_close(queue_event_callback(target, "sourceclose"));
+    /// Called before the backend attaches this source to the player of a media element.
+    ///
+    /// The callbacks keep this object alive, so they only exist while it is attached.
+    ///
+    /// <https://w3c.github.io/media-source/#dfn-attaching-to-a-media-element>
+    pub(crate) fn prepare_attach(&self) -> bool {
+        if self.ReadyState() != ReadyState::Closed {
+            return false;
+        }
+        let target = self.upcast();
+        self.backend
+            .on_source_open(queue_event_callback(target, "sourceopen"));
+        self.backend
+            .on_source_ended(queue_event_callback(target, "sourceended"));
+        true
+    }
 
-        source
+    /// Called after the player this source was attached to has been destroyed, which released the
+    /// backend's side.
+    ///
+    /// <https://w3c.github.io/media-source/#dfn-detaching-from-a-media-element>
+    pub(crate) fn detached(&self) {
+        self.active_source_buffers.clear();
+        self.source_buffers.clear();
+        self.global()
+            .task_manager()
+            .media_element_task_source()
+            .queue_simple_event(self.upcast(), Atom::from("sourceclose"));
     }
 
     pub(crate) fn backend(&self) -> &dyn mse::MediaSource {

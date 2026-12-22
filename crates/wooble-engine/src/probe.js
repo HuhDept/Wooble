@@ -25,6 +25,7 @@
             " duration=" + video.duration + " ended=" + video.ended +
             " width=" + video.videoWidth : "video missing";
     });
+    check("Seek", () => window.woobleSeek ?? "not tested");
     check("Video quality", () => {
         const video = document.querySelector("video.html5-main-video") || document.querySelector("video");
         if (!video) return "video missing";

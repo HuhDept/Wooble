@@ -1,4 +1,4 @@
-//! Throttled private memory monitor powered by `sysinfo` + manual OS working-set trimming.
+//! Throttled private memory monitor powered by `sysinfo` + OS working-set trimming.
 //!
 //! Private (committed) bytes are what the process really holds. The working set also shrinks when
 //! Windows merely pages memory out, so it would make the RAM budget meaningless.
@@ -23,7 +23,7 @@ unsafe extern "system" {
 }
 
 /// Ask the OS heap and virtual memory manager to compact free blocks and release
-/// unused resident pages back to the system. Only for an explicit user request: evicted pages
+/// unused resident pages back to the system. Call only after freeing something: evicted pages
 /// that are still needed are faulted straight back in.
 pub fn trim_os_memory() {
     #[cfg(windows)]
@@ -101,7 +101,7 @@ impl RamMonitor {
         self.cached_worker_mb
     }
 
-    /// OS heap compaction and working-set trim, requested by the user.
+    /// OS heap compaction and working-set trim, after tabs were freed or on user request.
     pub fn trim(&mut self) {
         trim_os_memory();
         self.refresh_now();

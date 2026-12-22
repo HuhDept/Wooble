@@ -6,7 +6,7 @@ Wooble читает `wooble.wbl` из рабочей папки или рядо�
 memory {
     hibernate_after: 3m
     max_active_tabs: 4
-    ram_budget: 2048mb
+    ram_budget: 512mb
     keep_alive: ["music.*", "localhost"]
 }
 
