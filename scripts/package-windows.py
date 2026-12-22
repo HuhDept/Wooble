@@ -173,7 +173,7 @@ def main():
     parser.add_argument("--sdk", type=Path, default=os.environ.get(
         "WOOBLE_GSTREAMER_SDK", TARGET / "gstreamer" / "Library"
     ))
-    parser.add_argument("--destination", type=Path, default=ROOT / "dist" / "Wooble-v0.1.0-win64.zip")
+    parser.add_argument("--destination", type=Path, default=ROOT / "dist" / "Wooble-v0.0.1-beta-win64.zip")
     parser.add_argument("--executable", type=Path, help="Use an existing release executable")
     args = parser.parse_args()
     TARGET.mkdir(exist_ok=True)
