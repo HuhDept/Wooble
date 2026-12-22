@@ -8,6 +8,18 @@ pub enum Mode {
     Search,
 }
 
+/// Jumps back to the second second, which the rest of the check then has to play through again.
+const SEEK_CHECK: &str = r#"
+const seek = () => {
+    const video = document.querySelector("video.html5-main-video");
+    if (!video || video.readyState < 2) return setTimeout(seek, 500);
+    window.woobleSeek = "pending";
+    video.addEventListener("seeked", () => { window.woobleSeek = "done at " + video.currentTime; }, { once: true });
+    video.currentTime = 2;
+};
+seek();
+"#;
+
 pub fn run(mode: Mode) {
     use std::time::{Duration, Instant};
     let packaged_check = mode != Mode::Test;
@@ -50,7 +62,15 @@ pub fn run(mode: Mode) {
             Some((w.parse().ok()?, h.parse().ok()?))
         })
         .unwrap_or((1200, 800));
+    if let Some(mib) = std::env::var("WOOBLE_TEST_RAM_BUDGET").ok().and_then(|v| v.parse().ok()) {
+        engine.set_ram_budget_mib(Some(mib));
+    }
     engine.create_view(1, url, width, height, true);
+    // WOOBLE_TEST_SCRIPT=path runs a page script after 16 seconds, e.g. to seek or change videos.
+    let mut script = std::env::var("WOOBLE_TEST_SCRIPT")
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .or_else(|| (mode == Mode::Playback).then(|| SEEK_CHECK.to_string()));
     let mut busy = Duration::ZERO;
     let mut tick_times = Vec::new();
     let mut frame_intervals = Vec::new();
@@ -133,6 +153,12 @@ pub fn run(mode: Mode) {
         {
             engine.probe_page(1);
         }
+        if start.elapsed().as_secs() >= 16
+            && let Some(source) = script.take()
+        {
+            let current = engine.view_info(1).map_or_else(|| url.to_string(), |view| view.url.clone());
+            engine.inject_page_content(1, &current, vec![wooble_engine::PageInjection::JavaScript(source)]);
+        }
         std::thread::sleep(Duration::from_millis(12));
     }
     if let Some(path) = std::env::var_os("WOOBLE_TEST_FRAME") {
@@ -157,7 +183,9 @@ pub fn run(mode: Mode) {
             "Tick p95 {tick_p95:?}, page frame interval p95 {frame_p95:?}; frame intervals include loading and idle time"
         );
     }
+    let closing = Instant::now();
     engine.destroy_view(1);
+    println!("View closed in {:?}", closing.elapsed());
     assert!(rows.iter().any(|r| r.contains("[Probe] Document:")));
     if search {
         assert!(
@@ -182,6 +210,10 @@ pub fn run(mode: Mode) {
                 rows.iter()
                     .any(|row| row.contains("[Probe] YouTube title: Me at the zoo")),
                 "the requested YouTube video did not load"
+            );
+            assert!(
+                rows.iter().any(|row| row.contains("[Probe] Seek: done")),
+                "seeking in the YouTube video never finished"
             );
         }
         let decoded_frame = |row: &str| {

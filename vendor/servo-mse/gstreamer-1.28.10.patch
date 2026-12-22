@@ -1,3 +1,45 @@
+--- a/gstmediasourcetrackbuffer-private.h
++++ b/gstmediasourcetrackbuffer-private.h
+@@ -79,7 +79,11 @@
+ 
+ GST_MSE_PRIVATE
+ void gst_media_source_track_buffer_await_new_data_until (
+-    GstMediaSourceTrackBuffer * self, gint64 deadline);
++    GstMediaSourceTrackBuffer * self, gint64 deadline, gint * cancelled);
++
++GST_MSE_PRIVATE
++void gst_media_source_track_buffer_cancel_wait (
++    GstMediaSourceTrackBuffer * self, gint * cancelled);
+ 
+ GST_MSE_PRIVATE
+ gsize gst_media_source_track_buffer_get_storage_size (
+--- a/gstmediasourcetrackbuffer.c
++++ b/gstmediasourcetrackbuffer.c
+@@ -190,10 +190,22 @@
+ 
+ void
+ gst_media_source_track_buffer_await_new_data_until (GstMediaSourceTrackBuffer *
+-    self, gint64 deadline)
++    self, gint64 deadline, gint * cancelled)
+ {
+   NEW_DATA_LOCK (self);
+-  NEW_DATA_WAIT_UNTIL (self, deadline);
++  if (!g_atomic_int_get (cancelled)) {
++    NEW_DATA_WAIT_UNTIL (self, deadline);
++  }
++  NEW_DATA_UNLOCK (self);
++}
++
++void
++gst_media_source_track_buffer_cancel_wait (GstMediaSourceTrackBuffer * self,
++    gint * cancelled)
++{
++  NEW_DATA_LOCK (self);
++  g_atomic_int_set (cancelled, TRUE);
++  NEW_DATA_SIGNAL (self);
+   NEW_DATA_UNLOCK (self);
+ }
+ 
 --- a/gstmsesrc.c
 +++ b/gstmsesrc.c
 @@ -787,13 +787,13 @@
@@ -35,3 +77,41 @@
    }
    set_ready_state (self, MAX (self->ready_state,
            GST_MSE_SRC_READY_STATE_HAVE_METADATA));
+--- a/gstsourcebuffer.c
++++ b/gstsourcebuffer.c
+@@ -383,6 +383,7 @@
+ 
+   if (!is_removed_unlocked (self)) {
+     GstMediaSource *parent = get_media_source (self);
++    g_atomic_int_set (&self->updating, FALSE);
+     gst_media_source_remove_source_buffer (parent, self, NULL);
+     gst_object_unref (parent);
+   }
+@@ -759,6 +760,7 @@
+ static void
+ clear_track_feed (TrackFeedTask * feed)
+ {
++  stop_track_feed (feed);
+   gst_object_unref (feed->task);
+   g_rec_mutex_clear (&feed->lock);
+   gst_object_unref (feed->track);
+@@ -770,8 +772,8 @@
+ stop_track_feed (TrackFeedTask * feed)
+ {
+   g_return_if_fail (feed != NULL);
++  gst_media_source_track_buffer_cancel_wait (feed->buffer, &feed->cancelled);
+   gst_media_source_track_flush (feed->track);
+-  g_atomic_int_set (&feed->cancelled, TRUE);
+   gst_task_join (feed->task);
+ }
+ 
+@@ -1879,7 +1881,8 @@
+     GST_TRACE_OBJECT (self, "%s: resume after %u samples",
+         track_id, g_hash_table_size (acc.processed_samples));
+     gint64 deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
+-    gst_media_source_track_buffer_await_new_data_until (buffer, deadline);
++    gst_media_source_track_buffer_await_new_data_until (buffer, deadline,
++        &feed->cancelled);
+   }
+   g_clear_pointer (&acc.processed_samples, g_hash_table_unref);
+   g_value_unset (&start_dts_value);

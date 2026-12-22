@@ -111,6 +111,7 @@ impl BrowserCore {
         if count > 0 {
             self.last_pressure = Some(Instant::now());
             self.engine.trigger_memory_pressure();
+            self.ram_monitor.trim();
         }
         count
     }
@@ -254,6 +255,10 @@ impl BrowserCore {
         ) {
             self.last_pressure = Some(Instant::now());
             self.engine.trigger_memory_pressure();
+        }
+        // Hand freed memory back to Windows, but do not page out buffers of a playing video.
+        if hibernated > 0 && !visible_media_playing {
+            self.ram_monitor.trim();
         }
 
         hibernated

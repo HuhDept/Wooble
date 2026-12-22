@@ -40,6 +40,7 @@ use crate::dom::document::{Document, RenderingUpdateReason};
 use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
@@ -232,6 +233,8 @@ impl IntersectionObserver {
     pub(crate) fn new_lazy_load(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
         let mut init = IntersectionObserverInit::empty();
         init.scrollMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
+        // The scroll margin only applies to nested scroll containers, not to the viewport.
+        init.rootMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
 
         Self::new(
             cx,
@@ -458,12 +461,23 @@ impl IntersectionObserver {
                 // `queued_entries` is a Rust Vec, so no page script can
                 // interfere with the iteration.
                 for entry in &queued_entries {
+                    if let Some(media) = entry.Target().downcast::<HTMLMediaElement>() {
+                        // Media without a box never intersects, but pages use it as a source
+                        // for canvases, so it loads at once.
+                        if media.has_deferred_load() &&
+                            (entry.IsIntersecting() ||
+                                media.upcast::<Node>().border_box(cx).is_none())
+                        {
+                            media.resume_deferred_load(cx);
+                        }
+                        continue;
+                    }
                     // Step 1. If entry.isIntersecting is true, ...
                     if !entry.IsIntersecting() {
                         continue;
                     }
                     let target = entry.Target();
-                    // Servo only lazy loads iframes so far.
+                    // Besides media, Servo only lazy loads iframes so far.
                     let Some(iframe) = target.downcast::<HTMLIFrameElement>() else {
                         continue;
                     };

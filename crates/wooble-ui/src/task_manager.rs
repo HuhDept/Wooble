@@ -106,7 +106,7 @@ pub(crate) fn render_task_manager(
 
             ui.add_space(8.0);
             let current = (
-                policy.ram_budget_mib.unwrap_or(2048),
+                policy.ram_budget_mib.unwrap_or(512),
                 policy.max_active_tabs,
                 (policy.hibernate_after_secs / 60).max(1),
             );

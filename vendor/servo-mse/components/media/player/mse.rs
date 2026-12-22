@@ -78,7 +78,6 @@ pub trait MediaSource: Send + MallocSizeOf {
 
     fn on_source_open(&self, callback: MseCallback);
     fn on_source_ended(&self, callback: MseCallback);
-    fn on_source_close(&self, callback: MseCallback);
 
     fn as_any(&self) -> &dyn Any;
 }

@@ -18,6 +18,7 @@ use html5ever::{LocalName, Prefix, local_name};
 use http::StatusCode;
 use http::header::HeaderMap;
 use js::context::{JSContext, NoGC};
+use js::jsapi::{AddAssociatedMemory, JSObject, MemoryUse, RemoveAssociatedMemory};
 use js::realm::CurrentRealm;
 use layout_api::MediaFrame;
 use net_traits::fetch::fetch_controller::FetchController;
@@ -29,6 +30,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::InheritTypes::{
     ElementTypeId, HTMLElementTypeId, HTMLMediaElementTypeId, NodeTypeId,
 };
+use script_bindings::reflector::DomObject;
 use script_bindings::weakref::WeakRef;
 use servo_base::generic_channel::{self};
 use servo_config::pref;
@@ -89,7 +91,7 @@ use crate::dom::medialist::MediaList;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mse::mediasource::MediaSource;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
+use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::Promise;
 use crate::dom::rules_for_rendering::{
@@ -221,6 +223,11 @@ pub(crate) struct HTMLMediaElement {
     #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
     player: DomRefCell<Option<Arc<Mutex<dyn Player>>>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "only a pointer"]
+    player_memory: RefCell<Option<DroppablePlayerMemory>>,
+    /// The media source attached to `player`.
+    media_source: MutNullableDom<MediaSource>,
     #[conditional_malloc_size_of]
     #[no_trace]
     video_renderer: Arc<Mutex<MediaFrameRenderer>>,
@@ -260,6 +267,9 @@ pub(crate) struct HTMLMediaElement {
     /// URL of the media resource, if any.
     #[no_trace]
     resource_url: DomRefCell<Option<ServoUrl>>,
+    /// The resource of a load that waits until the media is played or gets near the viewport.
+    #[no_trace]
+    deferred_url: DomRefCell<Option<ServoUrl>>,
     /// URL of the media resource, if the resource is set through the src_object attribute and it
     /// is a blob.
     #[no_trace]
@@ -433,6 +443,8 @@ impl HTMLMediaElement {
             pending_play_promises: Default::default(),
             in_flight_play_promises_queue: Default::default(),
             player: Default::default(),
+            player_memory: RefCell::new(None),
+            media_source: Default::default(),
             video_renderer: Arc::new(Mutex::new(MediaFrameRenderer::new(
                 document.webview_id(),
                 document.window().paint_api().clone(),
@@ -449,6 +461,7 @@ impl HTMLMediaElement {
             seeking: Cell::new(false),
             current_seek_position: Cell::new(f64::NAN),
             resource_url: DomRefCell::new(None),
+            deferred_url: DomRefCell::new(None),
             blob_url: DomRefCell::new(None),
             played: DomRefCell::new(TimeRangesContainer::default()),
             audio_tracks_list: Default::default(),
@@ -556,6 +569,7 @@ impl HTMLMediaElement {
             return;
         }
         self.paused.set(true);
+        self.cancel_deferred_load(no_gc);
         if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
             current_fetch_context.cancel(CancelReason::Abort);
         }
@@ -847,6 +861,7 @@ impl HTMLMediaElement {
         if self.network_state.get() == NetworkState::Empty {
             self.invoke_resource_selection_algorithm(cx);
         }
+        self.resume_deferred_load(cx);
 
         // Step 2. If the playback has ended and the direction of playback is forwards, seek to the
         // earliest possible position of the media resource.
@@ -1275,7 +1290,7 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn load_from_src_object(&self, cx: &JSContext) {
+    fn load_from_src_object(&self, cx: &mut JSContext) {
         self.load_state.set(LoadState::LoadingFromSrcObject);
 
         // Step 9.object.1. Set the currentSrc attribute to the empty string.
@@ -1290,7 +1305,7 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn load_from_src_attribute(&self, cx: &JSContext, base_url: ServoUrl, src: &str) {
+    fn load_from_src_attribute(&self, cx: &mut JSContext, base_url: ServoUrl, src: &str) {
         self.load_state.set(LoadState::LoadingFromSrcAttribute);
 
         // Step 9.attribute.1. If the src attribute's value is the empty string, then end
@@ -1328,7 +1343,7 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
-    fn load_from_source_child(&self, cx: &JSContext, source: &HTMLSourceElement) {
+    fn load_from_source_child(&self, cx: &mut JSContext, source: &HTMLSourceElement) {
         self.load_state.set(LoadState::LoadingFromSourceChild);
 
         // Step 9.children.1. Let pointer be a position defined by two adjacent nodes in the media
@@ -1632,7 +1647,97 @@ impl HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
-    fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
+    fn resource_fetch_algorithm(&self, cx: &mut JSContext, resource: Resource) {
+        if let Resource::Url(url) = &resource &&
+            self.may_defer_loading(url)
+        {
+            self.defer_loading(cx, url.clone());
+            return;
+        }
+        self.start_resource_fetch(cx, resource);
+    }
+
+    /// Whether creating the player can wait: every player costs about 100 MB and 36 threads.
+    fn may_defer_loading(&self, url: &ServoUrl) -> bool {
+        // A page may revoke a blob URL right after setting it, so blobs are always read at once.
+        if url.scheme() == "blob" || !self.Paused() {
+            return false;
+        }
+        let autoplays = self.eligible_for_autoplay();
+        if self.Preload() == "none" && !autoplays {
+            return true;
+        }
+        // Videos wait until they get close to the viewport, unless they would be heard.
+        // shortcut: only the first load waits, a player is kept when its video scrolls away.
+        // Release those too if long feeds still use too much memory.
+        self.is::<HTMLVideoElement>() &&
+            self.upcast::<Node>().is_connected() &&
+            (!autoplays || self.is_muted())
+    }
+
+    /// Step 5.remote.1 of <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
+    fn defer_loading(&self, cx: &mut JSContext, url: ServoUrl) {
+        *self.deferred_url.borrow_mut() = Some(url);
+
+        // Step 5.remote.1.1. Set the networkState to NETWORK_IDLE.
+        self.network_state.set(NetworkState::Idle);
+
+        // Step 5.remote.1.2. Queue a media element task given the media element to fire
+        // an event named suspend at the element.
+        self.queue_media_element_task_to_fire_event(atom!("suspend"));
+
+        // Step 5.remote.1.3. Queue a media element task given the media element to set
+        // the element's delaying-the-load-event flag to false. This stops delaying the
+        // load event.
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(queue_delay_load_event: move |cx| {
+                let this = this.root();
+                if generation_id != this.generation_id.get() {
+                    return;
+                }
+
+                this.delay_load_event(cx, false);
+            }));
+
+        self.load_deferred_when_near_viewport(cx);
+    }
+
+    fn load_deferred_when_near_viewport(&self, cx: &mut JSContext) {
+        if self.deferred_url.borrow().is_some() &&
+            self.is::<HTMLVideoElement>() &&
+            self.upcast::<Node>().is_connected() &&
+            (self.Preload() != "none" || self.eligible_for_autoplay())
+        {
+            self.owner_document()
+                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast::<Element>());
+        }
+    }
+
+    pub(crate) fn has_deferred_load(&self) -> bool {
+        self.deferred_url.borrow().is_some()
+    }
+
+    fn cancel_deferred_load(&self, no_gc: &NoGC) -> Option<ServoUrl> {
+        let url = self.deferred_url.borrow_mut().take()?;
+        self.owner_document()
+            .stop_intersection_observing_a_lazy_loading_element(no_gc, self.upcast::<Element>());
+        Some(url)
+    }
+
+    /// Continue a load that [`Self::defer_loading`] put off, if there is one.
+    pub(crate) fn resume_deferred_load(&self, cx: &JSContext) {
+        if let Some(url) = self.cancel_deferred_load(cx.no_gc()) {
+            self.network_state.set(NetworkState::Loading);
+            self.start_resource_fetch(cx, Resource::Url(url));
+        }
+    }
+
+    fn start_resource_fetch(&self, cx: &JSContext, resource: Resource) {
         if let Err(e) = self.create_media_player(&resource) {
             error!("Create media player error {:?}", e);
             self.resource_selection_algorithm_failure_steps(cx);
@@ -1650,47 +1755,6 @@ impl HTMLMediaElement {
         match resource {
             Resource::MediaSource(source) => self.attach_media_source(cx, &source),
             Resource::Url(url) => {
-                // Step 5.remote.1. Optionally, run the following substeps. This is the expected
-                // behavior if the user agent intends to not attempt to fetch the resource until the
-                // user requests it explicitly (e.g. as a way to implement the preload attribute's
-                // none keyword).
-                if self.Preload() == "none" && !self.autoplaying.get() {
-                    // Step 5.remote.1.1. Set the networkState to NETWORK_IDLE.
-                    self.network_state.set(NetworkState::Idle);
-
-                    // Step 5.remote.1.2. Queue a media element task given the media element to fire
-                    // an event named suspend at the element.
-                    self.queue_media_element_task_to_fire_event(atom!("suspend"));
-
-                    // Step 5.remote.1.3. Queue a media element task given the media element to set
-                    // the element's delaying-the-load-event flag to false. This stops delaying the
-                    // load event.
-                    let this = Trusted::new(self);
-                    let generation_id = self.generation_id.get();
-
-                    self.owner_global()
-                        .task_manager()
-                        .media_element_task_source()
-                        .queue(task!(queue_delay_load_event: move |cx| {
-                            let this = this.root();
-                            if generation_id != this.generation_id.get() {
-                                return;
-                            }
-
-                            this.delay_load_event(cx, false);
-                        }));
-
-                    // TODO Steps 5.remote.1.4. Wait for the task to be run.
-                    // FIXME(nox): Somehow we should wait for the task from previous
-                    // step to be ran before continuing.
-
-                    // TODO Steps 5.remote.1.5-5.remote.1.7.
-                    // FIXME(nox): Wait for an implementation-defined event and
-                    // then continue with the normal set of steps instead of just
-                    // returning.
-                    return;
-                }
-
                 *self.resource_url.borrow_mut() = Some(url);
 
                 // Steps 5.remote.2-5.remote.8
@@ -1838,6 +1902,7 @@ impl HTMLMediaElement {
         // element.
         self.generation_id.set(self.generation_id.get() + 1);
 
+        self.cancel_deferred_load(cx.no_gc());
         self.load_state.set(LoadState::NotLoaded);
         *self.source_children_pointer.borrow_mut() = None;
         self.current_source_child.set(None);
@@ -1880,8 +1945,9 @@ impl HTMLMediaElement {
                 current_fetch_context.cancel(CancelReason::Abort);
             }
 
-            // TODO Step 7.3. If the media element's assigned media provider object is a MediaSource
+            // Step 7.3. If the media element's assigned media provider object is a MediaSource
             // object, then detach it.
+            // Done by `reset_media_player` above.
 
             // Step 7.4. Forget the media element's media-resource-specific tracks.
             self.AudioTracks(cx).clear();
@@ -2253,6 +2319,11 @@ impl HTMLMediaElement {
     }
 
     fn attach_media_source(&self, cx: &JSContext, source: &MediaSource) {
+        if !source.prepare_attach() {
+            self.resource_selection_algorithm_failure_steps(cx);
+            return;
+        }
+        self.media_source.set(Some(source));
         let result = self.player.borrow().as_ref().unwrap().lock().unwrap()
             .attach_media_source(source.backend());
         if result.is_err() {
@@ -2367,6 +2438,9 @@ impl HTMLMediaElement {
         };
 
         *self.player.borrow_mut() = Some(player);
+        // Release the old report first, if there is one.
+        self.player_memory.take();
+        *self.player_memory.borrow_mut() = Some(DroppablePlayerMemory::new(self));
 
         let task_source = self
             .owner_global()
@@ -2395,6 +2469,10 @@ impl HTMLMediaElement {
         }
 
         *self.player.borrow_mut() = None;
+        self.player_memory.take();
+        if let Some(source) = self.media_source.take() {
+            source.detached();
+        }
         self.video_renderer.lock().unwrap().reset();
         *self.event_handler.borrow_mut() = None;
 
@@ -3596,9 +3674,10 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-currenttime>
-    fn SetCurrentTime(&self, _cx: &mut JSContext, time: Finite<f64>) {
+    fn SetCurrentTime(&self, cx: &mut JSContext, time: Finite<f64>) {
         if self.ready_state.get() == ReadyState::HaveNothing {
             self.default_playback_start_position.set(*time);
+            self.resume_deferred_load(cx);
         } else {
             self.official_playback_position.set(*time);
             self.seek(*time, /* approximate_for_speed */ false);
@@ -3773,7 +3852,9 @@ impl VirtualMethods for HTMLMediaElement {
             },
             local_name!("autoplay") | local_name!("loop") => {
                 self.update_keep_alive();
+                self.load_deferred_when_near_viewport(cx);
             },
+            local_name!("preload") => self.load_deferred_when_near_viewport(cx),
             local_name!("controls") => {
                 if mutation.new_value(attr).is_some() {
                     self.render_controls(cx);
@@ -3785,11 +3866,26 @@ impl VirtualMethods for HTMLMediaElement {
         };
     }
 
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        self.super_type().unwrap().bind_to_tree(cx, context);
+
+        self.load_deferred_when_near_viewport(cx);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource:remove-an-element-from-a-document>
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
 
         self.remove_controls(cx);
+
+        if self.has_deferred_load() {
+            // The observer would keep the removed element alive.
+            self.owner_document()
+                .stop_intersection_observing_a_lazy_loading_element(
+                    cx.no_gc(),
+                    self.upcast::<Element>(),
+                );
+        }
 
         // Step 1. Await a stable state, allowing the task that removed the media element from the Document to continue.
         // The synchronous section consists of all the remaining steps of this algorithm.
@@ -3905,6 +4001,36 @@ impl MicrotaskRunnable for MediaElementMicrotask {
                 }
             },
         }
+    }
+}
+
+/// Tells the garbage collector how much a player weighs. Otherwise it sees a removed media
+/// element as a few kilobytes and leaves its player in memory for minutes.
+struct DroppablePlayerMemory {
+    /// The media element, which owns this value. Compacting garbage collection is off, so the
+    /// object never moves.
+    object: *mut JSObject,
+}
+
+#[expect(unsafe_code)]
+impl DroppablePlayerMemory {
+    /// Less than the real size, so that a single video does not raise the limit up to which other
+    /// garbage may pile up too far.
+    const SIZE: usize = 32 * 1024 * 1024;
+
+    fn new(element: &HTMLMediaElement) -> Self {
+        let object = element.reflector().get_jsobject().get();
+        // Safety: the reflector of a live element is a valid object.
+        unsafe { AddAssociatedMemory(object, Self::SIZE, MemoryUse::DOMBinding) };
+        Self { object }
+    }
+}
+
+#[expect(unsafe_code)]
+impl Drop for DroppablePlayerMemory {
+    fn drop(&mut self) {
+        // Safety: the object is valid until its finalizer, which drops the element, returns.
+        unsafe { RemoveAssociatedMemory(self.object, Self::SIZE, MemoryUse::DOMBinding) };
     }
 }
 

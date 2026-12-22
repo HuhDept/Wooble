@@ -794,6 +794,7 @@ impl Paint {
             if let Some(mut painter) = self.maybe_painter_mut(*painter_id) {
                 painter.handle_new_webrender_frame_ready(*repaint_needed);
                 painter.flush_pending_async_image_frame();
+                painter.release_graphics_if_hidden();
             }
         }
     }

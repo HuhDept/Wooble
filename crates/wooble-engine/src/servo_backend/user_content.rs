@@ -38,6 +38,10 @@ impl TabUserContent {
             let svg_fix = Rc::new(UserScript::from(include_str!("../svg_fix.js").to_owned()));
             manager.add_script(svg_fix.clone());
             self.scripts.push(svg_fix);
+            let animation_fix =
+                Rc::new(UserScript::from(include_str!("../animation_fix.js").to_owned()));
+            manager.add_script(animation_fix.clone());
+            self.scripts.push(animation_fix);
             let is_youtube =
                 self.host == "youtube.com" || self.host.ends_with(".youtube.com");
             if is_youtube {

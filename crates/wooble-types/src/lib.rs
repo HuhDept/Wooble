@@ -108,7 +108,7 @@ impl Default for MemoryPolicy {
     fn default() -> Self {
         Self {
             hibernate_after_secs: 180,
-            ram_budget_mib: Some(2048),
+            ram_budget_mib: Some(512),
             max_active_tabs: 4,
             keep_alive: vec!["music.*".into(), "web.telegram.org".into(), "localhost".into()],
             suspend_media_in_bg: true,
