@@ -15,6 +15,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use wooble_types::tr;
+
 /// Unique identifier for a tracked download item.
 pub type DownloadId = u64;
 
@@ -531,7 +533,7 @@ impl DownloadManager {
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Completed;
                         item.headers = DownloadRequestHeaders::default();
-                        toasts.push(format!("Загружено: {}", item.filename));
+                        toasts.push(tr!("Загружено: {}", "Downloaded: {}", item.filename));
                     }
                 }
                 WorkerEvent::Failed { id, error } => {
@@ -539,7 +541,7 @@ impl DownloadManager {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Failed(error.clone());
-                        toasts.push(format!("Не удалось загрузить {}: {}", item.filename, error));
+                        toasts.push(tr!("Не удалось загрузить {}: {}", "Could not download {}: {}", item.filename, error));
                     }
                 }
                 WorkerEvent::IsPage { id } => {
@@ -554,7 +556,7 @@ impl DownloadManager {
                     if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                         item.speed_bytes_per_sec = 0.0;
                         item.status = DownloadStatus::Cancelled;
-                        toasts.push(format!("Загрузка отменена: {}", item.filename));
+                        toasts.push(tr!("Загрузка отменена: {}", "Download cancelled: {}", item.filename));
                     }
                 }
             }
@@ -1480,7 +1482,7 @@ mod tests {
         assert!(!target_path.exists());
         assert!(!part_path(&target_path).exists());
         assert!(
-            toasts.iter().any(|t| t.contains("отменена")),
+            toasts.iter().any(|t| t.contains(tr("отменена", "cancelled"))),
             "expected cancellation toast, got: {toasts:?}"
         );
     }

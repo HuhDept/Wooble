@@ -47,7 +47,7 @@ impl BrowserCore {
             }
             RuleDecision::Redirect(target) => {
                 let title = derive_title(&target);
-                self.push_toast(format!("Перенаправлено на {}", extract_host(&target)));
+                self.push_toast(tr!("Перенаправлено на {}", "Redirected to {}", extract_host(&target)));
                 (target, title)
             }
             RuleDecision::Block => {
@@ -57,8 +57,8 @@ impl BrowserCore {
                 } else {
                     req.host.clone()
                 };
-                self.push_toast(format!("Защита заблокировала {host}"));
-                (format!("wooble://blocked/{host}"), format!("Заблокировано: {host}"))
+                self.push_toast(tr!("Защита заблокировала {host}", "Protection blocked {host}"));
+                (format!("wooble://blocked/{host}"), tr!("Заблокировано: {host}", "Blocked: {host}"))
             }
         };
 

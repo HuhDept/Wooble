@@ -13,7 +13,7 @@ use wooble_engine::{
     BackendKind, EngineCursor, EngineInput, EngineKey, EngineModifiers, EngineMouseButton,
     FrameBuffer, ImeArea, is_internal_url,
 };
-use wooble_types::ScriptEngine;
+use wooble_types::{ScriptEngine, tr};
 
 use crate::internal_pages::{
     LibraryAction, LibraryPageState, apply_library_actions, render_bookmarks_page,
@@ -469,7 +469,7 @@ pub fn render_viewport(
             ViewportAction::PreviewTheme(source) => {
                 match script.preview_theme(source) {
                     Ok(()) => ui.ctx().request_repaint(),
-                    Err(_) => core.push_toast("Не удалось применить тему"),
+                    Err(_) => core.push_toast(tr("Не удалось применить тему", "Could not apply the theme")),
                 }
             }
         }
@@ -538,7 +538,7 @@ fn render_pane(
                     .inner_margin(Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let badge = if is_primary { "Основная" } else { "Вторая" };
+                            let badge = if is_primary { tr("Основная", "Primary") } else { tr("Вторая", "Secondary") };
                             let badge_fg = if is_primary {
                                 palette.accent
                             } else {
@@ -558,13 +558,13 @@ fn render_pane(
                             );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Закрыть Split").clicked() {
+                                if ui.small_button(tr("Закрыть Split", "Close Split")).clicked() {
                                     actions.push(ViewportAction::CloseSplit);
                                 }
-                                if ui.small_button("Поменять").clicked() {
+                                if ui.small_button(tr("Поменять", "Swap")).clicked() {
                                     actions.push(ViewportAction::SwapSplit);
                                 }
-                                if !is_primary && ui.small_button("Перейти").clicked() {
+                                if !is_primary && ui.small_button(tr("Перейти", "Go to")).clicked() {
                                     actions.push(ViewportAction::FocusSplit(tab.id));
                                 }
                             });
@@ -768,7 +768,7 @@ fn render_live_servo_surface(
                     ui.spinner();
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new(format!("Loading {} via Servo 0.9.0…", tab.host()))
+                        RichText::new(tr!("Servo 0.9.0 загружает {}…", "Loading {} via Servo 0.9.0…", tab.host()))
                             .strong()
                             .color(palette.fg),
                     );
@@ -1070,7 +1070,7 @@ fn render_blocked_interstitial(
         .inner_margin(Margin::same(20))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Заблокировано защитой Wooble")
+                RichText::new(tr("Заблокировано защитой Wooble", "Blocked by Wooble protection"))
                     .monospace()
                     .size(11.0)
                     .strong()
@@ -1078,7 +1078,7 @@ fn render_blocked_interstitial(
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("Соединение с {blocked_host} не открыто"))
+                RichText::new(tr!("Соединение с {blocked_host} не открыто", "The connection to {blocked_host} was not opened"))
                     .heading()
                     .strong()
                     .color(palette.fg),
@@ -1086,7 +1086,7 @@ fn render_blocked_interstitial(
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Правило `on request` в вашем .wbl запретило этот адрес. Со страницы ничего не загружено.",
+                    tr("Правило `on request` в вашем .wbl запретило этот адрес. Со страницы ничего не загружено.", "An `on request` rule in your .wbl forbids this address. Nothing was loaded from the page."),
                 )
                 .color(palette.muted),
             );
@@ -1096,7 +1096,7 @@ fn render_blocked_interstitial(
                     && ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Назад").strong().color(palette.accent_fg),
+                                RichText::new(tr("Назад", "Back")).strong().color(palette.accent_fg),
                             )
                             .fill(palette.accent)
                             .stroke(Stroke::NONE)
@@ -1106,7 +1106,7 @@ fn render_blocked_interstitial(
                 {
                     actions.push(ViewportAction::GoBack(tab.id));
                 }
-                if ui.button("Изменить правила .wbl (Ctrl+E)").clicked() {
+                if ui.button(tr("Изменить правила .wbl (Ctrl+E)", "Edit the .wbl rules (Ctrl+E)")).clicked() {
                     actions.push(ViewportAction::OpenEditor);
                 }
             });
@@ -1152,7 +1152,7 @@ fn render_start_page(
             ui.painter().rect_filled(rect, palette.pill_radius(), fill);
             icons::paint(ui.painter(), Icon::Search, egui::pos2(rect.left() + 26.0, rect.center().y), 19.0, palette.muted);
             let text = Rect::from_min_max(egui::pos2(rect.left() + 48.0, rect.top()), rect.right_bottom() - Vec2::new(18.0, 0.0));
-            let label = "Поиск, адрес или команда";
+            let label = tr("Поиск, адрес или команда", "Search, address or command");
             text_line(ui.painter(), text, Align::Min, label, egui::FontId::proportional(palette.font_size + 3.0), palette.muted);
             text_line(ui.painter(), text, Align::Max, "Ctrl+K", egui::FontId::proportional(palette.font_size - 1.0), palette.muted);
             search.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, label));
@@ -1187,7 +1187,7 @@ fn render_start_page(
             }
 
             if !sleeping.is_empty() {
-                ui.label(RichText::new("Продолжить").font(semibold(ui.ctx(), palette.font_size)).color(palette.fg));
+                ui.label(RichText::new(tr("Продолжить", "Continue")).font(semibold(ui.ctx(), palette.font_size)).color(palette.fg));
                 ui.add_space(4.0);
                 let gap = 12.0;
                 let columns = if width >= 600.0 { 3 } else { 1 };
@@ -1235,14 +1235,14 @@ fn render_start_page(
                     }
                 };
                 let link = |text: &str| egui::Button::new(RichText::new(text).color(palette.muted)).fill(Color32::TRANSPARENT);
-                for (label, url) in [("История", "wooble://history"), ("Закладки", "wooble://bookmarks")] {
+                for (label, url) in [(tr("История", "History"), "wooble://history"), (tr("Закладки", "Bookmarks"), "wooble://bookmarks")] {
                     fit(ui, label);
                     if ui.add(link(label)).clicked() {
                         actions.push(ViewportAction::Navigate { tab_id: tab.id, url: url.into() });
                     }
                 }
-                fit(ui, "Тема");
-                ui.menu_button(RichText::new("Тема").color(palette.muted), |ui| {
+                fit(ui, tr("Тема", "Theme"));
+                ui.menu_button(RichText::new(tr("Тема", "Theme")).color(palette.muted), |ui| {
                     for preset in crate::presets::PRESETS {
                         if ui.button(preset.name).clicked() {
                             actions.push(ViewportAction::PreviewTheme(preset.source));
@@ -1250,38 +1250,38 @@ fn render_start_page(
                         }
                     }
                 });
-                fit(ui, "Настройки .wbl");
-                if ui.add(link("Настройки .wbl")).clicked() {
+                fit(ui, tr("Настройки .wbl", ".wbl settings"));
+                if ui.add(link(tr("Настройки .wbl", ".wbl settings"))).clicked() {
                     actions.push(ViewportAction::OpenEditor);
                 }
-                fit(ui, "Импорт из Chrome или Edge");
+                fit(ui, tr("Импорт из Chrome или Edge", "Import from Chrome or Edge"));
                 render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
-                fit(ui, "Скачать списки блокировки");
+                fit(ui, tr("Скачать списки блокировки", "Download blocklists"));
                 if library_state.offer_filter_lists
                     && ui
-                        .add(link("Скачать списки блокировки"))
-                        .on_hover_text("Сейчас работает только встроенный список. Скачать EasyList, EasyPrivacy и Peter Lowe")
+                        .add(link(tr("Скачать списки блокировки", "Download blocklists")))
+                        .on_hover_text(tr("Сейчас работает только встроенный список. Скачать EasyList, EasyPrivacy и Peter Lowe", "Only the built-in list is active now. Download EasyList, EasyPrivacy and Peter Lowe"))
                         .clicked()
                 {
                     library_actions.push(LibraryAction::DownloadFilterLists);
                 }
                 #[cfg(windows)]
-                fit(ui, "Сделать браузером по умолчанию");
+                fit(ui, tr("Сделать браузером по умолчанию", "Make default browser"));
                 #[cfg(windows)]
                 if ui
                     .add(link(if library_state.is_windows_registered() {
-                        "Браузер по умолчанию"
+                        tr("Браузер по умолчанию", "Default browser")
                     } else {
-                        "Сделать браузером по умолчанию"
+                        tr("Сделать браузером по умолчанию", "Make default browser")
                     }))
-                    .on_hover_text("Откроет параметры Windows")
+                    .on_hover_text(tr("Откроет параметры Windows", "Opens Windows Settings"))
                     .clicked()
                 {
                     library_actions.push(LibraryAction::RegisterDefaultBrowser);
                 }
                 let version = concat!("Wooble ", env!("CARGO_PKG_VERSION"));
                 fit(ui, version);
-                if ui.add(link(version)).on_hover_text("Открыть страницу выпусков").clicked() {
+                if ui.add(link(version)).on_hover_text(tr("Открыть страницу выпусков", "Open the releases page")).clicked() {
                     let url = "https://github.com/HuhDept/Wooble/releases".into();
                     actions.push(ViewportAction::Navigate { tab_id: tab.id, url });
                 }
@@ -1303,13 +1303,13 @@ fn render_welcome(
         ui.add_space(10.0);
         ui.label(RichText::new(title).font(semibold(ui.ctx(), palette.font_size)).color(palette.fg));
     };
-    ui.label(RichText::new("Добро пожаловать в Wooble").font(semibold(ui.ctx(), palette.font_size + 12.0)).color(palette.fg));
-    ui.label(RichText::new("Несколько шагов. Любой можно пропустить.").color(palette.muted));
+    ui.label(RichText::new(tr("Добро пожаловать в Wooble", "Welcome to Wooble")).font(semibold(ui.ctx(), palette.font_size + 12.0)).color(palette.fg));
+    ui.label(RichText::new(tr("Несколько шагов. Любой можно пропустить.", "A few steps. You can skip any of them.")).color(palette.muted));
 
-    step(ui, "Перенести закладки и историю");
+    step(ui, tr("Перенести закладки и историю", "Bring your bookmarks and history"));
     render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
 
-    step(ui, "Выбрать тему");
+    step(ui, tr("Выбрать тему", "Choose a theme"));
     ui.horizontal_wrapped(|ui| {
         for preset in crate::presets::PRESETS {
             if ui.button(preset.name).clicked() {
@@ -1318,27 +1318,27 @@ fn render_welcome(
         }
     });
 
-    step(ui, "Блокировка рекламы и трекеров");
+    step(ui, tr("Блокировка рекламы и трекеров", "Ad and tracker blocking"));
     if library_state.offer_filter_lists {
-        if ui.button("Скачать списки EasyList, EasyPrivacy и Peter Lowe").clicked() {
+        if ui.button(tr("Скачать списки EasyList, EasyPrivacy и Peter Lowe", "Download the EasyList, EasyPrivacy and Peter Lowe lists")).clicked() {
             library_actions.push(LibraryAction::DownloadFilterLists);
         }
     } else {
-        ui.label(RichText::new("Списки скачиваются или уже установлены.").color(palette.muted));
+        ui.label(RichText::new(tr("Списки скачиваются или уже установлены.", "The lists are downloading or already installed.")).color(palette.muted));
     }
 
     #[cfg(windows)]
     {
-        step(ui, "Браузер по умолчанию");
+        step(ui, tr("Браузер по умолчанию", "Default browser"));
         if library_state.is_windows_registered() {
-            ui.label(RichText::new("Wooble зарегистрирован в Windows.").color(palette.muted));
-        } else if ui.button("Сделать Wooble браузером по умолчанию").clicked() {
+            ui.label(RichText::new(tr("Wooble зарегистрирован в Windows.", "Wooble is registered in Windows.")).color(palette.muted));
+        } else if ui.button(tr("Сделать Wooble браузером по умолчанию", "Make Wooble the default browser")).clicked() {
             library_actions.push(LibraryAction::RegisterDefaultBrowser);
         }
     }
 
     ui.add_space(22.0);
-    let start = egui::Button::new(RichText::new("Начать").strong().color(palette.accent_fg)).fill(palette.accent);
+    let start = egui::Button::new(RichText::new(tr("Начать", "Start")).strong().color(palette.accent_fg)).fill(palette.accent);
     if ui.add(start).clicked() {
         library_state.welcome = false;
     }
@@ -1362,21 +1362,21 @@ fn render_empty_state(ui: &mut Ui, palette: &UiPalette, actions: &mut Vec<Viewpo
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("Пусто")
+                        RichText::new(tr("Пусто", "Empty"))
                             .size(palette.font_size + 8.0)
                             .strong()
                             .color(palette.fg),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("В этом пространстве нет вкладок.")
+                        RichText::new(tr("В этом пространстве нет вкладок.", "This workspace has no tabs."))
                             .color(palette.muted),
                     );
                     ui.add_space(14.0);
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Новая вкладка")
+                                RichText::new(tr("Новая вкладка", "New tab"))
                                     .strong()
                                     .color(palette.accent_fg),
                             )

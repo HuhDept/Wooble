@@ -10,6 +10,7 @@ use egui::{
 use wooble_core::downloads::{
     DownloadId, DownloadItem, DownloadManager, DownloadStatus, format_bytes, open_in_file_manager,
 };
+use wooble_types::tr;
 
 use crate::icons::{self, Icon};
 use crate::theme::{UiPalette, with_alpha};
@@ -40,11 +41,11 @@ pub fn render_downloads_button(
     };
 
     let hover_tip = if active > 0 {
-        format!("Загрузки, идёт: {active}")
+        tr!("Загрузки, идёт: {active}", "Downloads, in progress: {active}")
     } else if total > 0 {
-        format!("Загрузки: {total}")
+        tr!("Загрузки: {total}", "Downloads: {total}")
     } else {
-        "Загрузки".to_string()
+        tr("Загрузки", "Downloads").to_string()
     };
 
     let btn = icons::button(ui, Icon::Download, 30.0, true, active > 0 || has_completed, palette, &hover_tip);
@@ -78,7 +79,7 @@ pub fn render_downloads_button(
                 // Header row: title + Folder & Clear buttons.
                 let has_finished = downloads.items().iter().any(|item| !item.is_active());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Загрузки").strong().color(palette.fg));
+                    ui.label(RichText::new(tr("Загрузки", "Downloads")).strong().color(palette.fg));
                     if total > 0 {
                         ui.label(
                             RichText::new(format!("({total})"))
@@ -90,12 +91,12 @@ pub fn render_downloads_button(
                         ui.spacing_mut().item_spacing.x = 5.0;
                         if action_button(
                             ui,
-                            "Очистить",
+                            tr("Очистить", "Clear"),
                             has_finished,
                             palette.muted,
                             palette.surface_hover,
                             palette,
-                            "Убрать завершённые",
+                            tr("Убрать завершённые", "Remove finished downloads"),
                         )
                         .clicked()
                         {
@@ -103,12 +104,12 @@ pub fn render_downloads_button(
                         }
                         if action_button(
                             ui,
-                            "Папка",
+                            tr("Папка", "Folder"),
                             true,
                             palette.fg,
                             palette.surface_hover,
                             palette,
-                            "Открыть папку загрузок",
+                            tr("Открыть папку загрузок", "Open the downloads folder"),
                         )
                         .clicked()
                         {
@@ -129,7 +130,7 @@ pub fn render_downloads_button(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new("Загрузок пока нет.")
+                                RichText::new(tr("Загрузок пока нет.", "No downloads yet."))
                                     .small()
                                     .strong()
                                     .color(palette.muted),
@@ -138,7 +139,7 @@ pub fn render_downloads_button(
                             let folder_str = downloads.downloads_dir().display().to_string();
                             ui.add(
                                 Label::new(
-                                    RichText::new(format!("Папка: {folder_str}"))
+                                    RichText::new(tr!("Папка: {folder_str}", "Folder: {folder_str}"))
                                         .monospace()
                                         .size(10.5)
                                         .color(with_alpha(palette.muted, 200)),
@@ -190,10 +191,10 @@ fn render_download_row(
     open_path: &mut Option<PathBuf>,
 ) {
     let (badge_label, badge_fg, badge_bg) = match &item.status {
-        DownloadStatus::Downloading => ("Загружается", palette.accent, palette.accent_soft),
-        DownloadStatus::Completed => ("Готово", palette.success, palette.success_soft),
-        DownloadStatus::Failed(_) => ("Ошибка", palette.danger, palette.danger_soft),
-        DownloadStatus::Cancelled => ("Отменено", palette.warning, palette.warning_soft),
+        DownloadStatus::Downloading => (tr("Загружается", "Downloading"), palette.accent, palette.accent_soft),
+        DownloadStatus::Completed => (tr("Готово", "Done"), palette.success, palette.success_soft),
+        DownloadStatus::Failed(_) => (tr("Ошибка", "Failed"), palette.danger, palette.danger_soft),
+        DownloadStatus::Cancelled => (tr("Отменено", "Cancelled"), palette.warning, palette.warning_soft),
     };
 
     Frame::NONE
@@ -229,12 +230,12 @@ fn render_download_row(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if action_button(
                             ui,
-                            "Отменить",
+                            tr("Отменить", "Cancel"),
                             true,
                             palette.danger,
                             palette.danger_soft,
                             palette,
-                            "Отменить загрузку",
+                            tr("Отменить загрузку", "Cancel the download"),
                         )
                         .clicked()
                         {
@@ -263,12 +264,12 @@ fn render_download_row(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if action_button(
                             ui,
-                            "Показать",
+                            tr("Показать", "Show"),
                             true,
                             palette.accent,
                             palette.accent_soft,
                             palette,
-                            "Показать файл в папке",
+                            tr("Показать файл в папке", "Show the file in its folder"),
                         )
                         .clicked()
                         {
@@ -289,12 +290,12 @@ fn render_download_row(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if action_button(
                             ui,
-                            "Повторить",
+                            tr("Повторить", "Retry"),
                             true,
                             palette.accent,
                             palette.accent_soft,
                             palette,
-                            "Загрузить заново",
+                            tr("Загрузить заново", "Download again"),
                         )
                         .clicked()
                         {
@@ -318,12 +319,12 @@ fn render_download_row(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if action_button(
                             ui,
-                            "Повторить",
+                            tr("Повторить", "Retry"),
                             true,
                             palette.accent,
                             palette.accent_soft,
                             palette,
-                            "Загрузить заново",
+                            tr("Загрузить заново", "Download again"),
                         )
                         .clicked()
                         {
@@ -331,7 +332,7 @@ fn render_download_row(
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.label(
-                                RichText::new("Загрузка отменена")
+                                RichText::new(tr("Загрузка отменена", "Download cancelled"))
                                     .size(10.5)
                                     .color(palette.muted),
                             );

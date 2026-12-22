@@ -3,14 +3,15 @@ use std::path::PathBuf;
 use egui::{Context, Popup, PopupCloseBehavior, Rect, ScrollArea};
 use wooble_core::BrowserCore;
 use wooble_engine::{PageFilePicker, PageSelect, PageSelectItem, PageSelectOption};
+use wooble_types::tr;
 
 pub(crate) fn pick_files(frame: &eframe::Frame, request: &PageFilePicker) -> Option<Vec<PathBuf>> {
     let mut dialog = rfd::FileDialog::new()
         .set_parent(frame)
         .set_title(if request.directory {
-            "Выбор папки"
+            tr("Выбор папки", "Choose a folder")
         } else {
-            "Выбор файла"
+            tr("Выбор файла", "Choose a file")
         });
     if let Some(path) = request.current_paths.first() {
         if let Some(parent) = path.parent() {
@@ -24,7 +25,7 @@ pub(crate) fn pick_files(frame: &eframe::Frame, request: &PageFilePicker) -> Opt
         }
     }
     if !request.directory && !request.extensions.is_empty() {
-        dialog = dialog.add_filter("Поддерживаемые файлы", &request.extensions);
+        dialog = dialog.add_filter(tr("Поддерживаемые файлы", "Supported files"), &request.extensions);
     }
     match (request.directory, request.multiple) {
         (false, false) => dialog.pick_file().map(|path| vec![path]),
@@ -287,7 +288,7 @@ impl SelectPopup {
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
                             Some(true)
-                        } else if ui.button("Отмена").clicked() {
+                        } else if ui.button(tr("Отмена", "Cancel")).clicked() {
                             Some(false)
                         } else {
                             None

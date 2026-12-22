@@ -3,6 +3,7 @@
 pub struct WblPreset {
     pub name: &'static str,
     pub subtitle: &'static str,
+    pub subtitle_ru: &'static str,
     pub source: &'static str,
 }
 
@@ -10,6 +11,7 @@ pub const PRESETS: &[WblPreset] = &[
     WblPreset {
         name: "Midnight Vertical",
         subtitle: "Indigo dark · 224px vertical rail · compact bar",
+        subtitle_ru: "Тёмный индиго · боковая панель 224px · компактная строка",
         source: r#"theme "midnight" {
     bg: #0e1017
     surface: #161a24
@@ -27,6 +29,7 @@ pub const PRESETS: &[WblPreset] = &[
     WblPreset {
         name: "Nord Compact",
         subtitle: "Arctic frost · tight 204px rail · compact bar",
+        subtitle_ru: "Арктический холод · узкая панель 204px · компактная строка",
         source: r#"theme "nord" {
     bg: #242933
     surface: #2e3440
@@ -44,6 +47,7 @@ pub const PRESETS: &[WblPreset] = &[
     WblPreset {
         name: "Minimal Horizontal",
         subtitle: "Obsidian emerald · horizontal tab strip · spacious bar",
+        subtitle_ru: "Обсидиан и изумруд · вкладки сверху · просторная строка",
         source: r#"theme "minimal" {
     bg: #0b0d10
     surface: #14181f
@@ -61,6 +65,7 @@ pub const PRESETS: &[WblPreset] = &[
     WblPreset {
         name: "Forest Vertical",
         subtitle: "Deep green · 224px vertical rail · compact bar",
+        subtitle_ru: "Глубокий зелёный · боковая панель 224px · компактная строка",
         source: r#"theme "forest" {
     bg: #111a16
     surface: #1b2923
@@ -78,6 +83,7 @@ pub const PRESETS: &[WblPreset] = &[
     WblPreset {
         name: "Paper Daylight",
         subtitle: "Warm light · horizontal tabs · normal bar",
+        subtitle_ru: "Тёплая светлая · вкладки сверху · обычная строка",
         source: r#"theme "paper" {
     bg: #f3eee5
     surface: #fffaf2

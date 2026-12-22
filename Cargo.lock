@@ -10736,6 +10736,9 @@ dependencies = [
 [[package]]
 name = "wooble-types"
 version = "0.0.2-beta"
+dependencies = [
+ "sys-locale",
+]
 
 [[package]]
 name = "wooble-ui"

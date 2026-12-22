@@ -32,7 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use wooble_types::{RendererMode, RuleDecision};
+use wooble_types::{RendererMode, RuleDecision, tr};
 
 use crate::{
     DownloadHeaders, EngineCursor, EngineEvent, EngineInput, EngineKey, EngineModifiers,

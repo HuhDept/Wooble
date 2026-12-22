@@ -240,7 +240,7 @@ impl PrivateWorkerProxy {
         let lost = self.slots.values().filter(|info| !is_internal_url(&info.url));
         self.events.extend(lost.map(|info| EngineEvent::Crashed {
             tab_id: info.tab_id,
-            reason: "приватный процесс остановился, обновите вкладку".into(),
+            reason: tr("приватный процесс остановился, обновите вкладку", "the private process stopped, reload the tab").into(),
         }));
         self.shutdown();
     }

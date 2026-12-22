@@ -1,7 +1,7 @@
 use egui::{Context, Id, Popup, PopupCloseBehavior};
 use wooble_core::BrowserCore;
 use wooble_engine::PageContextMenu;
-use wooble_types::ScriptEngine;
+use wooble_types::{ScriptEngine, tr};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -160,21 +160,21 @@ pub(crate) fn render(ctx: &Context, core: &mut BrowserCore, script: &dyn ScriptE
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             for (enabled, label, command) in [
-                (tab.can_go_back(), "Назад", Command::Back),
-                (tab.can_go_forward(), "Вперёд", Command::Forward),
+                (tab.can_go_back(), tr("Назад", "Back"), Command::Back),
+                (tab.can_go_forward(), tr("Вперёд", "Forward"), Command::Forward),
                 (
                     menu.link_url.is_some(),
-                    "Копировать ссылку",
+                    tr("Копировать ссылку", "Copy link"),
                     Command::CopyLink,
                 ),
                 (
                     openable_link(&menu).is_some(),
-                    "Открыть в новой вкладке",
+                    tr("Открыть в новой вкладке", "Open in a new tab"),
                     Command::OpenTab,
                 ),
                 (
                     openable_link(&menu).is_some(),
-                    "Открыть в Split View",
+                    tr("Открыть в Split View", "Open in Split View"),
                     Command::OpenSplit,
                 ),
             ] {

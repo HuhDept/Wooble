@@ -355,6 +355,29 @@ fn in_window_private_workspace_isolates_profile_session_and_resets_engine() {
 }
 
 #[test]
+fn restored_built_in_pages_get_titles_in_the_current_language() {
+    let db_path = std::env::temp_dir().join(format!("wooble-titles-{}.sqlite3", std::process::id()));
+    let script = MockScript::default();
+    {
+        let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+        core.open_profile_at(&db_path);
+        for url in ["wooble://history", "https://example.org/"] {
+            let tab = core.open_tab(url, &script);
+            core.tab_mut(tab).unwrap().title = "Saved title".into();
+        }
+    }
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    core.open_profile_at(&db_path);
+    let titles: Vec<_> = core.tabs.iter().map(|tab| tab.title.as_str()).collect();
+    assert_eq!(titles, [tr("История", "History"), "Saved title"]);
+    drop(core);
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+}
+
+#[test]
 fn reopen_closed_tabs_dirty_form_protection_and_compact_rgb565_preview() {
     let mut script = MockScript::default();
     script.policy.hibernate_after_secs = 60;
@@ -549,7 +572,7 @@ fn typed_text_survives_every_way_to_sleep_a_tab() {
     core.apply_action(Action::HibernateCurrent, &script);
     assert!(!core.tab(form).unwrap().state.is_hibernated());
     assert_eq!(core.active_tab_id, Some(form));
-    assert!(core.toasts.last().unwrap().message.contains("несохранённый текст"));
+    assert!(core.toasts.last().unwrap().message.contains(tr("несохранённый текст", "unsaved text")));
 }
 
 #[test]

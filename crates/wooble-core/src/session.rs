@@ -5,14 +5,15 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use wooble_engine::is_internal_url;
 use wooble_storage::{
     BookmarkDetails, BookmarkRecord, ChromiumImportSummary, HistoryEntry, HistoryRecord, Profile,
     Session, SessionTab, SessionWorkspace, SitePrefs, Storage,
 };
 
-use wooble_types::{Action, TabOpenFilter, TabSnapshot};
+use wooble_types::{Action, TabOpenFilter, TabSnapshot, tr};
 
-use crate::{BrowserCore, HIBERNATED_TAB_RAM_MB, Tab, TabState, Workspace};
+use crate::{BrowserCore, HIBERNATED_TAB_RAM_MB, Tab, TabState, Workspace, derive_title};
 
 /// Default directory where Servo stores persistent cookies, localStorage, HSTS, and HTTP disk cache.
 pub fn default_servo_profile_dir() -> PathBuf {
@@ -120,7 +121,7 @@ impl BrowserCore {
                 saved.is_some()
             }
             Err(error) => {
-                self.push_toast(format!("Не удалось открыть профиль: {error}"));
+                self.push_toast(tr!("Не удалось открыть профиль: {error}", "Could not open the profile: {error}"));
                 false
             }
         }
@@ -128,11 +129,11 @@ impl BrowserCore {
 
     pub fn transfer_bookmarks(&mut self, path: PathBuf, import: bool) {
         let Some(profile) = &mut self.session else {
-            self.push_toast("Профиль недоступен");
+            self.push_toast(tr("Профиль недоступен", "The profile is unavailable"));
             return;
         };
         if profile.bookmark_transfer.is_some() {
-            self.push_toast("Закладки уже переносятся");
+            self.push_toast(tr("Закладки уже переносятся", "Bookmarks are already being transferred"));
             return;
         }
         profile.bookmark_transfer = Some(BookmarkTransfer {
@@ -159,13 +160,13 @@ impl BrowserCore {
                     profile.pending_start_bookmarks = None;
                     profile.bookmarks_page_query = None;
                     profile.pending_bookmarks_page = None;
-                    format!("Импортировано закладок: {count}")
+                    tr!("Импортировано закладок: {count}", "Bookmarks imported: {count}")
                 } else {
-                    format!("Экспортировано закладок: {count}")
+                    tr!("Экспортировано закладок: {count}", "Bookmarks exported: {count}")
                 }
             }
-            Ok(Err(error)) => format!("Не удалось перенести закладки: {error}"),
-            Err(TryRecvError::Disconnected) => "Перенос закладок прерван".into(),
+            Ok(Err(error)) => tr!("Не удалось перенести закладки: {error}", "Could not transfer bookmarks: {error}"),
+            Err(TryRecvError::Disconnected) => tr("Перенос закладок прерван", "Bookmark transfer was interrupted").into(),
             Err(TryRecvError::Empty) => return,
         };
         profile.bookmark_transfer = None;
@@ -180,11 +181,11 @@ impl BrowserCore {
         import_history: bool,
     ) {
         let Some(profile) = &mut self.session else {
-            self.push_toast("В приватном режиме профиль недоступен");
+            self.push_toast(tr("В приватном режиме профиль недоступен", "The profile is unavailable in private mode"));
             return;
         };
         if profile.chromium_import.is_some() {
-            self.push_toast("Импорт уже идёт");
+            self.push_toast(tr("Импорт уже идёт", "An import is already running"));
             return;
         }
         profile.chromium_import = Some(ChromiumImportTask {
@@ -193,7 +194,7 @@ impl BrowserCore {
                 .storage
                 .import_chromium_profile(profile_dir, import_bookmarks, import_history),
         });
-        self.push_toast(format!("Импортирую закладки и историю из {label}…"));
+        self.push_toast(tr!("Импортирую закладки и историю из {label}…", "Importing bookmarks and history from {label}…"));
     }
 
     pub fn is_importing_chromium(&self) -> bool {
@@ -222,13 +223,14 @@ impl BrowserCore {
                 profile.pending_history_page = None;
                 profile.bookmarks_page_query = None;
                 profile.pending_bookmarks_page = None;
-                format!(
+                tr!(
                     "Импорт из {label}. Закладок: {}, записей истории: {}",
+                    "Imported from {label}. Bookmarks: {}, history entries: {}",
                     summary.bookmarks_imported, summary.history_imported
                 )
             }
-            Ok(Err(error)) => format!("Не удалось импортировать из {label}: {error}"),
-            Err(TryRecvError::Disconnected) => format!("Импорт из {label} прерван"),
+            Ok(Err(error)) => tr!("Не удалось импортировать из {label}: {error}", "Could not import from {label}: {error}"),
+            Err(TryRecvError::Disconnected) => tr!("Импорт из {label} прерван", "The import from {label} was interrupted"),
             Err(TryRecvError::Empty) => return,
         };
         profile.chromium_import = None;
@@ -287,13 +289,13 @@ impl BrowserCore {
             tab.history = vec![tab.url.clone()];
             tab.history_index = 0;
         }
-        self.push_toast("История очищена");
+        self.push_toast(tr("История очищена", "History cleared"));
     }
 
     pub fn clear_site_data(&mut self) {
         match self.engine.clear_site_data() {
-            Ok(()) => self.push_toast("Cookies и данные сайтов удалены. Перезапустите Wooble, чтобы стереть остатки"),
-            Err(error) => self.push_toast(format!("Не удалось удалить данные сайтов: {error}")),
+            Ok(()) => self.push_toast(tr("Cookies и данные сайтов удалены. Перезапустите Wooble, чтобы стереть остатки", "Cookies and site data deleted. Restart Wooble to erase the rest")),
+            Err(error) => self.push_toast(tr!("Не удалось удалить данные сайтов: {error}", "Could not delete site data: {error}")),
         }
     }
 
@@ -572,7 +574,8 @@ impl BrowserCore {
                     saved.id,
                     saved.workspace_id,
                     saved.url.clone(),
-                    saved.title.clone(),
+                    // The system language may have changed since the session was saved.
+                    if is_internal_url(&saved.url) { derive_title(&saved.url) } else { saved.title.clone() },
                 );
                 tab.pinned = saved.pinned;
                 tab.js_enabled = saved.js_enabled;

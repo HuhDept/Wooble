@@ -2,7 +2,9 @@
 
 use crate::*;
 
-pub(crate) const UNSAVED_TEXT: &str = "Вкладка не усыплена: на ней есть несохранённый текст";
+pub(crate) fn unsaved_text() -> &'static str {
+    tr("Вкладка не усыплена: на ней есть несохранённый текст", "Tab kept awake: it has unsaved text")
+}
 
 impl BrowserCore {
     /// Immediately trigger Servo GC + cache purge, compact the OS heap / working set, and refresh memory report.
@@ -59,9 +61,9 @@ impl BrowserCore {
     /// Put a tab to sleep at the user's request and tell them the outcome.
     pub fn hibernate_tab_on_request(&mut self, id: u64) {
         if self.hibernate_tab(id) {
-            self.push_toast("Вкладка спит, её память освобождена");
+            self.push_toast(tr("Вкладка спит, её память освобождена", "The tab is asleep, its memory is freed"));
         } else if self.tab(id).is_some_and(|tab| tab.form_dirty) {
-            self.push_toast(UNSAVED_TEXT);
+            self.push_toast(unsaved_text());
         }
     }
 
