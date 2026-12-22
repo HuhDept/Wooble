@@ -547,6 +547,74 @@ mod tests {
 
     #[cfg(feature = "servo-backend")]
     #[test]
+    #[ignore = "runs Servo and needs the gstmse library that scripts/build-gstreamer-mse.py builds"]
+    fn media_source_playback_waits_at_buffer_gaps() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::media_source_playback_waits_at_buffer_gaps") { return; }
+        // 12 seconds of AV1 in fragments of 2 seconds. The brightness is the time in seconds times 15.
+        let video = include_bytes!("../tests/brightening-av1.mp4");
+        let page = r#"data:text/html,<video id=video muted></video><canvas id=canvas width=16 height=9></canvas><script>(async () => {
+            const data = new Uint8Array(VIDEO), view = new DataView(data.buffer), fragments = [];
+            const check = (ok, what) => { if (!ok) throw what; };
+            const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+            const once = (target, type) => new Promise((done) => target.addEventListener(type, done, { once: true }));
+            for (let at = 0; at < data.length; at += view.getUint32(at)) {
+                if (view.getUint32(at + 4) === 0x6d6f6f66) fragments.push(at);
+            }
+            const append = async (from, to) => {
+                const done = once(buffer, 'updateend');
+                buffer.appendBuffer(data.slice(from, to));
+                await done;
+            };
+            const appendSeconds = async (from, to) => {
+                for (let i = from / 2; i < to / 2; i++) await append(fragments[i], fragments[i + 1] ?? data.length);
+            };
+            const checkPicture = async (time) => {
+                for (let i = 0; video.currentTime < time; i++) { check(i < 100, 'stuck at ' + video.currentTime); await wait(100); }
+                const context = canvas.getContext('2d');
+                context.drawImage(video, 0, 0, 16, 9);
+                const shown = context.getImageData(8, 4, 1, 1).data[1] / 1.164 / 15;
+                check(Math.abs(shown - video.currentTime) < 1, 'shows ' + shown + ' at ' + video.currentTime);
+            };
+            const source = new MediaSource();
+            video.src = URL.createObjectURL(source);
+            await once(source, 'sourceopen');
+            const buffer = source.addSourceBuffer('video/mp4; codecs="av01.0.04M.08"');
+            await append(0, fragments[0]);
+            await appendSeconds(0, 4);
+            source.duration = 12;
+            await appendSeconds(8, 12);
+            await wait(300);
+            check(source.duration === 12, 'duration ' + source.duration);
+            check(buffer.buffered.length === 2 && Math.abs(buffer.buffered.end(0) - 4) < 0.1, 'buffered');
+            video.play();
+            video.currentTime = 9;
+            await checkPicture(9.5);
+            video.currentTime = 2;
+            await checkPicture(2.5);
+            await appendSeconds(4, 8);
+            await checkPicture(5.5);
+            await checkPicture(8.5);
+        })().then(() => document.title = 'passed', (error) => document.title = 'failed: ' + error)</script>"#
+            .replace("VIDEO", &format!("{video:?}"));
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, &page, 400, 300, true);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(40), "the page never finished");
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event {
+                    if title == "passed" { return; }
+                    assert!(!title.starts_with("failed"), "{title}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
     #[ignore = "runs Servo"]
     fn removed_videos_are_garbage_collected() {
         use std::time::{Duration, Instant};
