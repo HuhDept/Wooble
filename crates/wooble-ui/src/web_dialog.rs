@@ -2,6 +2,7 @@ use egui::{Color32, Context, Frame, Id, Key, Layout, Margin, Modal, RichText, Sc
 use wooble_engine::{
     PageAuthRequest, PageDialog, PageDialogKind, PageDialogResponse, PagePermissionRequest,
 };
+use wooble_types::tr;
 
 use crate::theme::UiPalette;
 
@@ -40,9 +41,9 @@ impl WebDialogState {
     ) -> Option<Option<PageDialogResponse>> {
         let opening = self.id != Some(dialog.id);
         let (title, default) = match &dialog.kind {
-            PageDialogKind::Alert => ("Сообщение страницы", None),
-            PageDialogKind::Confirm => ("Подтверждение страницы", None),
-            PageDialogKind::Prompt { default } => ("Запрос ввода со страницы", Some(default)),
+            PageDialogKind::Alert => (tr("Сообщение страницы", "Message from the page"), None),
+            PageDialogKind::Confirm => (tr("Подтверждение страницы", "The page asks to confirm"), None),
+            PageDialogKind::Prompt { default } => (tr("Запрос ввода со страницы", "The page asks for input"), Some(default)),
         };
         if opening {
             self.id = Some(dialog.id);
@@ -98,9 +99,9 @@ impl WebDialogState {
                     if opening && default.is_none() {
                         ok.request_focus();
                     }
-                    if dialog.kind != PageDialogKind::Alert && ui.button("Отмена").clicked() {
+                    if dialog.kind != PageDialogKind::Alert && ui.button(tr("Отмена", "Cancel")).clicked() {
                         Some(Some(PageDialogResponse::Cancel))
-                    } else if self.repeated && ui.button("Закрыть вкладку").clicked() {
+                    } else if self.repeated && ui.button(tr("Закрыть вкладку", "Close tab")).clicked() {
                         Some(None)
                     } else if ok.clicked() || enter {
                         Some(Some(PageDialogResponse::Accept(std::mem::take(&mut self.input))))
@@ -134,18 +135,18 @@ impl WebDialogState {
             )
             .show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.heading("Запрос разрешения");
-                let site = if host.is_empty() { "Эта страница" } else { host };
+                ui.heading(tr("Запрос разрешения", "Permission request"));
+                let site = if host.is_empty() { tr("Эта страница", "This page") } else { host };
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!("{site} просит доступ: {}", perm.feature))
+                    RichText::new(tr!("{site} просит доступ: {}", "{site} asks for access: {}", perm.feature))
                         .color(palette.fg),
                 );
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Разрешить").clicked() {
+                    if ui.button(tr("Разрешить", "Allow")).clicked() {
                         Some(true)
-                    } else if ui.button("Запретить").clicked() {
+                    } else if ui.button(tr("Запретить", "Deny")).clicked() {
                         Some(false)
                     } else {
                         None
@@ -182,13 +183,13 @@ impl WebDialogState {
             .show(ctx, |ui| {
                 ui.set_width(400.0);
                 ui.heading(if auth.for_proxy {
-                    "Вход на прокси-сервер"
+                    tr("Вход на прокси-сервер", "Sign in to the proxy server")
                 } else {
-                    "Войти"
+                    tr("Войти", "Sign in")
                 });
                 ui.label(RichText::new(&auth.url).small().color(palette.muted));
                 ui.add_space(8.0);
-                ui.label("Имя пользователя");
+                ui.label(tr("Имя пользователя", "User name"));
                 let user_field = ui.add(
                     egui::TextEdit::singleline(&mut self.auth_user)
                         .desired_width(f32::INFINITY),
@@ -197,7 +198,7 @@ impl WebDialogState {
                     user_field.request_focus();
                 }
                 ui.add_space(6.0);
-                ui.label("Пароль");
+                ui.label(tr("Пароль", "Password"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.auth_pass)
                         .password(true)
@@ -205,12 +206,12 @@ impl WebDialogState {
                 );
                 ui.add_space(12.0);
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Войти").clicked() || enter {
+                    if ui.button(tr("Войти", "Sign in")).clicked() || enter {
                         Some(Some((
                             std::mem::take(&mut self.auth_user),
                             std::mem::take(&mut self.auth_pass),
                         )))
-                    } else if ui.button("Отмена").clicked() {
+                    } else if ui.button(tr("Отмена", "Cancel")).clicked() {
                         Some(None)
                     } else {
                         None

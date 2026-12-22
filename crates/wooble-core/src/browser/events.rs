@@ -32,8 +32,9 @@ impl BrowserCore {
             self.last_policy_sweep = Instant::now();
             let hibernated = self.enforce_memory_policy(script);
             if hibernated > 0 {
-                self.push_toast(format!(
-                    "Усыплено неактивных вкладок: {hibernated}"
+                self.push_toast(tr!(
+                    "Усыплено неактивных вкладок: {hibernated}",
+                    "Inactive tabs put to sleep: {hibernated}"
                 ));
             }
         }
@@ -61,7 +62,7 @@ impl BrowserCore {
                         continue;
                     }
                     self.next_tab_id += 1;
-                    let mut tab = Tab::new(id, workspace_id, "about:blank".into(), "Новая вкладка".into());
+                    let mut tab = Tab::new(id, workspace_id, "about:blank".into(), tr("Новая вкладка", "New tab").into());
                     tab.js_enabled = opener.js_enabled;
                     tab.renderer = opener.renderer;
                     tab.loading = true;
@@ -172,7 +173,7 @@ impl BrowserCore {
                     if let Some(tab) = self.tab_mut(tab_id) {
                         tab.loading = false;
                     }
-                    self.push_toast(format!("Вкладка аварийно закрылась: {reason}"));
+                    self.push_toast(tr!("Вкладка аварийно закрылась: {reason}", "The tab crashed: {reason}"));
                 }
                 EngineEvent::DownloadRequested {
                     tab_id,
@@ -217,9 +218,9 @@ impl BrowserCore {
                 EngineEvent::AutoActionBlocked { tab_id, download } => {
                     let host = self.tab(tab_id).map(Tab::host).unwrap_or_default();
                     self.push_toast(if download {
-                        format!("{host} пытается скачать ещё один файл без вашего клика, загрузка остановлена")
+                        tr!("{host} пытается скачать ещё один файл без вашего клика, загрузка остановлена", "{host} tried to download another file without your click, the download was stopped")
                     } else {
-                        format!("{host} пытается открыть окно без вашего клика, окно заблокировано")
+                        tr!("{host} пытается открыть окно без вашего клика, окно заблокировано", "{host} tried to open a window without your click, the window was blocked")
                     });
                 }
                 EngineEvent::FrameReady { .. } => {}

@@ -258,7 +258,7 @@ mod tests {
     use wooble_core::{BrowserCore, TabState};
     use wooble_engine::StubEngine;
     use wooble_lang::WoobleRuntime;
-    use wooble_types::ScriptEngine;
+    use wooble_types::{ScriptEngine, tr};
     use wooble_ui::presets::PRESETS;
 
     // Servo initializes global options once per process.
@@ -676,7 +676,7 @@ mod tests {
         let site = format!("http://127.0.0.1:{port}");
         let tab = core.open_tab(&format!("{site}/start"), &script);
         wait(&mut core, "form", &|core| core.tab(tab).unwrap().title == "post Custom/1");
-        assert!(core.toasts.iter().any(|toast| toast.message.contains("открыть окно")));
+        assert!(core.toasts.iter().any(|toast| toast.message.contains(tr("открыть окно", "open a window"))));
         let settle = Instant::now();
         wait(&mut core, "frame", &|_| settle.elapsed() > Duration::from_secs(1));
         assert_eq!(core.tabs.len(), 1);

@@ -1,5 +1,8 @@
 //! Shared data structures and contracts across Wooble crates.
 
+mod language;
+pub use language::{russian, tr};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
     pub r: u8,

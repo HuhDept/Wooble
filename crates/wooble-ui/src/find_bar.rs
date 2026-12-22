@@ -6,6 +6,7 @@ use egui::{
 };
 use wooble_core::BrowserCore;
 use wooble_engine::{BackendKind, FindDirection, PageFindResult, is_internal_url};
+use wooble_types::tr;
 
 use crate::theme::UiPalette;
 
@@ -67,7 +68,7 @@ impl FindBar {
                             let field = ui.add(
                                 TextEdit::singleline(&mut self.query)
                                     .desired_width(190.0)
-                                    .hint_text("Найти на странице"),
+                                    .hint_text(tr("Найти на странице", "Find in page")),
                             );
                             if self.focus_requested {
                                 field.request_focus();
@@ -83,12 +84,12 @@ impl FindBar {
                             }
                             if ui
                                 .button("↑")
-                                .on_hover_text("Предыдущее (Shift+Enter)")
+                                .on_hover_text(tr("Предыдущее (Shift+Enter)", "Previous (Shift+Enter)"))
                                 .clicked()
                             {
                                 direction = Some(FindDirection::Previous);
                             }
-                            if ui.button("↓").on_hover_text("Следующее (Enter)").clicked() {
+                            if ui.button("↓").on_hover_text(tr("Следующее (Enter)", "Next (Enter)")).clicked() {
                                 direction = Some(FindDirection::Next);
                             }
                             if (field.has_focus() || field.lost_focus())
@@ -101,7 +102,7 @@ impl FindBar {
                                     FindDirection::Next
                                 });
                             }
-                            close = ui.button("×").on_hover_text("Закрыть (Esc)").clicked();
+                            close = ui.button("×").on_hover_text(tr("Закрыть (Esc)", "Close (Esc)")).clicked();
                         });
                     });
             });

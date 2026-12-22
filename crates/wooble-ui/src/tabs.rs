@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Ui, Vec2};
 use wooble_core::{BrowserCore, BrowserMetrics, Tab};
-use wooble_types::{ScriptEngine, TabLayout};
+use wooble_types::{ScriptEngine, TabLayout, tr};
 
 use crate::icons::{self, Icon};
 use crate::theme::{UiPalette, mix, semibold, text_line, with_alpha};
@@ -105,11 +105,11 @@ fn render_vertical_sidebar(
                 && core.workspaces.iter().any(|w| !w.private)
             {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Без истории и cookies").small().color(PRIVATE_ACCENT));
+                    ui.label(RichText::new(tr("Без истории и cookies", "No history or cookies")).small().color(PRIVATE_ACCENT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .small_button("Очистить")
-                            .on_hover_text("Закрыть приватное пространство и стереть его cookies и данные")
+                            .small_button(tr("Очистить", "Clear"))
+                            .on_hover_text(tr("Закрыть приватное пространство и стереть его cookies и данные", "Close the private workspace and erase its cookies and data"))
                             .clicked()
                         {
                             actions.push(TabAction::ClosePrivateWorkspace);
@@ -162,11 +162,11 @@ fn render_vertical_sidebar(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.allocate_ui(Vec2::new(width - ROW_HEIGHT - 2.0, ROW_HEIGHT), |ui| {
-                    if menu_row(ui, Icon::Plus, "Новая вкладка", ROW_HEIGHT, palette.fg, palette).on_hover_text("Ctrl+T").clicked() {
+                    if menu_row(ui, Icon::Plus, tr("Новая вкладка", "New tab"), ROW_HEIGHT, palette.fg, palette).on_hover_text("Ctrl+T").clicked() {
                         actions.push(TabAction::NewTab);
                     }
                 });
-                if icons::button(ui, Icon::Moon, ROW_HEIGHT, true, false, palette, "Усыпить остальные вкладки (Ctrl+Shift+H)").clicked() {
+                if icons::button(ui, Icon::Moon, ROW_HEIGHT, true, false, palette, tr("Усыпить остальные вкладки (Ctrl+Shift+H)", "Put other tabs to sleep (Ctrl+Shift+H)")).clicked() {
                     actions.push(TabAction::HibernateOthers);
                 }
             });
@@ -177,9 +177,9 @@ fn render_vertical_sidebar(
     ui.data_mut(|data| data.insert_temp(width_id, sidebar.response.rect.width() + 24.0));
 }
 
-/// Russian plural of "is asleep" for `count` tabs.
+/// "Is asleep" for `count` tabs, with the Russian plural.
 fn sleeping_word(count: usize) -> &'static str {
-    if count % 10 == 1 && count % 100 != 11 { "спит" } else { "спят" }
+    if count % 10 == 1 && count % 100 != 11 { tr("спит", "asleep") } else { tr("спят", "asleep") }
 }
 
 fn render_collapsed_rail(
@@ -215,7 +215,7 @@ fn render_collapsed_rail(
                         tile(ui, core, tab, Vec2::splat(ROW_HEIGHT), active, Color32::TRANSPARENT, palette, actions);
                     }
                 });
-            if icons::button(ui, Icon::Plus, ROW_HEIGHT, true, false, palette, "Новая вкладка (Ctrl+T)").clicked() {
+            if icons::button(ui, Icon::Plus, ROW_HEIGHT, true, false, palette, tr("Новая вкладка (Ctrl+T)", "New tab (Ctrl+T)")).clicked() {
                 actions.push(TabAction::NewTab);
             }
         });
@@ -250,7 +250,7 @@ fn workspace_segments(
         let font = egui::FontId::proportional(palette.font_size - 0.5);
         text_line(ui.painter(), rect.shrink(4.0), Align::Center, &ws.name, font, color);
         response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, &ws.name));
-        let response = response.on_hover_text(format!("{} · вкладок: {}", ws.name, core.workspace_tab_count(ws.id)));
+        let response = response.on_hover_text(tr!("{} · вкладок: {}", "{} · tabs: {}", ws.name, core.workspace_tab_count(ws.id)));
         handle_workspace_button(&response, ws.id, actions);
     }
 
@@ -264,7 +264,7 @@ fn workspace_segments(
     }
     let color = if private.is_some() { PRIVATE_ACCENT } else { palette.muted };
     icons::paint(ui.painter(), Icon::Lock, rect.center(), 15.0, color);
-    let label = "Приватное пространство: без истории и cookies";
+    let label = tr("Приватное пространство: без истории и cookies", "Private workspace: no history or cookies");
     response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, label));
     let response = response.on_hover_text(label);
     match private {
@@ -365,10 +365,10 @@ fn tab_row(
         button.on_hover_text(label).clicked()
     };
     if active || hovered {
-        if small_button(Icon::Close, "Закрыть вкладку", "close") {
+        if small_button(Icon::Close, tr("Закрыть вкладку", "Close tab"), "close") {
             actions.push(TabAction::Close(tab.id));
         }
-        if !asleep && !active && !split && small_button(Icon::Moon, "Усыпить вкладку", "sleep") {
+        if !asleep && !active && !split && small_button(Icon::Moon, tr("Усыпить вкладку", "Put the tab to sleep"), "sleep") {
             actions.push(TabAction::Hibernate(tab.id));
         }
     }
@@ -444,24 +444,24 @@ fn tab_menu(
         }
     };
     let asleep = tab.state.is_hibernated();
-    item(ui, if tab.pinned { "Открепить" } else { "Закрепить" }, TabAction::TogglePin(tab.id));
+    item(ui, if tab.pinned { tr("Открепить", "Unpin") } else { tr("Закрепить", "Pin") }, TabAction::TogglePin(tab.id));
     if !active {
-        item(ui, "Открыть в Split View", TabAction::SetSplit(tab.id));
+        item(ui, tr("Открыть в Split View", "Open in Split View"), TabAction::SetSplit(tab.id));
     }
     if asleep {
-        item(ui, "Разбудить", TabAction::Wake(tab.id));
+        item(ui, tr("Разбудить", "Wake"), TabAction::Wake(tab.id));
     } else if !active && !split {
-        item(ui, "Усыпить", TabAction::Hibernate(tab.id));
+        item(ui, tr("Усыпить", "Put to sleep"), TabAction::Hibernate(tab.id));
     }
     if tab.url.starts_with("https://") || tab.url.starts_with("http://") {
-        let label = if core.site_keeps_alive(tab.id) { "Разрешить усыплять сайт" } else { "Не усыплять этот сайт" };
+        let label = if core.site_keeps_alive(tab.id) { tr("Разрешить усыплять сайт", "Let this site sleep") } else { tr("Не усыплять этот сайт", "Keep this site awake") };
         item(ui, label, TabAction::ToggleSiteKeepAlive(tab.id));
     }
     ui.separator();
-    item(ui, if tab.js_enabled { "Выключить JavaScript" } else { "Включить JavaScript" }, TabAction::ToggleJs(tab.id));
-    item(ui, if tab.has_audio { "Снять отметку звука" } else { "Отметить как играющую звук" }, TabAction::ToggleAudio(tab.id));
+    item(ui, if tab.js_enabled { tr("Выключить JavaScript", "Turn JavaScript off") } else { tr("Включить JavaScript", "Turn JavaScript on") }, TabAction::ToggleJs(tab.id));
+    item(ui, if tab.has_audio { tr("Снять отметку звука", "Unmark as playing audio") } else { tr("Отметить как играющую звук", "Mark as playing audio") }, TabAction::ToggleAudio(tab.id));
     ui.separator();
-    item(ui, "Закрыть вкладку", TabAction::Close(tab.id));
+    item(ui, tr("Закрыть вкладку", "Close tab"), TabAction::Close(tab.id));
 }
 
 /// A full-width text row with an icon.
@@ -503,7 +503,7 @@ fn memory_meter(
     let font = egui::FontId::proportional((palette.font_size - 1.5).max(11.0));
     let value = memory_text(script, stats);
     let used = text_line(ui.painter(), text, Align::Max, &value, font.clone(), palette.muted);
-    text_line(ui.painter(), text.with_max_x(text.right() - used - 6.0), Align::Min, "Память", font, palette.muted);
+    text_line(ui.painter(), text.with_max_x(text.right() - used - 6.0), Align::Min, tr("Память", "Memory"), font, palette.muted);
     if let Some(budget) = script.memory_policy().ram_budget_mib {
         let share = stats.budget_ram_mb / budget.max(1) as f32;
         let track = Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 5.0), inner.right_bottom());
@@ -511,7 +511,7 @@ fn memory_meter(
         let filled = track.with_max_x(track.left() + track.width() * share.clamp(0.0, 1.0));
         ui.painter().rect_filled(filled, CornerRadius::same(2), budget_color(share, palette));
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, format!("Память: {value}")));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, tr!("Память: {value}", "Memory: {value}")));
     let response = response.on_hover_ui(|ui| memory_details(ui, stats));
     if response.clicked() {
         actions.push(TabAction::ToggleTaskManager);
@@ -530,19 +530,19 @@ pub(crate) fn budget_color(share: f32, palette: &UiPalette) -> Color32 {
 
 pub(crate) fn memory_text(script: &dyn ScriptEngine, stats: &BrowserMetrics) -> String {
     match script.memory_policy().ram_budget_mib {
-        Some(budget) => format!("{:.0} из {budget} МБ", stats.budget_ram_mb),
-        None => format!("{:.0} МБ", stats.process_ram_mb),
+        Some(budget) => tr!("{:.0} из {budget} МБ", "{:.0} of {budget} MB", stats.budget_ram_mb),
+        None => tr!("{:.0} МБ", "{:.0} MB", stats.process_ram_mb),
     }
 }
 
 pub(crate) fn memory_details(ui: &mut Ui, stats: &BrowserMetrics) {
-    ui.label(format!("Всего: {:.1} МБ", stats.process_ram_mb));
-    ui.label(format!("Основной процесс: {:.1} МБ", stats.main_ram_mb));
+    ui.label(tr!("Всего: {:.1} МБ", "Total: {:.1} MB", stats.process_ram_mb));
+    ui.label(tr!("Основной процесс: {:.1} МБ", "Main process: {:.1} MB", stats.main_ram_mb));
     if stats.worker_ram_mb > 0.05 {
-        ui.label(format!("Приватный процесс: {:.1} МБ", stats.worker_ram_mb));
+        ui.label(tr!("Приватный процесс: {:.1} МБ", "Private process: {:.1} MB", stats.worker_ram_mb));
     }
-    ui.label(format!("Живых страниц: {}, спит: {}", stats.active_views, stats.hibernated_tabs));
-    ui.label("Подробнее: Shift+Esc");
+    ui.label(tr!("Живых страниц: {}, спит: {}", "Live pages: {}, asleep: {}", stats.active_views, stats.hibernated_tabs));
+    ui.label(tr("Подробнее: Shift+Esc", "Details: Shift+Esc"));
 }
 
 fn render_horizontal_strip(
@@ -563,18 +563,18 @@ fn render_horizontal_strip(
                 if core.is_workspace_private(core.active_workspace)
                     && core.workspaces.iter().any(|w| !w.private)
                     && ui
-                        .button("Очистить")
-                        .on_hover_text("Закрыть приватное пространство и стереть его cookies и данные")
+                        .button(tr("Очистить", "Clear"))
+                        .on_hover_text(tr("Закрыть приватное пространство и стереть его cookies и данные", "Close the private workspace and erase its cookies and data"))
                         .clicked()
                 {
                     actions.push(TabAction::ClosePrivateWorkspace);
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icons::button(ui, Icon::Moon, 30.0, true, false, palette, "Усыпить остальные вкладки (Ctrl+Shift+H)").clicked() {
+                    if icons::button(ui, Icon::Moon, 30.0, true, false, palette, tr("Усыпить остальные вкладки (Ctrl+Shift+H)", "Put other tabs to sleep (Ctrl+Shift+H)")).clicked() {
                         actions.push(TabAction::HibernateOthers);
                     }
-                    if icons::button(ui, Icon::Plus, 30.0, true, false, palette, "Новая вкладка (Ctrl+T)").clicked() {
+                    if icons::button(ui, Icon::Plus, 30.0, true, false, palette, tr("Новая вкладка (Ctrl+T)", "New tab (Ctrl+T)")).clicked() {
                         actions.push(TabAction::NewTab);
                     }
 
@@ -763,9 +763,11 @@ fn handle_tab_drag(response: &egui::Response, id: u64, horizontal: bool, actions
 
 #[cfg(test)]
 mod tests {
+    use wooble_types::tr;
+
     #[test]
     fn sleeping_word_follows_russian_plurals() {
-        for (count, word) in [(1, "спит"), (2, "спят"), (11, "спят"), (21, "спит")] {
+        for (count, word) in [(1, tr("спит", "asleep")), (2, tr("спят", "asleep")), (11, tr("спят", "asleep")), (21, tr("спит", "asleep"))] {
             assert_eq!(super::sleeping_word(count), word);
         }
     }
@@ -811,7 +813,7 @@ mod tests {
         let row = find(&frame(&mut core, vec![]), &title).expect("tab row");
         frame(&mut core, click(row, PointerButton::Secondary));
         frame(&mut core, vec![]);
-        let item = find(&frame(&mut core, vec![]), "Усыпить").expect("menu item");
+        let item = find(&frame(&mut core, vec![]), tr("Усыпить", "Put to sleep")).expect("menu item");
         frame(&mut core, click(item, PointerButton::Primary));
         assert!(core.tab(first).unwrap().state.is_hibernated());
     }

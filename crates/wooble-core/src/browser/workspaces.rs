@@ -29,7 +29,7 @@ impl BrowserCore {
         if let Some(id) = candidate {
             self.set_split_tab(Some(id));
         } else {
-            self.push_toast("Для Split View нужна вторая вкладка");
+            self.push_toast(tr("Для Split View нужна вторая вкладка", "Split View needs a second tab"));
         }
     }
 
@@ -137,7 +137,7 @@ impl BrowserCore {
         self.workspaces.push(Workspace::private(next_id));
         self.active_workspace = next_id;
         self.open_tab_in_workspace(next_id, "wooble://start", true, script);
-        self.push_toast("Открыто приватное пространство, история не сохраняется");
+        self.push_toast(tr("Открыто приватное пространство, история не сохраняется", "Private workspace opened, history is not saved"));
         next_id
     }
 
@@ -175,7 +175,7 @@ impl BrowserCore {
                 self.switch_workspace(normal_ws);
             }
         }
-        self.push_toast("Приватное пространство закрыто, его данные стёрты");
+        self.push_toast(tr("Приватное пространство закрыто, его данные стёрты", "Private workspace closed, its data is erased"));
         true
     }
 

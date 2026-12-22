@@ -5,7 +5,7 @@ use egui::{
     Stroke, Ui, Vec2,
 };
 use wooble_core::{BrowserCore, BrowserMetrics, TabState};
-use wooble_types::ScriptEngine;
+use wooble_types::{ScriptEngine, tr};
 
 use crate::icons::{self, Icon};
 use crate::tabs::{budget_color, memory_text};
@@ -37,7 +37,7 @@ pub(crate) fn render_task_manager(
     let policy = script.memory_policy();
     let report = core.engine.memory_report();
 
-    egui::Window::new("Память и вкладки")
+    egui::Window::new(tr("Память и вкладки", "Memory and tabs"))
         .open(&mut open)
         .default_size([860.0, 560.0])
         .pivot(egui::Align2::CENTER_CENTER)
@@ -58,21 +58,21 @@ pub(crate) fn render_task_manager(
                 ui.label(RichText::new(memory_text(script, stats)).font(semibold(ui.ctx(), 24.0)).color(color));
                 if stats.hibernated_tabs > 0 {
                     ui.label(
-                        RichText::new(format!("Спит вкладок: {}", stats.hibernated_tabs)).color(palette.muted),
+                        RichText::new(tr!("Спит вкладок: {}", "Tabs asleep: {}", stats.hibernated_tabs)).color(palette.muted),
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Усыпить остальные").clicked() {
+                    if ui.button(tr("Усыпить остальные", "Put others to sleep")).clicked() {
                         actions.push(TaskAction::HibernateOthers);
                     }
                     if ui
-                        .button("Освободить память")
-                        .on_hover_text("Сборка мусора JavaScript и очистка неактивных кэшей картинок и сети")
+                        .button(tr("Освободить память", "Free memory"))
+                        .on_hover_text(tr("Сборка мусора JavaScript и очистка неактивных кэшей картинок и сети", "Collects JavaScript garbage and clears idle image and network caches"))
                         .clicked()
                     {
                         actions.push(TaskAction::TrimRam);
                     }
-                    if ui.button("Обновить").on_hover_text("Измерить страницы заново").clicked() {
+                    if ui.button(tr("Обновить", "Refresh")).on_hover_text(tr("Измерить страницы заново", "Measure the pages again")).clicked() {
                         actions.push(TaskAction::RefreshReport);
                     }
                 });
@@ -92,16 +92,16 @@ pub(crate) fn render_task_manager(
             let mut draft = ui.data_mut(|d| *d.get_temp_mut_or(draft_id, current));
             let row = Vec2::new(ui.available_width(), 28.0);
             ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new("Лимиты:").strong().color(palette.fg));
-                ui.label("память");
-                ui.add(egui::DragValue::new(&mut draft.0).range(256..=16384).speed(16).suffix(" МБ"));
-                ui.label("вкладок в памяти");
+                ui.label(RichText::new(tr("Лимиты:", "Limits:")).strong().color(palette.fg));
+                ui.label(tr("память", "memory"));
+                ui.add(egui::DragValue::new(&mut draft.0).range(256..=16384).speed(16).suffix(tr(" МБ", " MB")));
+                ui.label(tr("вкладок в памяти", "tabs in memory"));
                 ui.add(egui::DragValue::new(&mut draft.1).range(1..=50));
-                ui.label("усыплять через");
-                ui.add(egui::DragValue::new(&mut draft.2).range(1..=240).suffix(" мин"));
+                ui.label(tr("усыплять через", "sleep after"));
+                ui.add(egui::DragValue::new(&mut draft.2).range(1..=240).suffix(tr(" мин", " min")));
                 if ui
-                    .add_enabled(draft != current, egui::Button::new("Сохранить"))
-                    .on_hover_text("Записывается в wooble.wbl. Лимит памяти JavaScript меняется после перезапуска.")
+                    .add_enabled(draft != current, egui::Button::new(tr("Сохранить", "Save")))
+                    .on_hover_text(tr("Записывается в wooble.wbl. Лимит памяти JavaScript меняется после перезапуска.", "Saved to wooble.wbl. The JavaScript memory limit changes after a restart."))
                     .clicked()
                 {
                     let edited = std::fs::read_to_string(config_path).map(|source| {
@@ -109,8 +109,8 @@ pub(crate) fn render_task_manager(
                     });
                     match edited {
                         Ok(Ok(source)) if std::fs::write(config_path, &source).is_ok() => {}
-                        Ok(Err(_)) => core.push_toast("Сначала исправьте ошибки в wooble.wbl"),
-                        _ => core.push_toast("Не удалось сохранить лимиты в wooble.wbl"),
+                        Ok(Err(_)) => core.push_toast(tr("Сначала исправьте ошибки в wooble.wbl", "Fix the errors in wooble.wbl first")),
+                        _ => core.push_toast(tr("Не удалось сохранить лимиты в wooble.wbl", "Could not save the limits to wooble.wbl")),
                     }
                 }
             });
@@ -119,7 +119,7 @@ pub(crate) fn render_task_manager(
             // Real Servo subsystem memory breakdown (when Servo is active)
             if let Some(ref rep) = report {
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new("Из чего складывается память движка")
+                egui::CollapsingHeader::new(tr("Из чего складывается память движка", "What the engine memory consists of"))
                     .id_salt("wooble_servo_breakdown")
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -132,35 +132,35 @@ pub(crate) fn render_task_manager(
                             );
                             metric_pill(
                                 ui,
-                                &format!("Отрисовка: {}", fmt_bytes(rep.webrender_bytes)),
+                                &tr!("Отрисовка: {}", "Rendering: {}", fmt_bytes(rep.webrender_bytes)),
                                 palette.accent,
                                 palette.accent_soft,
                                 palette,
                             );
                             metric_pill(
                                 ui,
-                                &format!("Картинки: {}", fmt_bytes(rep.image_cache_bytes)),
+                                &tr!("Картинки: {}", "Images: {}", fmt_bytes(rep.image_cache_bytes)),
                                 palette.fg,
                                 palette.surface,
                                 palette,
                             );
                             metric_pill(
                                 ui,
-                                &format!("Сетевой кэш: {}", fmt_bytes(rep.http_cache_bytes)),
+                                &tr!("Сетевой кэш: {}", "Network cache: {}", fmt_bytes(rep.http_cache_bytes)),
                                 palette.fg,
                                 palette.surface,
                                 palette,
                             );
                             metric_pill(
                                 ui,
-                                &format!("DOM и вёрстка: {}", fmt_bytes(rep.dom_layout_bytes)),
+                                &tr!("DOM и вёрстка: {}", "DOM and layout: {}", fmt_bytes(rep.dom_layout_bytes)),
                                 palette.fg,
                                 palette.surface,
                                 palette,
                             );
                             metric_pill(
                                 ui,
-                                &format!("Всего учтено: {}", fmt_bytes(rep.total_explicit_bytes)),
+                                &tr!("Всего учтено: {}", "Total accounted: {}", fmt_bytes(rep.total_explicit_bytes)),
                                 palette.success,
                                 palette.success_soft,
                                 palette,
@@ -169,7 +169,7 @@ pub(crate) fn render_task_manager(
                         if !rep.top_entries.is_empty() {
                             ui.add_space(4.0);
                             egui::CollapsingHeader::new(
-                                RichText::new("Крупнейшие блоки")
+                                RichText::new(tr("Крупнейшие блоки", "Largest blocks"))
                                     .small()
                                     .color(palette.muted),
                             )
@@ -182,7 +182,7 @@ pub(crate) fn render_task_manager(
                     });
             }
 
-            egui::CollapsingHeader::new(format!("Все вкладки ({})", core.tabs.len()))
+            egui::CollapsingHeader::new(tr!("Все вкладки ({})", "All tabs ({})", core.tabs.len()))
                 .id_salt("wooble_all_tabs")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -192,13 +192,13 @@ pub(crate) fn render_task_manager(
                     let is_split = core.split_tab_id == Some(tab.id);
                     let is_private = core.is_tab_private(tab.id);
                     let (state_text, state_fg, state_bg) = match tab.state {
-                        TabState::Active => ("открыта", palette.success, palette.success_soft),
+                        TabState::Active => (tr("открыта", "open"), palette.success, palette.success_soft),
                         TabState::Background if is_split => {
                             ("Split", palette.accent, palette.accent_soft)
                         }
-                        TabState::Background => ("в фоне", palette.warning, palette.warning_soft),
+                        TabState::Background => (tr("в фоне", "background"), palette.warning, palette.warning_soft),
                         TabState::Hibernated { .. } => {
-                            ("спит", palette.muted, palette.surface)
+                            (tr("спит", "asleep"), palette.muted, palette.surface)
                         }
                     };
                     let ws_name = core
@@ -222,13 +222,13 @@ pub(crate) fn render_task_manager(
                                 );
                                 let mut notes = Vec::new();
                                 if !is_active {
-                                    notes.push(format!("без дела {} мин", tab.idle_secs() / 60));
+                                    notes.push(tr!("без дела {} мин", "idle for {} min", tab.idle_secs() / 60));
                                 }
                                 for (set, note) in [
-                                    (tab.has_audio, "звук"),
-                                    (tab.pinned, "закреплена"),
-                                    (tab.form_dirty, "заполнена форма"),
-                                    (is_private, "приватная"),
+                                    (tab.has_audio, tr("звук", "audio")),
+                                    (tab.pinned, tr("закреплена", "pinned")),
+                                    (tab.form_dirty, tr("заполнена форма", "form filled in")),
+                                    (is_private, tr("приватная", "private")),
                                     (tab.renderer == wooble_engine::RendererMode::Gpu, "GPU"),
                                 ] {
                                     if set {
@@ -237,20 +237,20 @@ pub(crate) fn render_task_manager(
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Закрыть").clicked() {
+                                    if ui.small_button(tr("Закрыть", "Close")).clicked() {
                                         actions.push(TaskAction::Close(tab.id));
                                     }
                                     if tab.state.is_hibernated() {
-                                        if ui.small_button("Разбудить").clicked() {
+                                        if ui.small_button(tr("Разбудить", "Wake")).clicked() {
                                             actions.push(TaskAction::Activate(tab.id));
                                         }
                                     } else if !is_active
                                         && !is_split
-                                        && ui.small_button("Усыпить").clicked()
+                                        && ui.small_button(tr("Усыпить", "Put to sleep")).clicked()
                                     {
                                         actions.push(TaskAction::Hibernate(tab.id));
                                     }
-                                    if !is_active && ui.small_button("Открыть").clicked() {
+                                    if !is_active && ui.small_button(tr("Открыть", "Open")).clicked() {
                                         actions.push(TaskAction::Activate(tab.id));
                                     }
                                     ui.label(
@@ -290,14 +290,15 @@ pub(crate) fn render_task_manager(
                 let before = core.ram_monitor.process_ram_mb();
                 core.trim_memory_now();
                 let after = core.ram_monitor.process_ram_mb();
-                core.push_toast(format!(
-                    "Память освобождена: было {before:.0}, стало {after:.0} МБ"
+                core.push_toast(tr!(
+                    "Память освобождена: было {before:.0}, стало {after:.0} МБ",
+                    "Memory freed: {before:.0} MB before, {after:.0} MB now"
                 ));
             }
             TaskAction::HibernateOthers => {
                 let count = core.hibernate_others();
                 core.engine.request_memory_report();
-                core.push_toast(format!("Усыплено вкладок: {count}"));
+                core.push_toast(tr!("Усыплено вкладок: {count}", "Tabs put to sleep: {count}"));
             }
             TaskAction::RefreshReport => {
                 core.engine.request_memory_report();
@@ -376,7 +377,7 @@ fn memory_map(
     let measured: f32 = sizes.iter().filter_map(|(_, size)| *size).sum();
     let mut columns = vec![vec![Block {
         size: Some((total - measured - stats.worker_ram_mb).max(0.0)),
-        label: "Движок и окно".into(),
+        label: tr("Движок и окно", "Engine and window").into(),
         fill: palette.surface_hover,
         text: palette.fg,
         tab: None,
@@ -405,7 +406,7 @@ fn memory_map(
     if let Some(free) = budget.map(|budget| budget as f32 - total).filter(|free| *free > 0.0) {
         columns.push(vec![Block {
             size: Some(free),
-            label: "Свободно до лимита".into(),
+            label: tr("Свободно до лимита", "Free up to the limit").into(),
             fill: palette.bg_deep,
             text: palette.muted,
             tab: None,
@@ -447,7 +448,7 @@ fn paint_block(ui: &mut Ui, rect: Rect, block: &Block, palette: &UiPalette, acti
     text_line(ui.painter(), line(big * 1.15, 18.0), Align::Min, &block.label, small.clone(), block.text);
 
     let Some((tab, may_sleep)) = block.tab else {
-        response.on_hover_text(format!("{}: {size} МБ", block.label));
+        response.on_hover_text(tr!("{}: {size} МБ", "{}: {size} MB", block.label));
         return;
     };
     if may_sleep && response.contains_pointer() {
@@ -455,17 +456,17 @@ fn paint_block(ui: &mut Ui, rect: Rect, block: &Block, palette: &UiPalette, acti
         let sleep = ui.interact(button, id.with("sleep"), Sense::click());
         ui.painter().rect_filled(button, CornerRadius::same(6), Color32::from_black_alpha(if sleep.hovered() { 130 } else { 70 }));
         icons::paint(ui.painter(), Icon::Moon, button.center(), 15.0, Color32::WHITE);
-        if sleep.on_hover_text("Усыпить вкладку").clicked() {
+        if sleep.on_hover_text(tr("Усыпить вкладку", "Put the tab to sleep")).clicked() {
             actions.push(TaskAction::Hibernate(tab));
         }
     }
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, format!("{}: {size} МБ", block.label))
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, tr!("{}: {size} МБ", "{}: {size} MB", block.label))
     });
     let note = if block.size.is_some() {
-        format!("{}\n{size} МБ: скрипты, DOM и вёрстка. Картинки и кадры входят в блок «Движок и окно».", block.label)
+        tr!("{}\n{size} МБ: скрипты, DOM и вёрстка. Картинки и кадры входят в блок «Движок и окно».", "{}\n{size} MB: scripts, DOM and layout. Images and frames are in the “Engine and window” block.", block.label)
     } else {
-        format!("{}\nServo ещё не измерил эту страницу.", block.label)
+        tr!("{}\nServo ещё не измерил эту страницу.", "{}\nServo has not measured this page yet.", block.label)
     };
     if response.on_hover_text(note).clicked() {
         actions.push(TaskAction::Activate(tab));
@@ -490,11 +491,11 @@ fn metric_pill(
 
 fn fmt_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
-        format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+        tr!("{:.1} МБ", "{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else if bytes >= 1024 {
-        format!("{:.1} КБ", bytes as f64 / 1024.0)
+        tr!("{:.1} КБ", "{:.1} KB", bytes as f64 / 1024.0)
     } else {
-        format!("{bytes} Б")
+        tr!("{bytes} Б", "{bytes} B")
     }
 }
 

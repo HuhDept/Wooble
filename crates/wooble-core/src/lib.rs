@@ -24,7 +24,7 @@ use wooble_engine::{
 };
 use wooble_types::{
     Action, MemoryPolicy, RequestInfo, RuleDecision, ScriptEngine, TabOpenFilter, TabSnapshot,
-    extract_host, glob_match,
+    extract_host, glob_match, tr,
 };
 
 use address::*;

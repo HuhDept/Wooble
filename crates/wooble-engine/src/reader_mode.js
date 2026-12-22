@@ -14,6 +14,7 @@
   }
 
   const defaultTheme = window.__WOOBLE_READER_DARK__ ? 'dark' : 'light';
+  const tr = (ru, en) => window.__WOOBLE_READER_RU__ ? ru : en;
   window.__wooble_reader_prev_scroll = window.scrollY || 0;
 
   const NOISE_RE = /(nav|menu|sidebar|footer|header|comment|cookie|consent|banner|popup|modal|advert|ad-|ads-|promo|share|social|related|recommend|subscribe|newsletter|breadcrumb|pagination|toc)/i;
@@ -268,10 +269,10 @@
     fontSize = Math.min(28, fontSize + 2);
     root.style.setProperty('--wr-size', fontSize + 'px');
   }));
-  controls.appendChild(mkBtn('Dark', () => root.setAttribute('data-theme', 'dark')));
-  controls.appendChild(mkBtn('Sepia', () => root.setAttribute('data-theme', 'sepia')));
-  controls.appendChild(mkBtn('Light', () => root.setAttribute('data-theme', 'light')));
-  controls.appendChild(mkBtn('Exit Reader', () => {
+  controls.appendChild(mkBtn(tr('Тёмная', 'Dark'), () => root.setAttribute('data-theme', 'dark')));
+  controls.appendChild(mkBtn(tr('Сепия', 'Sepia'), () => root.setAttribute('data-theme', 'sepia')));
+  controls.appendChild(mkBtn(tr('Светлая', 'Light'), () => root.setAttribute('data-theme', 'light')));
+  controls.appendChild(mkBtn(tr('Закрыть', 'Exit Reader'), () => {
     root.remove();
     style.remove();
     document.documentElement.classList.remove('__wooble_reader_active');
@@ -292,7 +293,7 @@
 
   const metaEl = document.createElement('div');
   metaEl.className = 'wr-meta';
-  metaEl.textContent = (location.hostname || 'Page') + ' · ' + readMins + ' min read · Alt+R to exit';
+  metaEl.textContent = (location.hostname || tr('Страница', 'Page')) + ' · ' + readMins + tr(' мин чтения · Alt+R: выход', ' min read · Alt+R to exit');
 
   const bodyWrap = document.createElement('div');
   bodyWrap.className = 'wr-body';
