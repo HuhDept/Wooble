@@ -375,6 +375,64 @@ mod tests {
 
     #[cfg(feature = "servo-backend")]
     #[test]
+    #[ignore = "runs Servo against a local server"]
+    fn files_that_break_off_are_resumed_or_fail_but_never_run_in_part() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::files_that_break_off_are_resumed_or_fail_but_never_run_in_part") { return; }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let resumed = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests = resumed.clone();
+        let pages = std::sync::Arc::new(AtomicUsize::new(0));
+        let page_requests = pages.clone();
+        std::thread::spawn(move || {
+            // Each half is a valid script, so running only the first one would show.
+            let script = format!("window.ran = 'half';{}window.ran = 'whole';", " ".repeat(100_000));
+            // The preload and the script tag share one cache entry, as on YouTube.
+            let page = "<link rel=preload as=script href=/resumed.js><link rel=preload as=script href=/broken.js>\
+                <script src=/resumed.js></script><script>const first = window.ran; window.ran = 'none';</script>\
+                <script src=/broken.js></script><script>document.title = first + ' ' + window.ran;</script>";
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let is_script = request.contains(".js ");
+                let body = if is_script { script.as_str() } else { page };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: max-age=99\r\n\
+                    {}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    if is_script { "text/javascript" } else { "text/html" },
+                    // Only files with a version can be resumed; the page has to be loaded again.
+                    if is_script { "Last-Modified: Fri, 18 Dec 2026 00:29:43 GMT\r\n" } else { "" }, body.len());
+                let cut = request.contains("/broken.js") ||
+                    (request.starts_with("GET /page") && page_requests.fetch_add(1, Ordering::Relaxed) == 0) ||
+                    (request.contains("/resumed.js") && requests.fetch_add(1, Ordering::Relaxed) == 0);
+                let _ = stream.write_all(&body.as_bytes()[..if cut { body.len() / 2 } else { body.len() }]);
+            }
+        });
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, &format!("http://{address}/page"), 200, 100, true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut title = String::new();
+        loop {
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title: changed, .. } = event { title = changed; }
+            }
+            if title.starts_with("whole") || title.starts_with("half") {
+                assert_eq!(title, "whole none");
+                break;
+            }
+            assert!(Instant::now() < deadline, "the page never finished, title {title:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(resumed.load(Ordering::Relaxed) >= 2);
+        assert_eq!(pages.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
     #[ignore = "waits up to 45 seconds for the periodic cookie save"]
     fn cookies_are_saved_while_running() {
         use std::io::{Read, Write};

@@ -330,6 +330,15 @@ impl WebViewDelegate for WoobleWebViewDelegate {
                 state.scroll_positions.remove(&tab_id);
                 state.events.push(EngineEvent::FormDirtyChanged { tab_id, dirty: false });
             }
+            if status == LoadStatus::Complete {
+                if !servo::take_broken_document(webview.id()) {
+                    state.reloaded_after_break.remove(&tab_id);
+                } else if state.reloaded_after_break.insert(tab_id) {
+                    drop(state);
+                    webview.reload();
+                    return;
+                }
+            }
             if status == LoadStatus::Complete
                 && let Some(url) = webview.url()
             {

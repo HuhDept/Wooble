@@ -43,6 +43,7 @@ pub const BUF_SIZE: usize = 32768;
 pub const ALPN_H2: &str = "h2";
 
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+const HTTP2_PING_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct ServoHttpConnector {
@@ -681,6 +682,9 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
         .timer(TokioTimer::new())
+        // Wooble: a connection that died silently would otherwise hold all its requests forever.
+        .http2_keep_alive_interval(HTTP2_PING_INTERVAL)
+        .http2_keep_alive_timeout(HTTP2_PING_INTERVAL)
         // This is necessary for hyper to reap unused idle keep-alive connections.
         .pool_timer(TokioTimer::new())
         // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper

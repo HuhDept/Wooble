@@ -265,6 +265,7 @@ impl ServoEngine {
             state.deferred_hidden_frames.remove(&tab_id);
             state.scroll_positions.remove(&tab_id);
             state.restore_scroll.remove(&tab_id);
+            state.reloaded_after_break.remove(&tab_id);
             state.new_views.remove(&tab_id);
             state.pending_clicks.remove(&tab_id);
             state.ime_areas.remove(&tab_id);

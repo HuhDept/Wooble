@@ -215,6 +215,8 @@ struct SharedEngineState {
     cosmetic_filter: Option<CosmeticFilter>,
     scroll_positions: HashMap<u64, (Instant, f32)>,
     restore_scroll: HashMap<u64, (String, f32)>,
+    /// Tabs reloaded because their page broke off, until a page loads completely.
+    reloaded_after_break: HashSet<u64>,
 }
 
 impl SharedEngineState {

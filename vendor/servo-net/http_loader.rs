@@ -13,7 +13,7 @@ use content_security_policy::percent_encoding::{AsciiSet, CONTROLS, utf8_percent
 #[cfg(feature = "devtools")]
 use devtools_traits::HttpResponseBody as DevtoolsHttpResponseBody;
 use embedder_traits::{AuthenticationResponse, GenericEmbedderProxy};
-use futures::{TryFutureExt, TryStreamExt, future};
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use headers::authorization::Basic;
 use headers::{
     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
@@ -79,7 +79,7 @@ use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    BoxedBody, CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -529,6 +529,73 @@ fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str)
 
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
+/// A GET without a body, which may be sent again when its connection dies.
+fn repeatable_request(url: &ServoUrl, headers: &HeaderMap) -> Option<HyperRequest<BoxedBody>> {
+    let mut request = HyperRequest::builder()
+        .uri(utf8_percent_encode(url.as_str(), FRAGMENT).to_string())
+        .body(
+            http_body_util::Empty::new()
+                .map_err(|_| unreachable!())
+                .boxed(),
+        )
+        .ok()?;
+    *request.headers_mut() = headers.clone();
+    Some(request)
+}
+
+/// Whether both responses carry the same version of a file.
+fn is_same_version(old: &HeaderMap, new: &HeaderMap) -> bool {
+    [header::ETAG, header::LAST_MODIFIED]
+        .iter()
+        .any(|name| old.contains_key(name) && old.get(name) == new.get(name))
+}
+
+/// The decoded body of a response. When the connection dies halfway, `repeat` requests the file
+/// once more and the part that was already delivered is skipped.
+fn resumable_body(
+    body: Decoder,
+    repeat: Option<(ServoClient, HyperRequest<BoxedBody>, HeaderMap)>,
+    is_secure_scheme: bool,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
+    stream::unfold(
+        (body, repeat, 0, 0),
+        move |(mut body, mut repeat, mut delivered, mut skip)| async move {
+            loop {
+                let error: std::io::Error = match body.next().await {
+                    Some(Ok(chunk)) => {
+                        let skipped = chunk.len().min(skip);
+                        skip -= skipped;
+                        if skipped == chunk.len() {
+                            continue;
+                        }
+                        let chunk = chunk.slice(skipped..);
+                        delivered += chunk.len();
+                        return Some((Ok(chunk), (body, repeat, delivered, skip)));
+                    },
+                    Some(Err(error)) => error,
+                    None if skip > 0 => std::io::ErrorKind::UnexpectedEof.into(),
+                    None => return None,
+                };
+                if error.kind() != std::io::ErrorKind::InvalidData &&
+                    let Some((client, request, headers)) = repeat.take()
+                {
+                    warn!("resuming {} after {delivered} bytes: {error:?}", request.uri());
+                    if let Ok(response) = client.request(request).await &&
+                        response.status() == StatusCode::OK &&
+                        is_same_version(&headers, response.headers())
+                    {
+                        body = Decoder::detect(response.map(|body| body.boxed()), is_secure_scheme)
+                            .into_body();
+                        skip = delivered;
+                        continue;
+                    }
+                }
+                return Some((Err(error), (body, None, delivered, skip)));
+            }
+        },
+    )
+}
+
 #[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
 async fn obtain_response(
@@ -558,6 +625,9 @@ async fn obtain_response(
         .as_ref()
         .is_some_and(|body| body.source_is_null());
     let headers = &mut fetch_params.request.headers;
+    let repeat = (body_sender.is_none() && *method == Method::GET)
+        .then(|| repeatable_request(url, headers))
+        .flatten();
 
     #[cfg(feature = "devtools")]
     let devtools_bytes = StdArc::new(Mutex::new(vec![]));
@@ -680,6 +750,14 @@ async fn obtain_response(
 
     let client_future = client
         .request(request)
+        .or_else(async |error| match repeat {
+            // Wooble: the connection died before it answered, so try a new one.
+            Some(request) if !error.is_connect() => {
+                warn!("repeating {}: {error:?}", request.uri());
+                client.request(request).await
+            },
+            _ => Err(error),
+        })
         .and_then(move |res| {
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]
@@ -2024,6 +2102,7 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                 Some(Data::Cancelled) => {
                     // The response was cancelled while the fetch was ongoing.
+                    *response = Some(Response::network_error(NetworkError::LoadCancelled));
                     break;
                 },
                 None => panic!("HTTP cache should always send Done or Cancelled"),
@@ -2221,6 +2300,9 @@ async fn http_network_fetch(
     let (fetch_terminated_sender, mut fetch_terminated_receiver) = unbounded_channel();
 
     let body = request.body.as_ref().map(|body| body.clone_stream());
+    let is_repeatable = body.is_none() &&
+        request.method == Method::GET &&
+        !matches!(request.mode, RequestMode::WebSocket { .. });
 
     if body.is_none() {
         // There cannot be an error streaming a non-existent body.
@@ -2417,12 +2499,32 @@ async fn http_network_fetch(
     }
     .min(pref!(network_max_content_length) as usize);
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
+
+    let has_version = is_same_version(response_stream.headers(), response_stream.headers());
+    let repeat = (is_repeatable && has_version && response_stream.status() == StatusCode::OK)
+        .then(|| repeatable_request(&url, &request.headers))
+        .flatten()
+        .map(|repeat| {
+            (
+                context.state.client.clone(),
+                repeat,
+                response_stream.headers().clone(),
+            )
+        });
+    // Other responses end when the connection closes, and many servers do not close it cleanly.
+    let has_known_end = response_stream.version() == http::Version::HTTP_2 ||
+        response_stream
+            .headers()
+            .contains_key(http::header::CONTENT_LENGTH);
+    let aborted = response.aborted.clone();
+    let main_document_of = request
+        .target_webview_id
+        .filter(|_| is_repeatable && request.destination == Destination::Document);
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
 
     spawn_task(
-        response_stream
-            .into_body()
+        resumable_body(response_stream.into_body(), repeat, url.is_secure_scheme())
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
@@ -2481,6 +2583,15 @@ async fn http_network_fetch(
                     let mut body = response_body2.lock();
 
                     *body = ResponseBody::Done(vec![]);
+                } else if has_known_end && error.kind() != std::io::ErrorKind::Interrupted {
+                    // Wooble: never run or cache the first half of a file as if it was complete.
+                    warn!("{url2} broke off: {error:?}");
+                    aborted.store(true, Ordering::Release);
+                    *response_body2.lock() = ResponseBody::Done(vec![]);
+                    if let Some(webview_id) = main_document_of {
+                        crate::document_broke_off(webview_id);
+                    }
+                    let _ = done_sender3.send(Data::Error(NetworkError::HttpError(error.to_string())));
                 }
                 debug!("finished response for {:?}", url2);
                 let mut body = response_body2.lock();
