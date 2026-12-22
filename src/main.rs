@@ -598,12 +598,15 @@ mod tests {
                 let read = stream.read(&mut request).unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]);
                 let path = request.split(' ').nth(1).unwrap_or("").to_owned();
-                let body = if path == "/" {
-                    "<video src=near></video><video src=hidden style='display:none'></video>\
+                let body = if path == "/frame" {
+                    "<video src=framed autoplay muted></video>"
+                } else if path == "/" {
+                    "<video src=near></video><iframe></iframe><video src=hidden style='display:none'></video>\
                      <video id=none preload=none src=none></video><div style='height:5000px'></div>\
                      <video src=far></video><video src=far-autoplay autoplay muted></video>\
                      <video id=played src=played></video>\
                      <script>document.createElement('video').src = 'detached'; new Audio('audio');\
+                     document.querySelector('iframe').src = `http://localhost:${location.port}/frame`;\
                      onload = () => setTimeout(async () => { await fetch('marker-1');\
                        none.play().catch(() => {}); played.play().catch(() => {});\
                        setTimeout(async () => { await fetch('marker-2'); scrollTo(0, 9999); }, 1000); }, 1500)</script>"
@@ -619,7 +622,7 @@ mod tests {
         let start = Instant::now();
         let mut seen: Vec<String> = Vec::new();
         let has = |seen: &[String], path: &str| seen.iter().any(|seen| seen == path);
-        while !(has(&seen, "/far") && has(&seen, "/far-autoplay")) {
+        while !(has(&seen, "/far") && has(&seen, "/far-autoplay") && has(&seen, "/framed")) {
             assert!(start.elapsed() < Duration::from_secs(20), "the videos never loaded: {seen:?}");
             engine.tick();
             seen.extend(requests.try_iter());
@@ -780,6 +783,116 @@ mod tests {
 
     #[cfg(feature = "servo-backend")]
     #[test]
+    #[ignore = "runs Servo against a local server"]
+    fn videos_outside_the_viewport_release_their_player() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::videos_outside_the_viewport_release_their_player") { return; }
+        // 12 seconds. The brightness is the time in seconds times 15.
+        let video = include_bytes!("../tests/brightening.mp4");
+        let page = r#"<canvas id=canvas width=16 height=9></canvas><video id=watched src=watched muted></video>
+            <video id=untouched src=untouched muted></video><video id=loop src=loop muted autoplay loop></video>
+            <div style='height:9000px'></div><script>(async () => {
+            const check = (ok, what) => { if (!ok) throw what; };
+            const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+            const until = async (ok, what) => { for (let i = 0; !ok(); i++) { check(i < 200, 'waited for ' + what); await wait(50); } };
+            const checkPicture = (video, time) => {
+                const context = canvas.getContext('2d');
+                context.drawImage(video, 0, 0, 16, 9);
+                const shown = context.getImageData(8, 4, 1, 1).data[1] / 1.164 / 15;
+                check(Math.abs(shown - time) < 1, video.id + ' shows ' + shown + ' at ' + time);
+            };
+            await until(() => watched.readyState === 4 && untouched.readyState === 4 && !loop.paused, 'the videos');
+            watched.currentTime = 4;
+            watched.play();
+            await until(() => watched.currentTime > 5, 'playback');
+            watched.pause();
+            await wait(500);
+            const time = watched.currentTime, events = [];
+            for (const type of ['seeking', 'seeked', 'emptied', 'loadstart', 'loadedmetadata', 'error']) {
+                watched.addEventListener(type, () => events.push(type));
+            }
+            scrollTo(0, 9999);
+            await wait(17000);
+            check(loop.paused, 'the loop still plays');
+            const state = [watched.currentTime, watched.readyState, watched.videoWidth].join();
+            check(state === [time, 4, 640].join(), 'was at ' + time + ', now ' + state);
+            check(watched.seekable.end(0) === 12, 'seekable');
+            checkPicture(watched, time);
+            await fetch('marker');
+            watched.play();
+            for (let i = 0; i < 40; i++) { check(watched.currentTime >= time, 'jumped to ' + watched.currentTime); await wait(25); }
+            await until(() => watched.currentTime > time + 1, 'playback after the release');
+            checkPicture(watched, watched.currentTime);
+            check(!events.length, events);
+            watched.currentTime = 11;
+            await until(() => watched.ended, 'the end');
+            await wait(300);
+            check(watched.paused && watched.currentTime === 12, 'ended at ' + watched.currentTime);
+            checkPicture(watched, 12);
+            watched.play();
+            await until(() => watched.currentTime > 0.5 && watched.currentTime < 5 && !watched.ended, 'the replay');
+            watched.currentTime = 11;
+            await until(() => watched.ended, 'the second end');
+            watched.currentTime = 3;
+            await wait(1000);
+            check(watched.paused && watched.currentTime === 3, 'plays after a seek from the end');
+            untouched.currentTime = 8;
+            await until(() => !untouched.seeking, 'the seek');
+            check(untouched.currentTime === 8 && untouched.paused, 'seeked to ' + untouched.currentTime);
+            checkPicture(untouched, 8);
+            const looped = loop.currentTime;
+            scrollTo(0, 0);
+            await until(() => !loop.paused && loop.currentTime > looped + 0.5, 'the loop');
+        })().then(() => document.title = 'passed', (error) => document.title = 'failed: ' + error)</script>"#;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+                let range = request.split("range: bytes=").nth(1).and_then(|range| range.split('-').next()?.parse::<usize>().ok());
+                let (status, kind, body) = match range {
+                    Some(start) => (
+                        format!("206 Partial Content\r\nContent-Range: bytes {start}-{}/{}", video.len() - 1, video.len()),
+                        "video/mp4", &video[start..],
+                    ),
+                    None => ("200 OK".into(), "text/html", if path == "/" { page.as_bytes() } else { b"" }),
+                };
+                if range.is_none_or(|start| start == 0) {
+                    let _ = sender.send(path);
+                }
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            }
+        });
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, &format!("http://{address}/"), 800, 600, true);
+        let start = Instant::now();
+        'page: loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "the page never finished");
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event {
+                    if title == "passed" { break 'page; }
+                    assert!(!title.starts_with("failed"), "{title}: {:?}", requests.try_iter().collect::<Vec<_>>());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Only a new player reads a video from its start again.
+        let seen: Vec<String> = requests.try_iter().collect();
+        let marker = seen.iter().position(|path| path == "/marker").unwrap();
+        for path in ["/watched", "/untouched", "/loop"] {
+            assert!(seen[marker..].iter().any(|seen| seen == path), "{path} kept its player: {seen:?}");
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
     #[ignore = "runs Servo and needs the gstmse library that scripts/build-gstreamer-mse.py builds"]
     fn media_source_playback_waits_at_buffer_gaps() {
         use std::time::{Duration, Instant};
@@ -828,6 +941,13 @@ mod tests {
             await appendSeconds(4, 8);
             await checkPicture(5.5);
             await checkPicture(8.5);
+            source.endOfStream();
+            for (let i = 0; !video.ended; i++) { check(i < 100, 'no end at ' + video.currentTime); await wait(100); }
+            check(video.paused && video.currentTime === video.duration, 'ended at ' + video.currentTime);
+            video.play();
+            await wait(300);
+            check(video.currentTime < 2, 'replayed from ' + video.currentTime);
+            await checkPicture(1.5);
         })().then(() => document.title = 'passed', (error) => document.title = 'failed: ' + error)</script>"#
             .replace("VIDEO", &format!("{video:?}"));
         let mut engine = super::create_backend(true);

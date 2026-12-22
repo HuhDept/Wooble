@@ -220,29 +220,21 @@ pub(crate) fn render_task_manager(
                                         .small()
                                         .color(palette.muted),
                                 );
-                                let mut flags = String::new();
-                                if tab.has_audio {
-                                    flags.push_str(" · звук");
+                                let mut notes = Vec::new();
+                                if !is_active {
+                                    notes.push(format!("без дела {} мин", tab.idle_secs() / 60));
                                 }
-                                if tab.pinned {
-                                    flags.push_str(" · закреплена");
+                                for (set, note) in [
+                                    (tab.has_audio, "звук"),
+                                    (tab.pinned, "закреплена"),
+                                    (tab.form_dirty, "заполнена форма"),
+                                    (is_private, "приватная"),
+                                    (tab.renderer == wooble_engine::RendererMode::Gpu, "GPU"),
+                                ] {
+                                    if set {
+                                        notes.push(note.to_owned());
+                                    }
                                 }
-                                if tab.form_dirty {
-                                    flags.push_str(" · заполнена форма");
-                                }
-                                if is_private {
-                                    flags.push_str(" · приватная");
-                                }
-                                if tab.renderer == wooble_engine::RendererMode::Gpu {
-                                    flags.push_str(" · GPU");
-                                }
-                                ui.label(
-                                    RichText::new(format!("{}{flags}", tab.title))
-                                        .small()
-                                        .strong()
-                                        .color(palette.fg),
-                                )
-                                .on_hover_text(&tab.url);
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.small_button("Закрыть").clicked() {
@@ -262,14 +254,19 @@ pub(crate) fn render_task_manager(
                                         actions.push(TaskAction::Activate(tab.id));
                                     }
                                     ui.label(
-                                        RichText::new(if is_active {
-                                            String::new()
-                                        } else {
-                                            format!("без дела {} мин", tab.idle_secs() / 60)
-                                        })
-                                        .small()
-                                        .color(palette.muted),
+                                        RichText::new(notes.join(" · "))
+                                            .small()
+                                            .color(palette.muted),
                                     );
+                                    // The title comes last and is cut to the space that is left.
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        let title = RichText::new(&tab.title)
+                                            .small()
+                                            .strong()
+                                            .color(palette.fg);
+                                        ui.add(egui::Label::new(title).truncate())
+                                            .on_hover_text(&tab.url);
+                                    });
                                 });
                             });
                         });
