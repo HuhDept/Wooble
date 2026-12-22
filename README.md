@@ -38,7 +38,7 @@ You need Rust 1.99 or newer (MSVC), Visual Studio Build Tools, LLVM, Ninja, Pyth
 .\scripts\package.ps1
 ```
 
-This creates `dist/Wooble-v0.1.0-win64.zip`. The first build takes long, because it compiles Servo.
+This creates `dist/Wooble-v0.0.1-beta-win64.zip`. The first build takes long, because it compiles Servo.
 
 ## Contributing
 
