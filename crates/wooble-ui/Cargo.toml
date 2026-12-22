@@ -9,6 +9,7 @@ wooble-types = { path = "../wooble-types" }
 wooble-core = { path = "../wooble-core" }
 wooble-engine = { path = "../wooble-engine" }
 wooble-lang = { path = "../wooble-lang" }
+wooble-storage = { path = "../wooble-storage" }
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",

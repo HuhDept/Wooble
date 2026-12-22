@@ -141,6 +141,12 @@ impl WoobleApp {
         core.load_installed_filters(script.as_mut());
         core.sync_request_filter(script.as_ref());
         core.sync_script_context(script.as_ref(), Some(&config_path));
+        // shortcut: kept in memory only, so closing the first window before "Начать" drops the screen.
+        let welcome = match &profile {
+            BrowserProfile::Portable(path) => !path.exists(),
+            BrowserProfile::Default => !wooble_storage::database_path().exists(),
+            BrowserProfile::Private => false,
+        };
         let restored = match profile {
             BrowserProfile::Portable(path) => core.open_profile_at(&path),
             BrowserProfile::Default => core.open_profile(),
@@ -174,6 +180,9 @@ impl WoobleApp {
             .filter(|_| rejected.is_none());
         let editor_buf = rejected.unwrap_or_else(|| script.source().to_string());
 
+        let mut library_pages = internal_pages::LibraryPageState::default();
+        library_pages.welcome = welcome;
+
         Self {
             core,
             script,
@@ -196,7 +205,7 @@ impl WoobleApp {
             web_dialog: web_dialog::WebDialogState::default(),
             select_popup: web_form::SelectPopup::default(),
             find_bar: find_bar::FindBar::default(),
-            library_pages: internal_pages::LibraryPageState::default(),
+            library_pages,
             last_fullscreen: false,
             incoming_urls,
             benchmark_start,
@@ -479,6 +488,11 @@ impl eframe::App for WoobleApp {
             &mut self.library_pages,
             modal_open,
         );
+        if let Some(preset) = self.library_pages.save_theme.take()
+            && let Err(error) = save_theme(&self.config_path, preset)
+        {
+            self.core.push_toast(format!("Не удалось сохранить тему: {error}"));
+        }
         if !modal_open {
             self.inspector.show(&ctx, &mut self.core);
             task_manager::render_task_manager(
@@ -623,9 +637,27 @@ pub fn run_wooble_with_ipc(
     )
 }
 
+/// Put the theme of `preset` into the `.wbl` file and leave the rest of it. The hot reload applies it.
+fn save_theme(config: &std::path::Path, preset: &str) -> Result<(), String> {
+    let source = std::fs::read_to_string(config).map_err(|error| error.to_string())?;
+    let themed = wooble_lang::edit::with_theme(&source, preset)
+        .map_err(|_| "файл настроек содержит ошибки".to_string())?;
+    std::fs::write(config, themed).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_theme_keeps_the_rules_of_the_file() {
+        let config = std::env::temp_dir().join(format!("wooble-theme-{}.wbl", std::process::id()));
+        std::fs::write(&config, wooble_lang::DEFAULT_SCRIPT).unwrap();
+        save_theme(&config, presets::PRESETS[1].source).unwrap();
+        let saved = std::fs::read_to_string(&config).unwrap();
+        let _ = std::fs::remove_file(config);
+        assert!(saved.contains("theme \"nord\"") && saved.contains("block()"));
+    }
 
     #[test]
     fn a_broken_config_is_reported_and_kept_in_the_editor() {

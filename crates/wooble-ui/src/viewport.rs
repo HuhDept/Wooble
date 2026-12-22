@@ -1129,6 +1129,16 @@ fn render_start_page(
     let width = ui.available_width().min(760.0);
     let side = ((ui.available_width() - width) * 0.5).max(0.0);
     ui.add_space((ui.available_height() * 0.16).min(130.0));
+    if library_state.welcome {
+        ui.horizontal(|ui| {
+            ui.add_space(side);
+            ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                render_welcome(ui, palette, library_actions, library_state, importing_chromium);
+            });
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(side);
@@ -1278,6 +1288,60 @@ fn render_start_page(
             });
         });
     });
+}
+
+/// The setup steps of a new user. Each one can be skipped and is also on the start page.
+fn render_welcome(
+    ui: &mut Ui,
+    palette: &UiPalette,
+    library_actions: &mut Vec<LibraryAction>,
+    library_state: &mut LibraryPageState,
+    importing_chromium: bool,
+) {
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+    let step = |ui: &mut Ui, title: &str| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(title).font(semibold(ui.ctx(), palette.font_size)).color(palette.fg));
+    };
+    ui.label(RichText::new("Добро пожаловать в Wooble").font(semibold(ui.ctx(), palette.font_size + 12.0)).color(palette.fg));
+    ui.label(RichText::new("Несколько шагов. Любой можно пропустить.").color(palette.muted));
+
+    step(ui, "Перенести закладки и историю");
+    render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
+
+    step(ui, "Выбрать тему");
+    ui.horizontal_wrapped(|ui| {
+        for preset in crate::presets::PRESETS {
+            if ui.button(preset.name).clicked() {
+                library_state.save_theme = Some(preset.source);
+            }
+        }
+    });
+
+    step(ui, "Блокировка рекламы и трекеров");
+    if library_state.offer_filter_lists {
+        if ui.button("Скачать списки EasyList, EasyPrivacy и Peter Lowe").clicked() {
+            library_actions.push(LibraryAction::DownloadFilterLists);
+        }
+    } else {
+        ui.label(RichText::new("Списки скачиваются или уже установлены.").color(palette.muted));
+    }
+
+    #[cfg(windows)]
+    {
+        step(ui, "Браузер по умолчанию");
+        if library_state.is_windows_registered() {
+            ui.label(RichText::new("Wooble зарегистрирован в Windows.").color(palette.muted));
+        } else if ui.button("Сделать Wooble браузером по умолчанию").clicked() {
+            library_actions.push(LibraryAction::RegisterDefaultBrowser);
+        }
+    }
+
+    ui.add_space(22.0);
+    let start = egui::Button::new(RichText::new("Начать").strong().color(palette.accent_fg)).fill(palette.accent);
+    if ui.add(start).clicked() {
+        library_state.welcome = false;
+    }
 }
 
 fn is_start_page(url: &str) -> bool {

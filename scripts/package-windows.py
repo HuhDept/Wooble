@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 import zipfile
 
@@ -126,7 +127,15 @@ def copy_notices(sdk, destination, source_archive, ffmpeg):
         shutil.copytree(installed_licenses, destination / "runtime-licenses")
 
 
-def package(executable, sdk, destination, source_archive, ffmpeg):
+def pack_velopack(staging, output):
+    """Installer, update packages and feed. `vpk` must be of the same version as the velopack crate."""
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    # The id names the install folder in %LOCALAPPDATA%: `Wooble` is the profile, which uninstalling would erase.
+    run("vpk", "pack", "--packId", "WoobleApp", "--packTitle", "Wooble", "--packVersion", version,
+        "--packDir", str(staging), "--mainExe", "wooble.exe", "--outputDir", str(output))
+
+
+def package(executable, sdk, destination, source_archive, ffmpeg, velopack):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wooble-win64-", dir=destination.parent) as temporary:
         staging = Path(temporary)
@@ -156,6 +165,8 @@ def package(executable, sdk, destination, source_archive, ffmpeg):
         ):
             if not required.is_file():
                 raise SystemExit(f"Missing GStreamer runtime file {required.name}")
+        if velopack:
+            pack_velopack(staging, velopack)
         result = staging / "archive.zip"
         files = sorted(path for path in staging.rglob("*") if path.is_file())
         with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as bundle:
@@ -173,9 +184,12 @@ def main():
     parser.add_argument("--sdk", type=Path, default=os.environ.get(
         "WOOBLE_GSTREAMER_SDK", TARGET / "gstreamer" / "Library"
     ))
-    parser.add_argument("--destination", type=Path, default=ROOT / "dist" / "Wooble-v0.0.1-beta-win64.zip")
+    parser.add_argument("--destination", type=Path, default=ROOT / "dist" / "Wooble-v0.0.2-beta-win64.zip")
     parser.add_argument("--executable", type=Path, help="Use an existing release executable")
+    parser.add_argument("--velopack", type=Path, help="Also build the installer and update packages into this folder")
     args = parser.parse_args()
+    if args.velopack and not shutil.which("vpk"):
+        raise SystemExit("--velopack needs vpk: dotnet tool install -g vpk")
     TARGET.mkdir(exist_ok=True)
     sdk = args.sdk.resolve(strict=True)
     env = os.environ.copy()
@@ -192,7 +206,8 @@ def main():
     if executable is None:
         run("cargo", "build", "--locked", "--release", "-p", "wooble", cwd=ROOT, env=env)
         executable = TARGET / "release" / "wooble.exe"
-    package(executable.resolve(strict=True), sdk, args.destination.resolve(), build_native_mse(sdk), fetch_lgpl_ffmpeg())
+    package(executable.resolve(strict=True), sdk, args.destination.resolve(), build_native_mse(sdk), fetch_lgpl_ffmpeg(),
+            args.velopack and args.velopack.resolve())
     print(args.destination.resolve())
 
 
