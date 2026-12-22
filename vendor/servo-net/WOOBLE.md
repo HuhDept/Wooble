@@ -14,6 +14,18 @@ lib.rs and request_interceptor.rs: `set_request_gate` lets the embedder approve 
 network thread. Otherwise each one waits for the embedder's event loop: 13 ms in a Wooble window.
 Also process-wide.
 
+## Connections that die
+
+Upstream waits forever for a connection that went silent, and treats a file cut off in the middle as
+complete: it runs half a script and caches it. YouTube then stayed empty until a restart.
+
+- connector.rs: HTTP/2 connections are pinged every 5 seconds and closed after 5 more without an answer.
+- http_loader.rs: a GET whose connection died before the answer is sent once more. A body that broke off
+  is requested again and continued, if `ETag` or `Last-Modified` show the same version. Otherwise the
+  request fails and nothing is cached. HTTP/1.1 connections have no ping and can still hang.
+- http_cache.rs, http_loader.rs: requests waiting for that same body are woken with an error.
+- lib.rs: `take_broken_document` reports a page whose HTML broke off, Wooble reloads it once.
+
 ## HTTP cache
 
 - http_cache.rs: the memory cache is limited to 24 MiB of bodies, upstream only counts entries.

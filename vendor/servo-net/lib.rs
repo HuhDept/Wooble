@@ -44,6 +44,21 @@ pub(crate) fn user_agent(webview_id: servo_base::id::WebViewId) -> Option<http::
     agents.iter().find(|(id, _)| *id == webview_id).map(|(_, value)| value.clone())
 }
 
+static BROKEN_DOCUMENTS: std::sync::Mutex<Vec<servo_base::id::WebViewId>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn document_broke_off(webview_id: servo_base::id::WebViewId) {
+    BROKEN_DOCUMENTS.lock().unwrap().push(webview_id);
+}
+
+/// Whether the connection died in the middle of the page this WebView was loading.
+pub fn take_broken_document(webview_id: servo_base::id::WebViewId) -> bool {
+    let mut broken = BROKEN_DOCUMENTS.lock().unwrap();
+    let count = broken.len();
+    broken.retain(|id| *id != webview_id);
+    broken.len() < count
+}
+
 /// Runs on a network thread and tells whether a request may go on without asking the embedder.
 pub type RequestGate =
     dyn Fn(servo_base::id::WebViewId, &embedder_traits::WebResourceRequest) -> bool + Send + Sync;
