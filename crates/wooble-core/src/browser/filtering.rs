@@ -32,9 +32,9 @@ impl BrowserCore {
     /// Start downloading/refreshing EasyList, EasyPrivacy, and Peter Lowe filter lists in the background.
     pub fn start_filter_update(&mut self) {
         if self.filters.start_update() {
-            self.push_toast("Обновляю списки блокировки…");
+            self.push_toast(tr("Обновляю списки блокировки…", "Updating blocklists…"));
         } else {
-            self.push_toast("Списки блокировки уже обновляются");
+            self.push_toast(tr("Списки блокировки уже обновляются", "Blocklists are already updating"));
         }
     }
 
@@ -46,13 +46,14 @@ impl BrowserCore {
                 Ok(files) => {
                     let (domains, cosmetic) = script.load_managed_blocklists(&files);
                     self.sync_request_filter(script);
-                    self.push_toast(format!(
-                        "Списки обновлены. Доменов: {domains}, скрытие элементов: {cosmetic}"
+                    self.push_toast(tr!(
+                        "Списки обновлены. Доменов: {domains}, скрытие элементов: {cosmetic}",
+                        "Lists updated. Domains: {domains}, element hiding: {cosmetic}"
                     ));
                     return true;
                 }
                 Err(error) => {
-                    self.push_toast(format!("Не удалось обновить списки: {error}"));
+                    self.push_toast(tr!("Не удалось обновить списки: {error}", "Could not update the lists: {error}"));
                 }
             }
         }

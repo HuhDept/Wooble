@@ -10671,7 +10671,7 @@ dependencies = [
 
 [[package]]
 name = "wooble"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "surfman",
  "velopack",
@@ -10684,7 +10684,7 @@ dependencies = [
 
 [[package]]
 name = "wooble-core"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "sysinfo",
  "ureq",
@@ -10696,7 +10696,7 @@ dependencies = [
 
 [[package]]
 name = "wooble-engine"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "dpi",
  "euclid",
@@ -10714,7 +10714,7 @@ dependencies = [
 
 [[package]]
 name = "wooble-lang"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "tempfile",
  "url",
@@ -10723,7 +10723,7 @@ dependencies = [
 
 [[package]]
 name = "wooble-storage"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "html5ever",
  "rusqlite",
@@ -10735,11 +10735,14 @@ dependencies = [
 
 [[package]]
 name = "wooble-types"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
+dependencies = [
+ "sys-locale",
+]
 
 [[package]]
 name = "wooble-ui"
-version = "0.0.2-beta"
+version = "0.0.3-beta"
 dependencies = [
  "eframe",
  "egui",

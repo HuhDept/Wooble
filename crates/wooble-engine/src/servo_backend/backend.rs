@@ -905,8 +905,8 @@ impl WebEngineBackend for ServoEngine {
         }
         if let Some(live) = self.slots.get(&tab_id).and_then(|s| s.live.as_ref()) {
             let script = format!(
-                "window.__WOOBLE_READER_DARK__ = {};\n{}",
-                if dark_mode { "true" } else { "false" },
+                "window.__WOOBLE_READER_DARK__ = {dark_mode};\nwindow.__WOOBLE_READER_RU__ = {};\n{}",
+                wooble_types::russian(),
                 include_str!("../reader_mode.js")
             );
             live.webview.evaluate_javascript(script, |result| {

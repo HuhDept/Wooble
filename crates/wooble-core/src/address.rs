@@ -60,19 +60,19 @@ pub(crate) fn percent_encode_query(input: &str) -> String {
 /// Derive a crisp human-readable tab title from a URL.
 pub fn derive_title(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("wooble://blocked/") {
-        return format!("Заблокировано: {rest}");
+        return tr!("Заблокировано: {rest}", "Blocked: {rest}");
     }
     if matches!(url, "wooble://start" | "https://wooble.dev/start") {
-        return "Новая вкладка".to_string();
+        return tr("Новая вкладка", "New tab").to_string();
     }
     if matches!(url, "wooble://newtab" | "https://wooble.dev/newtab") {
-        return "Новая вкладка".to_string();
+        return tr("Новая вкладка", "New tab").to_string();
     }
     if url == "wooble://history" {
-        return "История".to_string();
+        return tr("История", "History").to_string();
     }
     if url == "wooble://bookmarks" {
-        return "Закладки".to_string();
+        return tr("Закладки", "Bookmarks").to_string();
     }
     let host = extract_host(url);
     if host.is_empty() {

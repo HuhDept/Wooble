@@ -13,20 +13,21 @@ impl BrowserCore {
                 let count = self.hibernate_others();
                 if count > 0 {
                     let saved = count as f32 * (ACTIVE_TAB_RAM_MB - HIBERNATED_TAB_RAM_MB);
-                    self.push_toast(format!(
-                        "Усыплено вкладок: {count}, освобождено около {saved:.0} МБ"
+                    self.push_toast(tr!(
+                        "Усыплено вкладок: {count}, освобождено около {saved:.0} МБ",
+                        "Tabs put to sleep: {count}, about {saved:.0} MB freed"
                     ));
                 } else {
-                    self.push_toast("Нет фоновых вкладок, которые можно усыпить");
+                    self.push_toast(tr("Нет фоновых вкладок, которые можно усыпить", "No background tabs can be put to sleep"));
                 }
             }
             Action::HibernateCurrent => {
                 if self.hibernate_current() {
-                    self.push_toast("Вкладка усыплена");
+                    self.push_toast(tr("Вкладка усыплена", "Tab put to sleep"));
                 } else if self.active_tab().is_some_and(|tab| tab.form_dirty) {
-                    self.push_toast(super::memory::UNSAVED_TEXT);
+                    self.push_toast(super::memory::unsaved_text());
                 } else {
-                    self.push_toast("Нельзя усыпить единственную вкладку");
+                    self.push_toast(tr("Нельзя усыпить единственную вкладку", "The only tab cannot be put to sleep"));
                 }
             }
             Action::ToggleSplitView => {
@@ -43,7 +44,7 @@ impl BrowserCore {
             }
             Action::ReopenClosedTab => {
                 if self.reopen_closed_tab(script).is_none() {
-                    self.push_toast("Нет недавно закрытых вкладок");
+                    self.push_toast(tr("Нет недавно закрытых вкладок", "No recently closed tabs"));
                 }
             }
             Action::NextTab => self.cycle_tab(1),
@@ -73,9 +74,9 @@ impl BrowserCore {
             Action::ToggleZenMode => {
                 self.zen_mode = !self.zen_mode;
                 self.push_toast(if self.zen_mode {
-                    "Дзен-режим включён, выход: Ctrl+Shift+Z"
+                    tr("Дзен-режим включён, выход: Ctrl+Shift+Z", "Zen mode on, exit: Ctrl+Shift+Z")
                 } else {
-                    "Дзен-режим выключен"
+                    tr("Дзен-режим выключен", "Zen mode off")
                 });
             }
             Action::ToggleConfigEditor => {

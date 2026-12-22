@@ -72,5 +72,8 @@ everything shares `types` (`storage` uses no other Wooble crate).
 
 ## Conventions
 
-- Comments and identifiers are English; `ROADMAP.md`, `docs/` and much user-facing text are Russian.
+- Comments and identifiers are English; `ROADMAP.md` and `docs/` are Russian.
+- Interface text is in Russian and English: `tr("…", "…")`, or `tr!("… {x}", "… {x}")` instead of `format!`, from
+  `wooble-types/src/language.rs`. The Windows display language picks one. `WOOBLE_LANG=ru` or `en` overrides it;
+  tests must pass with both.
 - `wooble-core` tests use `StubEngine`, so core logic is testable without Servo.

@@ -248,6 +248,7 @@ mod tests {
     use super::*;
     use wooble_engine::{BackendKind, create_default_backend};
     use wooble_lang::WoobleRuntime;
+    use wooble_types::tr;
 
     fn press(ctx: &Context, key: Key, modifiers: Modifiers, mut run: impl FnMut(&mut egui::Ui)) {
         let mut output = ctx.run_ui(
@@ -512,15 +513,15 @@ mod tests {
         };
 
         right_click(&mut core, 100.0, None);
-        crate::page_menu::test_pick_item(&mut core, &script, tab_id, "Назад");
+        crate::page_menu::test_pick_item(&mut core, &script, tab_id, tr("Назад", "Back"));
         wait_for_page(&mut core, "first3:", &|_| true);
         right_click(&mut core, 100.0, None);
-        crate::page_menu::test_pick_item(&mut core, &script, tab_id, "Вперёд");
+        crate::page_menu::test_pick_item(&mut core, &script, tab_id, tr("Вперёд", "Forward"));
         wait_for_page(&mut core, "second5:", &|_| true);
 
         right_click(&mut core, 20.0, Some(&first));
         let output =
-            crate::page_menu::test_pick_item(&mut core, &script, tab_id, "Копировать ссылку");
+            crate::page_menu::test_pick_item(&mut core, &script, tab_id, tr("Копировать ссылку", "Copy link"));
         assert!(
             output
                 .platform_output
@@ -545,7 +546,7 @@ mod tests {
         assert!(core.engine.context_menu().is_none());
 
         right_click(&mut core, 20.0, Some(&first));
-        crate::page_menu::test_pick_item(&mut core, &script, tab_id, "Открыть в новой вкладке");
+        crate::page_menu::test_pick_item(&mut core, &script, tab_id, tr("Открыть в новой вкладке", "Open in a new tab"));
         let link_tab = core.active_tab().unwrap();
         assert_ne!(link_tab.id, tab_id);
         assert_eq!(link_tab.url, first);
@@ -557,7 +558,7 @@ mod tests {
 
         core.activate_tab(tab_id);
         right_click(&mut core, 20.0, Some(&first));
-        crate::page_menu::test_pick_item(&mut core, &script, tab_id, "Открыть в Split View");
+        crate::page_menu::test_pick_item(&mut core, &script, tab_id, tr("Открыть в Split View", "Open in Split View"));
         assert_eq!(core.active_tab_id, Some(tab_id));
         let split = core.split_tab().unwrap();
         assert_eq!(split.url, first);

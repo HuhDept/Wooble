@@ -5,7 +5,7 @@ use egui::{
     Stroke, TextEdit, Ui, Vec2,
 };
 use wooble_core::{BrowserCore, BrowserMetrics, NetworkOutcome};
-use wooble_types::{ScriptEngine, TabLayout, TopbarStyle};
+use wooble_types::{ScriptEngine, TabLayout, TopbarStyle, tr};
 
 use crate::icons::{self, Icon};
 use crate::theme::UiPalette;
@@ -83,12 +83,12 @@ pub fn render_topbar(
                 let nav = |ui: &mut Ui, icon, enabled, label| {
                     icons::button(ui, icon, 30.0, enabled, false, palette, label).clicked()
                 };
-                if has_sidebar && nav(ui, Icon::Sidebar, true, "Боковая панель (Ctrl+B)") {
+                if has_sidebar && nav(ui, Icon::Sidebar, true, tr("Боковая панель (Ctrl+B)", "Sidebar (Ctrl+B)")) {
                     toggle_sidebar = true;
                 }
-                nav_back = nav(ui, Icon::Back, can_back, "Назад");
-                nav_forward = nav(ui, Icon::Forward, can_forward, "Вперёд");
-                nav_reload = nav(ui, Icon::Reload, active_id.is_some(), "Обновить");
+                nav_back = nav(ui, Icon::Back, can_back, tr("Назад", "Back"));
+                nav_forward = nav(ui, Icon::Forward, can_forward, tr("Вперёд", "Forward"));
+                nav_reload = nav(ui, Icon::Reload, active_id.is_some(), tr("Обновить", "Reload"));
 
                 ui.add_space(2.0);
 
@@ -98,10 +98,10 @@ pub fn render_topbar(
                     ui.spacing_mut().item_spacing.x = 2.0;
 
                     let status_bar = script.status_bar();
-                    if icons::button(ui, Icon::Menu, 30.0, true, core.palette_open, palette, "Все команды (Ctrl+K)").clicked() {
+                    if icons::button(ui, Icon::Menu, 30.0, true, core.palette_open, palette, tr("Все команды (Ctrl+K)", "All commands (Ctrl+K)")).clicked() {
                         open_palette = true;
                     }
-                    if icons::button(ui, Icon::Code, 30.0, true, core.config_editor_open, palette, "Редактор .wbl (Ctrl+E)").clicked() {
+                    if icons::button(ui, Icon::Code, 30.0, true, core.config_editor_open, palette, tr("Редактор .wbl (Ctrl+E)", ".wbl editor (Ctrl+E)")).clicked() {
                         toggle_editor = true;
                     }
                     if status_bar.downloads || core.downloads.has_active() {
@@ -142,7 +142,7 @@ pub fn render_topbar(
                     if let Some((bookmarked, pending)) = core.active_bookmark(false) {
                         let response = icons::button(
                             ui, Icon::Star, 26.0, !pending, bookmarked.is_some(), palette,
-                            if bookmarked.is_some() { "Убрать из закладок. Правый щелчок: папка и метки" } else { "Добавить в закладки" },
+                            if bookmarked.is_some() { tr("Убрать из закладок. Правый щелчок: папка и метки", "Remove the bookmark. Right-click: folder and tags") } else { tr("Добавить в закладки", "Add to bookmarks") },
                         );
                         if response.clicked() {
                             core.active_bookmark(true);
@@ -156,11 +156,11 @@ pub fn render_topbar(
                                 let mut draft = ui.ctx().data(|data| data.get_temp::<(String, wooble_core::BookmarkDetails)>(id))
                                     .filter(|(url, _)| *url == active_url)
                                     .map_or(details, |(_, details)| details);
-                                ui.label("Папка");
+                                ui.label(tr("Папка", "Folder"));
                                 ui.text_edit_singleline(&mut draft.folder);
-                                ui.label("Метки");
+                                ui.label(tr("Метки", "Tags"));
                                 ui.text_edit_singleline(&mut draft.tags);
-                                if ui.button("Сохранить").clicked() {
+                                if ui.button(tr("Сохранить", "Save")).clicked() {
                                     core.edit_active_bookmark(draft);
                                     ui.ctx().data_mut(|data| data.remove::<(String, wooble_core::BookmarkDetails)>(id));
                                     ui.close();
@@ -171,7 +171,7 @@ pub fn render_topbar(
                         }
                     }
                     if roomy && (active_url.starts_with("https://") || active_url.starts_with("http://"))
-                        && icons::button(ui, Icon::Reader, 26.0, true, false, palette, "Режим чтения (Alt+R)").clicked()
+                        && icons::button(ui, Icon::Reader, 26.0, true, false, palette, tr("Режим чтения (Alt+R)", "Reader mode (Alt+R)")).clicked()
                     {
                         toggle_reader = true;
                     }
@@ -180,7 +180,7 @@ pub fn render_topbar(
                         let blocked = stats.blocked_requests;
                         let shield_btn = icons::button(
                             ui, Icon::Shield, 26.0, true, false, palette,
-                            &format!("Заблокировано запросов: {blocked}"),
+                            &tr!("Заблокировано запросов: {blocked}", "Requests blocked: {blocked}"),
                         );
                         if blocked > 0 {
                             ui.label(
@@ -204,14 +204,14 @@ pub fn render_topbar(
                                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("Защита от слежки")
+                                            RichText::new(tr("Защита от слежки", "Tracking protection"))
                                                 .strong()
                                                 .color(palette.fg),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if ui
-                                                .small_button("Очистить")
-                                                .on_hover_text("Очистить журнал")
+                                                .small_button(tr("Очистить", "Clear"))
+                                                .on_hover_text(tr("Очистить журнал", "Clear the log"))
                                                 .clicked()
                                             {
                                                 clear_shield_log = true;
@@ -223,21 +223,21 @@ pub fn render_topbar(
                                     ui.horizontal(|ui| {
                                         stat_chip(
                                             ui,
-                                            &format!("Заблокировано: {}", core.network.blocked_count),
+                                            &tr!("Заблокировано: {}", "Blocked: {}", core.network.blocked_count),
                                             palette.danger,
                                             palette.danger_soft,
                                             palette,
                                         );
                                         stat_chip(
                                             ui,
-                                            &format!("Разрешено: {}", core.network.allowed_count),
+                                            &tr!("Разрешено: {}", "Allowed: {}", core.network.allowed_count),
                                             palette.success,
                                             palette.success_soft,
                                             palette,
                                         );
                                         stat_chip(
                                             ui,
-                                            &format!("Перенаправлено: {}", core.network.redirected_count),
+                                            &tr!("Перенаправлено: {}", "Redirected: {}", core.network.redirected_count),
                                             palette.warning,
                                             palette.warning_soft,
                                             palette,
@@ -249,10 +249,11 @@ pub fn render_topbar(
                                         let (domain_rules, cosmetic_rules) =
                                             script.blocklist_counts();
                                         let summary = if domain_rules == 0 && cosmetic_rules == 0 {
-                                            "Встроенный список, около 180 трекеров".to_string()
+                                            tr("Встроенный список, около 180 трекеров", "Built-in list, about 180 trackers").to_string()
                                         } else {
-                                            format!(
-                                                "Доменов: {domain_rules}, скрытие элементов: {cosmetic_rules}"
+                                            tr!(
+                                                "Доменов: {domain_rules}, скрытие элементов: {cosmetic_rules}",
+                                                "Domains: {domain_rules}, element hiding: {cosmetic_rules}"
                                             )
                                         };
                                         ui.label(
@@ -264,9 +265,9 @@ pub fn render_topbar(
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             let updating = core.filters.is_updating();
                                             let btn_label = if updating {
-                                                "Обновляется…"
+                                                tr("Обновляется…", "Updating…")
                                             } else {
-                                                "Обновить списки"
+                                                tr("Обновить списки", "Update lists")
                                             };
                                             if ui
                                                 .add_enabled(
@@ -281,7 +282,7 @@ pub fn render_topbar(
                                                     .corner_radius(palette.small_radius()),
                                                 )
                                                 .on_hover_text(
-                                                    "Скачать EasyList, EasyPrivacy и Peter Lowe",
+                                                    tr("Скачать EasyList, EasyPrivacy и Peter Lowe", "Download EasyList, EasyPrivacy and Peter Lowe"),
                                                 )
                                                 .clicked()
                                             {
@@ -297,7 +298,7 @@ pub fn render_topbar(
                                     if core.network.recent().is_empty() {
                                         ui.label(
                                             RichText::new(
-                                                "Запросов пока не было.",
+                                                tr("Запросов пока не было.", "No requests yet."),
                                             )
                                             .small()
                                             .color(palette.muted),
@@ -371,7 +372,7 @@ pub fn render_topbar(
                                 if core.is_workspace_private(core.active_workspace) {
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new("Приватно")
+                                        RichText::new(tr("Приватно", "Private"))
                                             .size((palette.font_size - 2.0).max(10.0))
                                             .color(crate::tabs::PRIVATE_ACCENT),
                                     );
@@ -389,7 +390,7 @@ pub fn render_topbar(
                                 };
                                 let site_btn = icons::button(
                                     ui, site_icon, 28.0, true, false, palette,
-                                    if insecure { "Соединение не защищено. Настройки сайта" } else { "Настройки сайта" },
+                                    if insecure { tr("Соединение не защищено. Настройки сайта", "The connection is not secure. Site settings") } else { tr("Настройки сайта", "Site settings") },
                                 );
                                 if insecure {
                                     let center = site_btn.rect.center();
@@ -414,7 +415,7 @@ pub fn render_topbar(
                                                 let host = tab_snapshot.host();
                                                 ui.label(
                                                     RichText::new(if host.is_empty() {
-                                                        "Страница Wooble"
+                                                        tr("Страница Wooble", "Wooble page")
                                                     } else {
                                                         &host
                                                     })
@@ -422,11 +423,11 @@ pub fn render_topbar(
                                                     .color(palette.fg),
                                                 );
                                                 let conn_note = if active_url.starts_with("https://") {
-                                                    "Защищённое соединение HTTPS"
+                                                    tr("Защищённое соединение HTTPS", "Secure HTTPS connection")
                                                 } else if active_url.starts_with("http://") {
-                                                    "Соединение не защищено"
+                                                    tr("Соединение не защищено", "The connection is not secure")
                                                 } else {
-                                                    "Встроенная страница"
+                                                    tr("Встроенная страница", "Built-in page")
                                                 };
                                                 ui.label(
                                                     RichText::new(conn_note)
@@ -437,19 +438,19 @@ pub fn render_topbar(
                                                 ui.separator();
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("Отрисовка:").small().color(palette.muted));
+                                                    ui.label(RichText::new(tr("Отрисовка:", "Rendering:")).small().color(palette.muted));
                                                     ui.monospace(
                                                         if tab_snapshot.renderer
                                                             == wooble_engine::RendererMode::Gpu
                                                         {
                                                             "GPU"
                                                         } else {
-                                                            "обычная"
+                                                            tr("обычная", "standard")
                                                         },
                                                     );
                                                 });
                                                 ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("Масштаб:").small().color(palette.muted));
+                                                    ui.label(RichText::new(tr("Масштаб:", "Zoom:")).small().color(palette.muted));
                                                     if ui.small_button("-").clicked() {
                                                         zoom_delta = Some(Some(-10));
                                                     }
@@ -466,18 +467,18 @@ pub fn render_topbar(
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
                                                     let js_label = if tab_snapshot.js_enabled {
-                                                        "JavaScript: вкл"
+                                                        tr("JavaScript: вкл", "JavaScript: on")
                                                     } else {
-                                                        "JavaScript: выкл"
+                                                        tr("JavaScript: выкл", "JavaScript: off")
                                                     };
                                                     if ui.button(js_label).clicked() {
                                                         toggle_site_js = true;
                                                     }
                                                     if !is_private_tab {
                                                         let ka_label = if is_keep_alive {
-                                                            "Не усыплять: вкл"
+                                                            tr("Не усыплять: вкл", "Keep awake: on")
                                                         } else {
-                                                            "Не усыплять: выкл"
+                                                            tr("Не усыплять: выкл", "Keep awake: off")
                                                         };
                                                         if ui.button(ka_label).clicked() {
                                                             toggle_site_keep_alive = true;
@@ -497,7 +498,7 @@ pub fn render_topbar(
                                     TextEdit::singleline(url_buf)
                                         .id(url_input_id)
                                         .frame(Frame::NONE)
-                                        .hint_text("Поиск или адрес"),
+                                        .hint_text(tr("Поиск или адрес", "Search or address")),
                                 );
 
                                 if core.focus_address_bar_requested {
@@ -535,7 +536,7 @@ pub fn render_topbar(
                                     }
                                     Popup::from_response(&edit_resp).open(true).show(|ui| {
                                         for (id, title, url) in &open_tabs {
-                                            if ui.button(format!("Перейти: {title}")).on_hover_text(url).clicked() {
+                                            if ui.button(tr!("Перейти: {title}", "Go to: {title}")).on_hover_text(url).clicked() {
                                                 switch_to_tab = Some(*id);
                                                 edit_resp.surrender_focus();
                                             }
@@ -548,7 +549,7 @@ pub fn render_topbar(
                                                 edit_resp.surrender_focus();
                                             }
                                         }
-                                        if ui.button("Открыть или искать").clicked() {
+                                        if ui.button(tr("Открыть или искать", "Open or search")).clicked() {
                                             submit_url = Some(url_buf.clone());
                                             edit_resp.surrender_focus();
                                         }

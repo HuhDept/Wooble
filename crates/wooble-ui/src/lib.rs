@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use wooble_core::BrowserCore;
 use wooble_engine::WebEngineBackend;
-use wooble_types::{LangDiagnostic, ScriptEngine, ThemeConfig};
+use wooble_types::{LangDiagnostic, ScriptEngine, ThemeConfig, tr};
 
 use crate::theme::{UiPalette, apply_egui_theme};
 use crate::viewport::CachedPageTexture;
@@ -303,11 +303,11 @@ impl WoobleApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("wooble.wbl");
-                        self.core.push_toast(format!("Настройки {name} перезагружены"));
+                        self.core.push_toast(tr!("Настройки {name} перезагружены", "Settings from {name} reloaded"));
                     }
                     Err(errs) => {
                         self.diagnostics = errs;
-                        self.core.push_toast("В изменённом файле .wbl есть ошибки");
+                        self.core.push_toast(tr("В изменённом файле .wbl есть ошибки", "The changed .wbl file has errors"));
                     }
                 }
             }
@@ -491,7 +491,7 @@ impl eframe::App for WoobleApp {
         if let Some(preset) = self.library_pages.save_theme.take()
             && let Err(error) = save_theme(&self.config_path, preset)
         {
-            self.core.push_toast(format!("Не удалось сохранить тему: {error}"));
+            self.core.push_toast(tr!("Не удалось сохранить тему: {error}", "Could not save the theme: {error}"));
         }
         if !modal_open {
             self.inspector.show(&ctx, &mut self.core);
@@ -641,7 +641,7 @@ pub fn run_wooble_with_ipc(
 fn save_theme(config: &std::path::Path, preset: &str) -> Result<(), String> {
     let source = std::fs::read_to_string(config).map_err(|error| error.to_string())?;
     let themed = wooble_lang::edit::with_theme(&source, preset)
-        .map_err(|_| "файл настроек содержит ошибки".to_string())?;
+        .map_err(|_| tr("файл настроек содержит ошибки", "the settings file has errors").to_string())?;
     std::fs::write(config, themed).map_err(|error| error.to_string())
 }
 

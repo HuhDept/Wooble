@@ -18,7 +18,7 @@ A lightweight native Windows browser written in Rust. Pages are rendered by a pa
 - Import of bookmarks and history from Chrome, Edge, Brave and other Chromium browsers.
 - Themes, shortcuts, request rules and per-site CSS and JS in a [`wooble.wbl`](docs/WOOBLE-LANG.md) file that reloads on save.
 
-The interface is in Russian. Measurements against Chrome are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+The interface follows the Windows display language: Russian or English, and English for any other. Measurements against Chrome are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Limitations
 
@@ -38,7 +38,7 @@ You need Rust 1.99 or newer (MSVC), Visual Studio Build Tools, LLVM, Ninja, Pyth
 .\scripts\package.ps1
 ```
 
-This creates `dist/Wooble-v0.0.2-beta-win64.zip`. The first build takes long, because it compiles Servo.
+This creates `dist/Wooble-v0.0.3-beta-win64.zip`. The first build takes long, because it compiles Servo.
 
 ## Contributing
 
