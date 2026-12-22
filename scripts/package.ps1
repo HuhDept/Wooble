@@ -1,7 +1,8 @@
 param(
     [string]$MediaSdk = $env:WOOBLE_GSTREAMER_SDK,
     [string]$Executable,
-    [string]$Destination = "dist/Wooble-v0.0.1-beta-win64.zip"
+    [string]$Velopack,
+    [string]$Destination = "dist/Wooble-v0.0.2-beta-win64.zip"
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +13,7 @@ try {
     $arguments += @("--destination", $Destination)
     if ($MediaSdk) { $arguments += @("--sdk", $MediaSdk) }
     if ($Executable) { $arguments += @("--executable", $Executable) }
+    if ($Velopack) { $arguments += @("--velopack", $Velopack) }
     python @arguments
     if ($LASTEXITCODE -ne 0) {
         throw "Windows packaging failed with exit code $LASTEXITCODE"
