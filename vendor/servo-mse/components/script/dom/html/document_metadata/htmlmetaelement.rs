@@ -16,6 +16,7 @@ use paint_api::viewport_description::ViewportDescription;
 use script_bindings::dom::UnrootedDom;
 use servo_config::pref;
 use style::str::HTML_SPACE_CHARACTERS;
+use style::values::specified::color::ColorSchemeFlags;
 
 use crate::dom::bindings::codegen::Bindings::HTMLMetaElementBinding::HTMLMetaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -166,7 +167,7 @@ impl HTMLMetaElement {
         let doc = self.owner_document();
         // Step 1. Let candidate elements be the list of all meta elements
         // that meet the following criteria, in tree order:
-        let new_theme = doc
+        let schemes = doc
             .upcast::<Node>()
             // Do not traverse shadow trees for optimization, which also implies:
             // > the element is in a document tree;
@@ -190,18 +191,28 @@ impl HTMLMetaElement {
                 // component values given the value of element's content attribute.
                 // Step 2.2. If parsed is a valid CSS 'color-scheme' property value,
                 // then return parsed.
-                // TODO: Allow for more different themes than the ones that embedders can set
-                if content.eq_ignore_ascii_case("dark") {
-                    Some(Theme::Dark)
-                } else if content.eq_ignore_ascii_case("light") {
-                    Some(Theme::Light)
-                } else {
-                    // Step 3. Return null.
-                    None
+                let mut schemes = ColorSchemeFlags::empty();
+                for name in content.split_ascii_whitespace() {
+                    if name.eq_ignore_ascii_case("dark") {
+                        schemes.insert(ColorSchemeFlags::DARK);
+                    } else if name.eq_ignore_ascii_case("light") {
+                        schemes.insert(ColorSchemeFlags::LIGHT);
+                    }
                 }
-            });
+                (!schemes.is_empty()).then_some(schemes)
+            })
+            // Step 3. Return null.
+            .unwrap_or(ColorSchemeFlags::empty());
 
-        doc.set_theme(new_theme);
+        doc.set_supported_color_schemes(cx.no_gc(), schemes);
+        // TODO: Allow for more different themes than the ones that embedders can set
+        doc.set_theme(if schemes == ColorSchemeFlags::DARK {
+            Some(Theme::Dark)
+        } else if schemes == ColorSchemeFlags::LIGHT {
+            Some(Theme::Light)
+        } else {
+            None
+        });
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-content-security-policy>

@@ -54,7 +54,8 @@ everything shares `types` (`storage` uses no other Wooble crate).
 ### `wooble-engine/src`
 
 - `servo_backend.rs`: structs and state. In `servo_backend/`: `backend` (trait impl), `lifecycle`
-  (start Servo, spawn/destroy views), `delegate` (Servo callbacks), `user_content`, `convert`.
+  (start Servo, spawn/destroy views), `delegate` (Servo callbacks), `request_gate` (request rules on
+  network threads), `user_content`, `convert`.
 - `private_ipc.rs`: private tabs run in a `--private-engine` child process. In `private_ipc/`:
   `proxy` (parent), `worker` (child), `wire` (protocol), `win_shm` (frames).
 - `*.js`: scripts injected into pages.

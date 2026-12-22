@@ -29,7 +29,7 @@ impl BrowserCore {
         if let Some(id) = candidate {
             self.set_split_tab(Some(id));
         } else {
-            self.push_toast("Open a second tab to use Split View");
+            self.push_toast("Для Split View нужна вторая вкладка");
         }
     }
 
@@ -49,7 +49,8 @@ impl BrowserCore {
         let is_private = self.is_tab_private(id);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
             if tab.state.is_hibernated() || self.engine.view_info(id).is_none() {
-                wake_tab_view(self.engine.as_mut(), tab, is_private, w, h);
+                let rules = self.tab_open_rules.as_ref();
+                wake_tab_view(self.engine.as_mut(), tab, is_private, rules, w, h);
                 tab.state = TabState::Background;
                 tab.estimated_ram_mb = ACTIVE_TAB_RAM_MB;
                 tab.last_active = Instant::now();
@@ -136,7 +137,7 @@ impl BrowserCore {
         self.workspaces.push(Workspace::private(next_id));
         self.active_workspace = next_id;
         self.open_tab_in_workspace(next_id, "wooble://start", true, script);
-        self.push_toast("Private workspace opened (isolated, no history saved)");
+        self.push_toast("Открыто приватное пространство, история не сохраняется");
         next_id
     }
 
@@ -166,6 +167,7 @@ impl BrowserCore {
         }
         self.tabs.retain(|t| t.workspace_id != ws_id);
         self.engine.reset_private_session();
+        self.downloads.forget_private();
         self.workspaces.retain(|w| w.id != ws_id);
 
         if let Some(normal_ws) = self.workspaces.iter().find(|w| !w.private).map(|w| w.id) {
@@ -173,7 +175,7 @@ impl BrowserCore {
                 self.switch_workspace(normal_ws);
             }
         }
-        self.push_toast("Private workspace closed — isolated session erased");
+        self.push_toast("Приватное пространство закрыто, его данные стёрты");
         true
     }
 

@@ -465,7 +465,9 @@ pub fn execute_with_fuel(chunk: &Chunk, ctx: &EvalContext<'_>, max_fuel: usize) 
                 let Some(host) = target.as_str() else {
                     fault!("expected string for is_tracker()");
                 };
-                push_val!(Value::Bool(trackers::is_tracker(host)));
+                // A page the user opens is not a tracker, even at ads.google.com or analytics.google.com.
+                let page = matches!(ctx, EvalContext::Request(req) if req.resource_type == "document");
+                push_val!(Value::Bool(!page && trackers::is_tracker(host)));
             }
             OpCode::Jump => {
                 let Some(target) = read_u16(code, &mut ip) else {

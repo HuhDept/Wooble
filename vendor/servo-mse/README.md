@@ -6,8 +6,16 @@ The GStreamer patch targets gst-plugins-bad 1.28.10. It releases the MSE source 
 
 The Servo patch also reports buffered ranges from the active tracks and keeps an already-playing media element playing when its metadata is refreshed. MediaSource streams accept seeks and playback rate changes. When a media element drops its player, the attached MediaSource is detached and its buffers are released at once: the backend callbacks keep the DOM objects alive, so every watched video used to stay in memory. PlayBin's network buffering is disabled for MSE sources because the page supplies the media segments.
 
+The media backend starts when a page first needs it (`ServoMedia::get`), not together with Servo; `ServoMedia::started` serves callers that have nothing to do without it. `build.rs` delay-loads the GStreamer and GLib libraries for the same reason.
+
 A media element creates its player only when it needs one, because every player costs about 100 MB and 36 threads. `preload="none"` waits for `play()` or a seek. A video in the page waits until it is within 600 pixels of the viewport, unless it is playing, has audible autoplay, uses a blob URL or has no box. The viewport check reuses the observer that Servo has for lazy iframes, whose margin now also applies to the viewport. While an element has a player it reports 32 MB to the garbage collector, which otherwise leaves removed videos in memory for minutes. `vendor/tmp-servo-paint` releases WebRender caches when its web view is hidden.
 
+`WebView::set_user_agent` is a thin call into the patched `servo-net`.
+
+Two seconds after a web view is closed, its scripts that are still running are interrupted (`stop_scripts_of_closed` in `components/script/lib.rs`). The original leaves the thread of a page like `while (true) alert()` spinning until the browser exits. The list of script contexts is process-wide, like the one below.
+
 Three further changes are not related to media. `WebViewBuilder::scripting_enabled` and `WebView::set_scripting_enabled` turn page scripts off, inline ones included; the flag is kept in a process-wide table in `components/script/lib.rs`, so it works only while Servo runs in a single process. `servo::reg_suffix` is re-exported so that Wooble can compare registrable domains. `throw_dom_exception` no longer panics when a script was terminated in the middle of a DOM call, and neither does `Error::to_jsval`.
+
+Pages get light default colors unless they ask for dark ones. Stylo picks system colors such as `CanvasText` by the preferred theme when no `color-scheme` is set, which gave unstyled text on a white background a light color in the dark theme. `<html>` now has a presentational hint with the schemes of `<meta name="color-scheme">`, or light without it; an explicit `color-scheme: normal` in the page still follows the theme.
 
 Build and package from a Visual Studio developer shell with `scripts/package.ps1`. Refer to `docs/WINDOWS.md` for SDK requirements and the playback check.

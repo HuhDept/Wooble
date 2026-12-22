@@ -83,14 +83,19 @@ where
 fn path_to_file_url(path: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = canonical.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let stripped = match raw.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string(),
+    };
     let normalized = stripped.replace('\\', "/");
     let encoded = normalized
         .replace('%', "%25")
         .replace(' ', "%20")
         .replace('#', "%23")
         .replace('?', "%3F");
-    if encoded.starts_with('/') {
+    if encoded.starts_with("//") {
+        Some(format!("file:{encoded}"))
+    } else if encoded.starts_with('/') {
         Some(format!("file://{encoded}"))
     } else {
         Some(format!("file:///{encoded}"))

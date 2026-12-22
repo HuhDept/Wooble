@@ -90,6 +90,7 @@ use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
 use style::stylesheets::{Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
+use style::values::specified::color::ColorSchemeFlags;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
@@ -808,6 +809,11 @@ pub(crate) struct Document {
     #[no_trace]
     theme: Cell<Option<Theme>>,
 
+    /// The color schemes named by a meta element, empty without one.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in stylo"]
+    supported_color_schemes: Cell<ColorSchemeFlags>,
+
     /// A theme override provided by devtools.
     #[no_trace]
     theme_override: Cell<Option<Theme>>,
@@ -1170,7 +1176,7 @@ impl Document {
 
         // Set the document's activity level, reflow if necessary, and suspend or resume timers.
         self.activity.set(activity);
-        let media = ServoMedia::get();
+        let media = ServoMedia::started();
         let pipeline_id = self.window().pipeline_id();
         let client_context_id =
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
@@ -1179,7 +1185,9 @@ impl Document {
             if !self.window_detached() {
                 self.window().suspend(cx);
             }
-            media.suspend(&client_context_id);
+            if let Some(media) = media {
+                media.suspend(&client_context_id);
+            }
             return;
         }
 
@@ -1191,7 +1199,9 @@ impl Document {
         self.notify_embedder_favicon();
         self.dirty_all_nodes(cx.no_gc());
         self.window().resume(cx);
-        media.resume(&client_context_id);
+        if let Some(media) = media {
+            media.resume(&client_context_id);
+        }
 
         if self.ready_state.get() != DocumentReadyState::Complete {
             return;
@@ -4232,6 +4242,11 @@ impl<'dom> LayoutDom<'dom, Document> {
     }
 
     #[inline]
+    pub(crate) fn supported_color_schemes_for_layout(&self) -> ColorSchemeFlags {
+        self.unsafe_get().supported_color_schemes.get()
+    }
+
+    #[inline]
     pub(crate) fn encoding_for_layout(&self) -> &'static Encoding {
         self.unsafe_get().encoding.get()
     }
@@ -4543,6 +4558,7 @@ impl Document {
             image_cache,
             history: Default::default(),
             theme: Default::default(),
+            supported_color_schemes: Cell::new(ColorSchemeFlags::empty()),
             theme_override: Default::default(),
             default_language: Default::default(),
             window_detached: Default::default(),
@@ -5750,6 +5766,16 @@ impl Document {
     pub(crate) fn set_theme(&self, new_theme: Option<Theme>) {
         self.theme.set(new_theme);
         self.window.refresh_theme();
+    }
+
+    pub(crate) fn set_supported_color_schemes(&self, no_gc: &NoGC, schemes: ColorSchemeFlags) {
+        if self.supported_color_schemes.replace(schemes) == schemes {
+            return;
+        }
+        if let Some(root) = self.GetDocumentElement() {
+            root.dirty_presentational_hints();
+            root.restyle(no_gc, NodeDamage::Style);
+        }
     }
 
     pub(crate) fn theme_override(&self) -> Option<Theme> {

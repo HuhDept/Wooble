@@ -159,6 +159,10 @@ fn fetch_to_file(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), Stri
         const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
         loop {
             let n = reader.read(&mut buf)?;
+            // A hotel or office network may answer with its sign-in page instead of the list.
+            if total == 0 && (n == 0 || buf[..n].trim_ascii_start().starts_with(b"<")) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "the answer is not a filter list"));
+            }
             if n == 0 {
                 break;
             }

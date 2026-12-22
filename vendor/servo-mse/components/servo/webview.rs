@@ -153,7 +153,9 @@ impl Drop for WebViewInner {
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
+        script::stop_scripts_of_closed(self.id);
         script::set_scripting_enabled(self.id, true);
+        net::set_user_agent(self.id, None);
         self.servo.paint_mut().remove_webview(self.id);
     }
 }
@@ -670,6 +672,12 @@ impl WebView {
     /// started yet; reload the page to apply it fully.
     pub fn set_scripting_enabled(&self, enabled: bool) {
         script::set_scripting_enabled(self.id(), enabled);
+    }
+
+    /// Replace the `User-Agent` header of every request this [`WebView`] sends from now on;
+    /// `None` returns to the default one.
+    pub fn set_user_agent(&self, user_agent: Option<&str>) {
+        net::set_user_agent(self.id(), user_agent);
     }
 
     /// Set the page zoom of the [`WebView`]. This sets the final page zoom value of the

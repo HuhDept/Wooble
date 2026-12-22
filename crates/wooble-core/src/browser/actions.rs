@@ -14,17 +14,19 @@ impl BrowserCore {
                 if count > 0 {
                     let saved = count as f32 * (ACTIVE_TAB_RAM_MB - HIBERNATED_TAB_RAM_MB);
                     self.push_toast(format!(
-                        "Hibernated {count} tab(s) — freed ~{saved:.0} MB"
+                        "Усыплено вкладок: {count}, освобождено около {saved:.0} МБ"
                     ));
                 } else {
-                    self.push_toast("No background tabs eligible to hibernate");
+                    self.push_toast("Нет фоновых вкладок, которые можно усыпить");
                 }
             }
             Action::HibernateCurrent => {
                 if self.hibernate_current() {
-                    self.push_toast("Hibernated tab");
+                    self.push_toast("Вкладка усыплена");
+                } else if self.active_tab().is_some_and(|tab| tab.form_dirty) {
+                    self.push_toast(super::memory::UNSAVED_TEXT);
                 } else {
-                    self.push_toast("Cannot hibernate the only active tab");
+                    self.push_toast("Нельзя усыпить единственную вкладку");
                 }
             }
             Action::ToggleSplitView => {
@@ -41,7 +43,7 @@ impl BrowserCore {
             }
             Action::ReopenClosedTab => {
                 if self.reopen_closed_tab(script).is_none() {
-                    self.push_toast("No recently closed tabs to reopen");
+                    self.push_toast("Нет недавно закрытых вкладок");
                 }
             }
             Action::NextTab => self.cycle_tab(1),
@@ -71,9 +73,9 @@ impl BrowserCore {
             Action::ToggleZenMode => {
                 self.zen_mode = !self.zen_mode;
                 self.push_toast(if self.zen_mode {
-                    "Zen Mode enabled (Ctrl+Shift+Z to exit)"
+                    "Дзен-режим включён, выход: Ctrl+Shift+Z"
                 } else {
-                    "Zen Mode disabled"
+                    "Дзен-режим выключен"
                 });
             }
             Action::ToggleConfigEditor => {

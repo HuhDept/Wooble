@@ -2,6 +2,7 @@
 
 pub mod downloads_ui;
 mod find_bar;
+pub mod icons;
 mod inspector;
 mod internal_pages;
 pub mod keybinds;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use wooble_core::BrowserCore;
 use wooble_engine::WebEngineBackend;
-use wooble_types::{LangDiagnostic, ScriptEngine, TabLayout, ThemeConfig};
+use wooble_types::{LangDiagnostic, ScriptEngine, ThemeConfig};
 
 use crate::theme::{UiPalette, apply_egui_theme};
 use crate::viewport::CachedPageTexture;
@@ -121,22 +122,6 @@ pub struct WoobleApp {
 }
 
 impl WoobleApp {
-    pub fn new(
-        engine: Box<dyn WebEngineBackend>,
-        script: Box<dyn ScriptEngine>,
-        config_path: PathBuf,
-    ) -> Self {
-        Self::new_with_profile(
-            engine,
-            script,
-            config_path,
-            BrowserProfile::Default,
-            None,
-            Vec::new(),
-            None,
-        )
-    }
-
     fn new_with_profile(
         engine: Box<dyn WebEngineBackend>,
         mut script: Box<dyn ScriptEngine>,
@@ -147,13 +132,17 @@ impl WoobleApp {
         incoming_urls: Option<Receiver<String>>,
     ) -> Self {
         let mut core = BrowserCore::new(engine);
+        if let BrowserProfile::Portable(path) = &profile
+            && let Some(parent) = path.parent()
+        {
+            core.filters.set_dir(parent.join("filters"));
+        }
+        // Rules and block lists come first: restoring a session loads its active page right away.
+        core.load_installed_filters(script.as_mut());
+        core.sync_request_filter(script.as_ref());
+        core.sync_script_context(script.as_ref(), Some(&config_path));
         let restored = match profile {
-            BrowserProfile::Portable(path) => {
-                if let Some(parent) = path.parent() {
-                    core.filters.set_dir(parent.join("filters"));
-                }
-                core.open_profile_at(&path)
-            }
+            BrowserProfile::Portable(path) => core.open_profile_at(&path),
             BrowserProfile::Default => core.open_profile(),
             BrowserProfile::Private => {
                 core.workspaces.truncate(1);
@@ -163,11 +152,6 @@ impl WoobleApp {
                 false
             }
         };
-        // Load previously downloaded EasyList/EasyPrivacy lists before creating initial views.
-        core.load_installed_filters(script.as_mut());
-        core.sync_request_filter(script.as_ref());
-        core.sync_script_context(script.as_ref(), Some(&config_path));
-
         if !initial_urls.is_empty() {
             for url in initial_urls {
                 core.open_tab(&url, script.as_ref());
@@ -306,11 +290,11 @@ impl WoobleApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("wooble.wbl");
-                        self.core.push_toast(format!("Hot-reloaded {name}"));
+                        self.core.push_toast(format!("Настройки {name} перезагружены"));
                     }
                     Err(errs) => {
                         self.diagnostics = errs;
-                        self.core.push_toast("External .wbl edit had syntax errors");
+                        self.core.push_toast("В изменённом файле .wbl есть ошибки");
                     }
                 }
             }
@@ -415,8 +399,13 @@ impl eframe::App for WoobleApp {
                 .tab(dialog.tab_id)
                 .map(|tab| tab.host())
                 .unwrap_or_default();
-            if let Some(response) = self.web_dialog.render(&ctx, dialog, &host, &palette) {
-                self.core.engine.respond_to_page_dialog(dialog.id, response);
+            if let Some(answer) = self.web_dialog.render(&ctx, dialog, &host, &palette) {
+                match answer {
+                    Some(response) => self.core.engine.respond_to_page_dialog(dialog.id, response),
+                    None => {
+                        self.core.close_tab(dialog.tab_id);
+                    }
+                }
             }
         } else {
             self.web_dialog.clear();
@@ -443,16 +432,13 @@ impl eframe::App for WoobleApp {
         }
 
         // 4. Layout order:
-        //    - Horizontal tab strip (when `tabs: horizontal`) sits at the very top
+        //    - Tabs: a strip at the very top or a full-height sidebar
         //    - Top navigation bar
-        //    - Vertical tab sidebar (when `tabs: vertical(...)`)
         //    - Right live `.wbl` editor drawer
         //    - Central viewport (always added last)
-        let is_horizontal_tabs = matches!(self.script.theme().tabs, TabLayout::Horizontal);
         if !is_page_fullscreen {
-            if is_horizontal_tabs {
-                tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
-            }
+            // The sidebar takes the full window height, so it comes before the top bar too.
+            tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
 
             topbar::render_topbar(
                 ui,
@@ -464,10 +450,6 @@ impl eframe::App for WoobleApp {
                 &mut self.url_synced_id,
                 &mut self.url_synced_value,
             );
-
-            if !is_horizontal_tabs {
-                tabs::render_tabs(ui, &mut self.core, self.script.as_ref(), &stats, &palette);
-            }
 
             overlays::render_config_drawer(
                 ui,
@@ -568,40 +550,6 @@ impl eframe::App for WoobleApp {
 }
 
 /// Launch the native Wooble browser window with the supplied engine, `.wbl` script engine, and config path.
-pub fn run_wooble(
-    engine: Box<dyn WebEngineBackend>,
-    script: Box<dyn ScriptEngine>,
-    config_path: PathBuf,
-) -> eframe::Result {
-    run_wooble_with_profile(engine, script, config_path, BrowserProfile::Default)
-}
-
-pub fn run_wooble_with_profile(
-    engine: Box<dyn WebEngineBackend>,
-    script: Box<dyn ScriptEngine>,
-    config_path: PathBuf,
-    profile: BrowserProfile,
-) -> eframe::Result {
-    run_wooble_with_options(engine, script, config_path, profile, None)
-}
-
-pub fn run_wooble_with_options(
-    engine: Box<dyn WebEngineBackend>,
-    script: Box<dyn ScriptEngine>,
-    config_path: PathBuf,
-    profile: BrowserProfile,
-    benchmark_start: Option<Instant>,
-) -> eframe::Result {
-    run_wooble_with_ipc(
-        engine,
-        script,
-        config_path,
-        profile,
-        benchmark_start,
-        LaunchIpc::default(),
-    )
-}
-
 pub fn run_wooble_with_ipc(
     mut engine: Box<dyn WebEngineBackend>,
     script: Box<dyn ScriptEngine>,
@@ -654,6 +602,7 @@ pub fn run_wooble_with_ipc(
                     }
                 });
             cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            theme::install_fonts(&cc.egui_ctx);
             apply_egui_theme(&cc.egui_ctx, script.theme());
             let mut app = WoobleApp::new_with_profile(
                 engine,

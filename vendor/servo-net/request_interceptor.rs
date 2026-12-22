@@ -39,6 +39,12 @@ impl RequestInterceptor {
             is_for_main_frame,
             is_redirect: request.redirect_count > 0,
         };
+        if request
+            .target_webview_id
+            .is_some_and(|id| crate::passes_request_gate(id, &web_resource_request))
+        {
+            return;
+        }
 
         self.embedder_proxy
             .send(NetToEmbedderMsg::WebResourceRequested(

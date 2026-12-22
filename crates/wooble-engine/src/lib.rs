@@ -252,6 +252,8 @@ pub struct EngineMemoryReport {
     pub dom_layout_bytes: u64,
     pub resident_bytes: u64,
     pub top_entries: Vec<(String, u64)>,
+    /// JS, DOM and layout bytes per set of pages: one script thread may serve several URLs.
+    pub page_bytes: Vec<(Vec<String>, u64)>,
 }
 
 /// Asynchronous notifications emitted by the web engine back to `BrowserCore`.
@@ -264,6 +266,8 @@ pub enum EngineEvent {
     UrlChanged {
         tab_id: u64,
         url: String,
+        /// The page swapped the current history entry (`replaceState`, `location.replace`).
+        replaced: bool,
     },
     TitleChanged {
         tab_id: u64,
@@ -294,6 +298,8 @@ pub enum EngineEvent {
         resource_type: String,
         is_third_party: bool,
         decision: RuleDecision,
+        /// Seen in the private browsing process.
+        private: bool,
     },
     DownloadRequested {
         tab_id: u64,
@@ -316,6 +322,11 @@ pub enum EngineEvent {
     FormDirtyChanged {
         tab_id: u64,
         dirty: bool,
+    },
+    /// The page tried to open a window or start another download without a click.
+    AutoActionBlocked {
+        tab_id: u64,
+        download: bool,
     },
     Crashed {
         tab_id: u64,
@@ -355,6 +366,8 @@ pub trait WebEngineBackend {
     fn probe_page(&mut self, _id: u64) {}
     fn destroy_view(&mut self, tab_id: u64);
     fn navigate(&mut self, tab_id: u64, url: &str);
+    /// The next load of `url` is a page even though its name looks like a file.
+    fn open_as_page(&mut self, _tab_id: u64, _url: &str) {}
     fn reload(&mut self, tab_id: u64) {
         let _ = tab_id;
     }

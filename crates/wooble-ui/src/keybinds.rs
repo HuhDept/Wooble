@@ -154,7 +154,21 @@ pub fn consume_chord(ctx: &Context, chord: &str) -> bool {
         return false;
     }
 
-    ctx.input_mut(|input| input.consume_key(modifiers, key))
+    // Some layouts need Shift for a symbol, so there it may be extra. For the rest `Ctrl+T` must not
+    // take the press of `Ctrl+Shift+T`.
+    let is_symbol = key.symbol_or_name().chars().all(|c| !c.is_alphanumeric())
+        || matches!(key, Key::Plus | Key::Equals | Key::Minus | Key::Slash | Key::Comma | Key::Period);
+    ctx.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            let matches = matches!(event, Event::Key { key: event_key, modifiers: held, pressed: true, .. }
+                if *event_key == key
+                    && (held.matches_exact(modifiers) || is_symbol && held.matches_logically(modifiers)));
+            pressed |= matches;
+            !matches
+        });
+        pressed
+    })
 }
 
 fn parse_key(token: &str) -> Option<Key> {
@@ -254,6 +268,22 @@ mod tests {
             |ui| run(ui),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_chord_ignores_presses_with_extra_modifiers() {
+        let ctx = Context::default();
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        for (key, held, chord, expected) in [
+            (Key::T, shift, "Ctrl+T", false),
+            (Key::T, shift, "Ctrl+Shift+T", true),
+            (Key::T, Modifiers::COMMAND, "Ctrl+T", true),
+            (Key::Plus, shift, "Ctrl+Plus", true),
+        ] {
+            let mut fired = false;
+            press(&ctx, key, held, |ui| fired |= consume_chord(ui.ctx(), chord));
+            assert_eq!(fired, expected, "{chord}");
+        }
     }
 
     #[test]

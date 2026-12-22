@@ -444,7 +444,7 @@ impl From<WireDownloadHeaders> for DownloadHeaders {
 #[derive(Serialize, Deserialize)]
 pub(super) enum WireEvent {
     NewViewRequested { opener_id: u64, background: bool },
-    UrlChanged { tab_id: u64, url: String },
+    UrlChanged { tab_id: u64, url: String, replaced: bool },
     TitleChanged { tab_id: u64, title: String },
     LoadStatusChanged { tab_id: u64, loading: bool },
     PageLoaded { tab_id: u64, url: String },
@@ -468,6 +468,7 @@ pub(super) enum WireEvent {
     FullscreenChanged { tab_id: u64, fullscreen: bool },
     StatusTextChanged { tab_id: u64, text: Option<String> },
     FormDirtyChanged { tab_id: u64, dirty: bool },
+    AutoActionBlocked { tab_id: u64, download: bool },
     Crashed { tab_id: u64, reason: String },
 }
 
@@ -481,7 +482,9 @@ impl From<EngineEvent> for WireEvent {
                 opener_id,
                 background,
             },
-            EngineEvent::UrlChanged { tab_id, url } => Self::UrlChanged { tab_id, url },
+            EngineEvent::UrlChanged { tab_id, url, replaced } => {
+                Self::UrlChanged { tab_id, url, replaced }
+            }
             EngineEvent::TitleChanged { tab_id, title } => Self::TitleChanged { tab_id, title },
             EngineEvent::LoadStatusChanged { tab_id, loading } => {
                 Self::LoadStatusChanged { tab_id, loading }
@@ -502,6 +505,7 @@ impl From<EngineEvent> for WireEvent {
                 resource_type,
                 is_third_party,
                 decision,
+                private: _,
             } => Self::NetworkObserved {
                 url,
                 host,
@@ -532,6 +536,9 @@ impl From<EngineEvent> for WireEvent {
             EngineEvent::FormDirtyChanged { tab_id, dirty } => {
                 Self::FormDirtyChanged { tab_id, dirty }
             }
+            EngineEvent::AutoActionBlocked { tab_id, download } => {
+                Self::AutoActionBlocked { tab_id, download }
+            }
             EngineEvent::Crashed { tab_id, reason } => Self::Crashed { tab_id, reason },
         }
     }
@@ -547,7 +554,9 @@ impl From<WireEvent> for EngineEvent {
                 opener_id,
                 background,
             },
-            WireEvent::UrlChanged { tab_id, url } => Self::UrlChanged { tab_id, url },
+            WireEvent::UrlChanged { tab_id, url, replaced } => {
+                Self::UrlChanged { tab_id, url, replaced }
+            }
             WireEvent::TitleChanged { tab_id, title } => Self::TitleChanged { tab_id, title },
             WireEvent::LoadStatusChanged { tab_id, loading } => {
                 Self::LoadStatusChanged { tab_id, loading }
@@ -574,6 +583,7 @@ impl From<WireEvent> for EngineEvent {
                 resource_type,
                 is_third_party,
                 decision: decision.into(),
+                private: true,
             },
             WireEvent::DownloadRequested {
                 tab_id,
@@ -597,6 +607,9 @@ impl From<WireEvent> for EngineEvent {
             }
             WireEvent::FormDirtyChanged { tab_id, dirty } => {
                 Self::FormDirtyChanged { tab_id, dirty }
+            }
+            WireEvent::AutoActionBlocked { tab_id, download } => {
+                Self::AutoActionBlocked { tab_id, download }
             }
             WireEvent::Crashed { tab_id, reason } => Self::Crashed { tab_id, reason },
         }
@@ -717,6 +730,10 @@ pub(super) enum WorkerCommand {
         renderer: WireRendererMode,
         early_content: Vec<WireInjection>,
     },
+    OpenAsPage {
+        tab_id: u64,
+        url: String,
+    },
     GoBack {
         tab_id: u64,
     },
@@ -817,14 +834,15 @@ pub(super) enum WorkerMessage {
         width: u32,
         height: u32,
         generation: u64,
-        slot: u8,
         name: String,
         mapping_bytes: usize,
         data_len: usize,
         seq: u64,
     },
     #[cfg(windows)]
-    ReleaseShm,
+    ReleaseShm {
+        keep: Vec<u64>,
+    },
 }
 
 pub(super) enum IncomingPacket {

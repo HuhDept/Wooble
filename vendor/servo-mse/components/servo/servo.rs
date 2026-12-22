@@ -1197,10 +1197,10 @@ impl Servo {
     }
 
     /// Signal memory pressure across Servo: triggers SpiderMonkey GC on script threads
-    /// and workers, purges inactive image caches, and clears the in-memory HTTP cache.
+    /// and workers, purges inactive image caches, and moves the in-memory HTTP cache to disk.
     pub fn trigger_memory_pressure(&self) {
         script::request_memory_pressure_gc();
-        self.network_manager().clear_cache();
+        self.network_manager().release_http_cache_memory();
     }
 
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {

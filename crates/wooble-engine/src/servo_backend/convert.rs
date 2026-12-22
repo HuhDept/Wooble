@@ -28,6 +28,7 @@ pub(super) fn downscale_frame_preview(frame: &FrameBuffer) -> Option<(u32, u32, 
 pub(super) fn summarize_memory_report(result: &MemoryReportResult) -> EngineMemoryReport {
     let mut summary = EngineMemoryReport::default();
     let mut entries: Vec<(String, u64)> = Vec::new();
+    let mut pages = std::collections::BTreeMap::<&str, u64>::new();
 
     for proc_report in &result.results {
         for rep in &proc_report.reports {
@@ -41,6 +42,14 @@ pub(super) fn summarize_memory_report(result: &MemoryReportResult) -> EngineMemo
                 continue;
             }
             summary.total_explicit_bytes = summary.total_explicit_bytes.saturating_add(bytes);
+            if let Some(urls) = rep
+                .path
+                .first()
+                .and_then(|root| root.strip_prefix("url("))
+                .and_then(|root| root.strip_suffix(')'))
+            {
+                *pages.entry(urls).or_default() += bytes;
+            }
             if lower.contains("js") || lower.contains("spidermonkey") || lower.contains("compartment")
             {
                 summary.js_bytes = summary.js_bytes.saturating_add(bytes);
@@ -48,7 +57,7 @@ pub(super) fn summarize_memory_report(result: &MemoryReportResult) -> EngineMemo
                 summary.webrender_bytes = summary.webrender_bytes.saturating_add(bytes);
             } else if lower.contains("image-cache") || lower.contains("images") {
                 summary.image_cache_bytes = summary.image_cache_bytes.saturating_add(bytes);
-            } else if lower.contains("http-cache") || lower.contains("network") {
+            } else if lower.contains("http-cache") || lower.contains("memory-cache") || lower.contains("network") {
                 summary.http_cache_bytes = summary.http_cache_bytes.saturating_add(bytes);
             } else if lower.contains("layout") || lower.contains("dom") || lower.contains("url(") {
                 summary.dom_layout_bytes = summary.dom_layout_bytes.saturating_add(bytes);
@@ -62,6 +71,10 @@ pub(super) fn summarize_memory_report(result: &MemoryReportResult) -> EngineMemo
     entries.sort_by(|a, b| b.1.cmp(&a.1));
     entries.truncate(12);
     summary.top_entries = entries;
+    summary.page_bytes = pages
+        .into_iter()
+        .map(|(urls, bytes)| (urls.split(", ").map(str::to_owned).collect(), bytes))
+        .collect();
     summary
 }
 

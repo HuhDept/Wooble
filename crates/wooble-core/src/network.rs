@@ -57,7 +57,8 @@ impl NetworkShield {
     }
 
     /// Record a request decision into counters and the bounded recent ring buffer.
-    pub fn record(&mut self, req: &RequestInfo, decision: &RuleDecision) {
+    /// Private requests are only counted: their addresses must not outlive the private tabs.
+    pub fn record(&mut self, req: &RequestInfo, decision: &RuleDecision, private: bool) {
         let outcome = match decision {
             RuleDecision::Allow => {
                 self.allowed_count += 1;
@@ -72,6 +73,9 @@ impl NetworkShield {
                 NetworkOutcome::Redirected(target.clone())
             }
         };
+        if private {
+            return;
+        }
 
         self.recent.push_front(NetworkEvent {
             host: req.host.clone(),
