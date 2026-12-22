@@ -783,15 +783,18 @@ fn search_history(db: &Connection, query: &str) -> rusqlite::Result<Vec<HistoryE
             })?
             .collect();
     }
-    let terms = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .take(8)
-        .map(|term| format!("\"{term}\"*"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let terms = fts_terms(query);
     if terms.is_empty() {
-        return Ok(Vec::new());
+        let page = |url, title, bookmarked| HistoryEntry { url, title, bookmarked };
+        let bookmarks = list_bookmark_records(db, query)?.into_iter().map(|b| page(b.url, b.title, true));
+        let history = list_history_records(db, query, 12)?.into_iter().map(|h| page(h.url, h.title, false));
+        let mut found: Vec<HistoryEntry> = Vec::new();
+        for entry in bookmarks.chain(history) {
+            if found.len() < 12 && !found.iter().any(|known| known.url == entry.url) {
+                found.push(entry);
+            }
+        }
+        return Ok(found);
     }
     db.prepare_cached(
         "WITH matching_bookmarks AS (
@@ -998,6 +1001,8 @@ mod tests {
         }
         let found = storage.search_history("rust".into()).recv().unwrap();
         assert_eq!(found[0].url, "https://popular.test/");
+        assert!(storage.search_history("---".into()).recv().unwrap().is_empty());
+        assert_eq!(storage.search_history("://".into()).recv().unwrap().len(), 12);
 
         storage.clear_history();
         assert!(storage.search_history("rust".into()).recv().unwrap().is_empty());

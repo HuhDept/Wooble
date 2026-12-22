@@ -160,7 +160,9 @@ impl WoobleApp {
             core.open_tab("wooble://start", script.as_ref());
         }
 
-        let editor_buf = script.source().to_string();
+        // The file did not compile, so the defaults are in use. The first reload poll reports the errors,
+        // and the editor shows the file instead of defaults that would overwrite it.
+        let rejected = std::fs::read_to_string(&config_path).ok().filter(|text| text != script.source());
         let initial_url = core
             .active_tab()
             .map(|t| t.url.clone())
@@ -168,7 +170,9 @@ impl WoobleApp {
         let initial_id = core.active_tab_id;
         let last_file_mtime = std::fs::metadata(&config_path)
             .and_then(|m| m.modified())
-            .ok();
+            .ok()
+            .filter(|_| rejected.is_none());
+        let editor_buf = rejected.unwrap_or_else(|| script.source().to_string());
 
         Self {
             core,
@@ -622,6 +626,22 @@ pub fn run_wooble_with_ipc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_config_is_reported_and_kept_in_the_editor() {
+        let config = std::env::temp_dir().join(format!("wooble-broken-{}.wbl", std::process::id()));
+        std::fs::write(&config, "theme {{{").unwrap();
+        let script = wooble_lang::WoobleRuntime::default_runtime();
+        let mut app = WoobleApp::new_with_profile(
+            Box::new(wooble_engine::StubEngine::new()), Box::new(script), config.clone(),
+            BrowserProfile::Private, None, Vec::new(), None,
+        );
+        app.last_mtime_poll -= HOT_RELOAD_POLL_INTERVAL;
+        app.poll_external_hot_reload();
+        let _ = std::fs::remove_file(config);
+        assert_eq!(app.editor_buf, "theme {{{");
+        assert!(!app.diagnostics.is_empty());
+    }
 
     #[test]
     fn engine_repaints_are_spaced_except_after_input() {

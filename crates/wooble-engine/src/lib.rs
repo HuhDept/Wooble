@@ -452,6 +452,11 @@ pub trait WebEngineBackend {
         None
     }
     fn clear_http_cache(&mut self) {}
+    /// Erase cookies and everything else sites have stored in the profile. What Servo cannot erase
+    /// while it runs goes before its next start.
+    fn clear_site_data(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
     /// Trigger aggressive engine memory reclamation: SpiderMonkey GC across script threads/workers,
     /// inactive image cache purge, hidden tab bfcache clear, and HTTP cache eviction.
     fn trigger_memory_pressure(&mut self) {

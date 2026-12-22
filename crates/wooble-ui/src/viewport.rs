@@ -1269,6 +1269,12 @@ fn render_start_page(
                 {
                     library_actions.push(LibraryAction::RegisterDefaultBrowser);
                 }
+                let version = concat!("Wooble ", env!("CARGO_PKG_VERSION"));
+                fit(ui, version);
+                if ui.add(link(version)).on_hover_text("Открыть страницу выпусков").clicked() {
+                    let url = "https://github.com/HuhDept/Wooble/releases".into();
+                    actions.push(ViewportAction::Navigate { tab_id: tab.id, url });
+                }
             });
         });
     });

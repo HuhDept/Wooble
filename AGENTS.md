@@ -1,7 +1,7 @@
 # Wooble: guide for AI agents
 
 Native Windows browser in Rust on a patched Servo, UI in egui, customised by its own language (`.wbl`).
-Repository: `HuhDept/Wooble` (private).
+Repository: `HuhDept/Wooble`.
 
 ## Build and test
 
@@ -21,10 +21,12 @@ cargo test --workspace --lib --bins --no-fail-fast
   (Servo options are process-wide and tests share a process). Run that test alone to check it.
 - `tests::servo_opens_auxiliary_views_in_the_openers_workspace` starts the private worker, so it needs a current
   `target/debug/wooble.exe`: run `cargo build` first.
+- `.cargo/config.toml` enlarges the stack of Servo's style threads: without it debug builds overflow on github.com.
 - Doc-tests cannot run here (`rustdoc` is missing from the toolchain), hence `--lib --bins`.
 - Warnings from `vendor/` are expected.
 - `build.rs` needs `rc.exe` for release builds (Visual Studio Developer prompt).
-- Packaging: `scripts/package.ps1` (see `docs/WINDOWS.md`).
+- Packaging: `scripts/package.ps1` (see `docs/WINDOWS.md`). It swaps the GPL FFmpeg of the SDK for an LGPL build and
+  fails when a GPL library is left.
 
 ## Where things are
 

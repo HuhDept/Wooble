@@ -1,4 +1,6 @@
 //! Wooble Browser — lightweight native Rust shell + Servo engine bridge + Wooble Lang DSL.
+// Without this Windows opens a console next to the browser window.
+#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
 
@@ -55,11 +57,40 @@ fn load_runtime(config_path: &std::path::Path) -> WoobleRuntime {
     }
 }
 
+/// Let the commands that print a report do so in the terminal they were started from.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// The release build has no console, so keep the last panic in a file. It stays on this computer.
+fn log_panics(path: PathBuf) {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let version = env!("CARGO_PKG_VERSION");
+        let trace = std::backtrace::Backtrace::force_capture();
+        let _ = std::fs::write(&path, format!("Wooble {version}\n{info}\n{trace}\n"));
+        print(info);
+    }));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::Instant;
     use wooble_ui::BrowserProfile;
 
     let process_start = Instant::now();
+
+    #[cfg(windows)]
+    if std::env::args_os().any(|argument| {
+        argument == "--register-default-browser" || argument.to_string_lossy().starts_with("--verify-")
+    }) {
+        attach_parent_console();
+    }
 
     if std::env::args_os().any(|argument| argument == "--register-default-browser") {
         wooble_core::default_browser::register_current_exe()
@@ -132,6 +163,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let benchmark_window = std::env::args_os().any(|argument| argument == "--benchmark-window");
     let private = benchmark_window || std::env::args_os().any(|argument| argument == "--private");
     let portable = !benchmark_window && std::env::args_os().any(|argument| argument == "--portable");
+    if !private {
+        let log = if portable {
+            std::env::current_exe()?.with_file_name("WoobleProfile").join("crash.log")
+        } else {
+            wooble_core::default_servo_profile_dir().with_file_name("crash.log")
+        };
+        log_panics(log);
+    }
     let cli_urls = single_instance::parse_cli_urls(std::env::args().skip(1));
     let (config_path, profile, servo_profile_dir, single_instance_key) = if private {
         (resolve_config_path()?, BrowserProfile::Private, None, None)
@@ -270,6 +309,68 @@ mod tests {
         assert!(log.contains("fixture-uncaught"));
         engine.destroy_view(1);
         assert!(engine.diagnostics(1).is_empty());
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo against a local server"]
+    fn clearing_site_data_logs_out_now_and_empties_the_profile_at_the_next_start() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::clearing_site_data_logs_out_now_and_empties_the_profile_at_the_next_start") { return; }
+        let profile = std::env::temp_dir().join(format!("wooble-erase-{}", std::process::id()));
+        let store = || {
+            std::fs::create_dir_all(profile.join("indexeddb")).unwrap();
+            std::fs::write(profile.join("indexeddb/old"), "x").unwrap();
+        };
+        store();
+        let mut engine = super::create_backend_with_profile(false, Some(profile.clone()));
+        // Servo has not started yet, so everything goes at once.
+        engine.clear_site_data().unwrap();
+        assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 0);
+        // This is how the profile looks when the last session asked for it.
+        store();
+        std::fs::write(profile.join("erase-site-data"), "").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                if request.starts_with("get /page") {
+                    let _ = sent.send(request.contains("login=kept"));
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nSet-Cookie: login=kept; Max-Age=9999\r\nCache-Control: no-store\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let mut logged_in = |engine: &mut dyn wooble_engine::WebEngineBackend, id| {
+            engine.create_view(id, &format!("http://{address}/page{id}"), 200, 100, true);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut cookie = None;
+            loop {
+                engine.tick();
+                cookie = cookie.or_else(|| requests.try_recv().ok());
+                let loaded = engine.drain_events().iter()
+                    .any(|event| matches!(event, wooble_engine::EngineEvent::PageLoaded { tab_id, .. } if *tab_id == id));
+                if loaded { return cookie.expect("the page was requested"); }
+                assert!(Instant::now() < deadline, "page {id} did not load");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert!(!logged_in(engine.as_mut(), 1));
+        assert!(!profile.join("indexeddb/old").exists());
+        assert!(!profile.join("erase-site-data").exists());
+        assert!(logged_in(engine.as_mut(), 2));
+        engine.clear_site_data().unwrap();
+        assert!(!logged_in(engine.as_mut(), 3));
+        assert!(profile.join("erase-site-data").exists());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(profile);
     }
 
     #[cfg(feature = "servo-backend")]
