@@ -27,6 +27,9 @@ servo-backend = [
     "dep:rustls",
     "dep:serde_json",
 ]
+# Windows without WGL: Servo renders through ANGLE (D3D11), like Chrome, so an old
+# OpenGL driver is not used at all. The window's own WGL context cannot share lists with it.
+angle = ["servo-backend", "servo/no-wgl"]
 media-gstreamer = ["servo-backend", "servo/media-gstreamer"]
 
 [dependencies]

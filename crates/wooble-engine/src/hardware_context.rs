@@ -62,10 +62,11 @@ impl HardwareRenderingContext {
         let descriptor = device.create_context_descriptor(&ContextAttributes { flags, version })?;
         let mut context = device.create_context(&descriptor, None)?;
         // Must happen before the new context owns any objects.
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "angle")))]
         let shares_with_window =
             crate::host_gl::share_context_with_host(device.native_context(&context).0.cast());
-        #[cfg(not(windows))]
+        // ANGLE's context is EGL/GLES: a WGL context cannot share lists with it, frames are copied instead.
+        #[cfg(any(not(windows), feature = "angle"))]
         let shares_with_window = false;
 
         if let Err(err) = device.make_context_current(&context) {

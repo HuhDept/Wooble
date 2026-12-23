@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.4-beta"
+version = "0.0.3-beta"
 edition = "2024"
 license = "MPL-2.0"
 
@@ -25,6 +25,8 @@ license.workspace = true
 default = ["media-gstreamer"]
 servo-backend = ["wooble-engine/servo-backend", "dep:surfman"]
 media-gstreamer = ["servo-backend", "wooble-engine/media-gstreamer"]
+# Servo through ANGLE (D3D11) instead of WGL: the universal path for old OpenGL drivers.
+angle = ["servo-backend", "wooble-engine/angle"]
 
 [dependencies]
 wooble-types = { path = "crates/wooble-types" }
