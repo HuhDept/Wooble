@@ -673,3 +673,35 @@ fn private_addresses_leave_no_trace_in_the_window() {
     assert_eq!(core.downloads.items().len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn workspaces_follow_the_script_and_never_lose_tabs() {
+    let named = |name: &str| WorkspaceConfig { name: name.into(), color: None };
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let names = |core: &BrowserCore| core.workspaces.iter().map(|ws| ws.name.clone()).collect::<Vec<_>>();
+    let main = core.open_tab_in_workspace(0, "https://a.test/", true, &script);
+    let dev = core.open_tab_in_workspace(1, "https://b.test/", true, &script);
+    let private = core.open_private_workspace(&script);
+
+    // Renamed, moved and added: the tabs of `Dev` stay together under the new name.
+    core.sync_workspaces(&[named("Media"), named("Работа"), named("main"), named("Дом")]);
+    assert_eq!(names(&core), ["Media", "Работа", "main", "Дом", "Private"]);
+    let of = |core: &BrowserCore, tab| {
+        let id = core.tab(tab).unwrap().workspace_id;
+        core.workspaces.iter().find(|ws| ws.id == id).unwrap().name.clone()
+    };
+    assert_eq!((of(&core, main).as_str(), of(&core, dev).as_str()), ("main", "Работа"));
+    let mut ids: Vec<_> = core.workspaces.iter().map(|ws| ws.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 5);
+    assert!(core.active_workspace == private && core.is_workspace_private(private));
+
+    core.switch_workspace(core.tab(dev).unwrap().workspace_id);
+    core.sync_workspaces(&[named("Media")]);
+    assert_eq!((of(&core, main).as_str(), of(&core, dev).as_str()), ("Media", "Media"));
+    assert_eq!(core.active_workspace, core.workspaces[0].id);
+    core.sync_workspaces(&[]);
+    assert_eq!(names(&core), ["Main", "Dev", "Media", "Private"]);
+}

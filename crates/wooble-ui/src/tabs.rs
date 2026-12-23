@@ -43,20 +43,24 @@ pub(crate) const PRIVATE_ACCENT: Color32 = Color32::from_rgb(0xa7, 0x77, 0xff);
 
 pub(crate) struct DraggedTab(pub u64);
 
-/// With folder tabs each workspace has its own accent. The first one keeps the accent of the theme.
-pub(crate) fn workspace_theme(core: &BrowserCore, theme: &ThemeConfig) -> ThemeConfig {
+/// The accent in the workspace `id`: its own color, or with folder tabs one by its position.
+/// The first one keeps the accent of the theme.
+pub(crate) fn workspace_accent(core: &BrowserCore, theme: &ThemeConfig, id: usize) -> Color {
     const COLORS: [Color; 3] = [Color::rgb(0xb8, 0x43, 0x0f), Color::rgb(0xa8, 0x29, 0x6b), Color::rgb(0x0e, 0x6b, 0x6b)];
     const PRIVATE: Color = Color::rgb(0x4a, 0x3f, 0x6b);
-    let mut theme = theme.clone();
-    if theme.tabs == TabLayout::Folders {
-        let mut public = core.workspaces.iter().filter(|ws| !ws.private);
-        match public.position(|ws| ws.id == core.active_workspace) {
-            Some(0) => {}
-            Some(index) => theme.accent = COLORS[(index - 1) % COLORS.len()],
-            None => theme.accent = PRIVATE,
-        }
-    }
-    theme
+    let own = core.workspaces.iter().find(|ws| ws.id == id).and_then(|ws| ws.color);
+    let by_position = || match core.workspaces.iter().filter(|ws| !ws.private).position(|ws| ws.id == id) {
+        _ if theme.tabs != TabLayout::Folders => theme.accent,
+        Some(0) => theme.accent,
+        Some(index) => COLORS[(index - 1) % COLORS.len()],
+        None => PRIVATE,
+    };
+    own.unwrap_or_else(by_position)
+}
+
+/// The theme with the accent of the active workspace.
+pub(crate) fn workspace_theme(core: &BrowserCore, theme: &ThemeConfig) -> ThemeConfig {
+    ThemeConfig { accent: workspace_accent(core, theme, core.active_workspace), ..theme.clone() }
 }
 
 /// Render either the vertical sidebar or horizontal tab strip based on `script.theme().tabs`.
@@ -254,17 +258,20 @@ fn workspace_segments(
     palette: &UiPalette,
     actions: &mut Vec<TabAction>,
 ) {
-    let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
+    const LOCK_WIDTH: f32 = 30.0;
+    const ROW: f32 = 28.0;
+    // Many workspaces take several rows, so their names stay readable.
+    let columns = ((width - 6.0 - LOCK_WIDTH) / 48.0).floor().max(1.0) as usize;
+    let public: Vec<_> = core.workspaces.iter().filter(|ws| !ws.private).collect();
+    let rows = public.len().div_ceil(columns).max(1);
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(width, ROW * rows as f32 + 6.0), Sense::hover());
     ui.painter().rect_filled(bar, palette.corner_radius(), palette.surface);
     let inner = bar.shrink(3.0);
-    let lock_width = 30.0;
-    let public = core.workspaces.iter().filter(|ws| !ws.private).count().max(1);
-    let has_public = core.workspaces.iter().any(|ws| !ws.private);
-    let each = if has_public { (inner.width() - lock_width) / public as f32 } else { 0.0 };
-    let mut x = inner.left();
-    for ws in core.workspaces.iter().filter(|ws| !ws.private) {
-        let rect = Rect::from_min_size(egui::pos2(x, inner.top()), Vec2::new(each, inner.height()));
-        x += each;
+    let per_row = public.len().div_ceil(rows).max(1);
+    let each = if public.is_empty() { 0.0 } else { (inner.width() - LOCK_WIDTH) / per_row as f32 };
+    for (index, ws) in public.iter().enumerate() {
+        let cell = Vec2::new((index % per_row) as f32 * each, (index / per_row) as f32 * ROW);
+        let rect = Rect::from_min_size(inner.min + cell, Vec2::new(each, ROW));
         let response = ui.interact(rect, ui.scope_id().with(("workspace", ws.id)), Sense::click());
         let selected = ws.id == core.active_workspace;
         if selected || response.hovered() {
@@ -280,7 +287,7 @@ fn workspace_segments(
     }
 
     let private = core.private_workspace_id();
-    let rect = Rect::from_min_max(egui::pos2(x, inner.top()), inner.right_bottom());
+    let rect = Rect::from_min_max(egui::pos2(inner.left() + each * per_row as f32, inner.top()), inner.right_bottom());
     let response = ui.interact(rect, ui.scope_id().with("workspace_private"), Sense::click());
     let selected = private == Some(core.active_workspace);
     if selected || response.hovered() {
@@ -595,7 +602,8 @@ fn render_horizontal_strip(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let spaces = core.workspaces.iter().filter(|ws| !ws.private).count();
-                workspace_segments(ui, core, 36.0 + 64.0 * spaces as f32, palette, actions);
+                let width = (36.0 + 64.0 * spaces as f32).min(ui.available_width() * 0.5);
+                workspace_segments(ui, core, width, palette, actions);
                 if core.is_workspace_private(core.active_workspace)
                     && core.workspaces.iter().any(|w| !w.private)
                     && ui
@@ -635,17 +643,20 @@ fn render_folders(ui: &mut Ui, core: &BrowserCore, palette: &UiPalette, actions:
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
             ui.horizontal(|ui| {
+                let spaces = core.workspaces.iter().filter(|ws| !ws.private).count().max(1);
+                let widest = ((ui.available_width() - 180.0) / spaces as f32 - 4.0).max(30.0);
                 for ws in core.workspaces.iter().filter(|ws| !ws.private) {
                     let selected = ws.id == core.active_workspace;
                     let font = semibold(ui.ctx(), palette.font_size + 2.0);
                     let color = if selected { frame.fg } else { frame.muted };
-                    let text = ui.painter().layout_no_wrap(ws.name.clone(), font, color);
-                    let (rect, response) = ui.allocate_exact_size(Vec2::new(text.size().x + 24.0, 32.0), Sense::click());
+                    let text = ui.painter().layout_no_wrap(ws.name.clone(), font.clone(), color).size().x;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new((text + 24.0).min(widest), 32.0), Sense::click());
                     if selected || response.hovered() || response.has_focus() {
                         let fill = if selected { frame.surface_active } else { frame.surface };
                         ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
                     }
-                    ui.painter().galley(rect.center() - text.size() * 0.5, text, color);
+                    // One point more than the text, or rounding could cut it.
+                    text_line(ui.painter(), rect.shrink2(Vec2::new(11.0, 0.0)), Align::Center, &ws.name, font, color);
                     response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, &ws.name));
                     let response = response.on_hover_text(tr!("{} · вкладок: {}", "{} · tabs: {}", ws.name, core.workspace_tab_count(ws.id)));
                     handle_workspace_button(&response, ws.id, actions);
@@ -936,6 +947,10 @@ mod tests {
         assert_eq!(seen[0], theme.accent);
         let strip = wooble_types::ThemeConfig { tabs: wooble_types::TabLayout::Horizontal, ..theme };
         assert_eq!(super::workspace_theme(&core, &strip), strip);
+        // A color of its own shows in every layout.
+        let own = Some(wooble_types::Color::rgb(1, 2, 3));
+        core.workspaces.iter_mut().find(|ws| ws.id == core.active_workspace).unwrap().color = own;
+        assert_eq!(Some(super::workspace_theme(&core, &strip).accent), own);
     }
 
     #[test]

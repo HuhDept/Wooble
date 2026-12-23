@@ -38,7 +38,7 @@ impl FindBar {
         }
     }
 
-    pub fn render(&mut self, ctx: &Context, core: &mut BrowserCore, palette: &UiPalette) {
+    pub fn render(&mut self, ctx: &Context, core: &mut BrowserCore, palette: &UiPalette, page: egui::Rect) {
         let Some(tab_id) = self.tab_id else {
             return;
         };
@@ -56,7 +56,8 @@ impl FindBar {
         let mut close = false;
         Area::new(Id::unique("wooble_find_bar"))
             .order(Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 54.0))
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(page.right_top() + Vec2::new(-12.0, 8.0))
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(palette.surface)

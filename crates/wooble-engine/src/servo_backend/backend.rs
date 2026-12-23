@@ -1030,6 +1030,20 @@ impl WebEngineBackend for ServoEngine {
         });
     }
 
+    fn run_page_script(&mut self, tab_id: u64, source: String) -> Option<std::sync::mpsc::Receiver<String>> {
+        if self.private_worker.has_tab(tab_id) {
+            return self.private_worker.run_page_script(tab_id, source);
+        }
+        let live = self.slots.get(&tab_id)?.live.as_ref()?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        live.webview.evaluate_javascript(source, move |result| {
+            if let Ok(JSValue::String(text)) = result {
+                let _ = sender.send(text);
+            }
+        });
+        Some(receiver)
+    }
+
     fn find_in_page(
         &mut self, tab_id: u64, query: &str, direction: FindDirection,
     ) -> Option<std::sync::mpsc::Receiver<PageFindResult>> {

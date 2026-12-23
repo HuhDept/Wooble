@@ -32,6 +32,7 @@ enum PaletteItemAction {
     UpdateFilterLists,
     ImportFromChromium,
     RegisterDefaultBrowser,
+    OpenPasswords,
 }
 
 struct PaletteEntry {
@@ -270,6 +271,7 @@ fn build_palette_entries(core: &BrowserCore, script: &dyn ScriptEngine, query: &
         ("История", "History", "Browsing History Search and manage visited pages (zero-RAM wooble://history)", "Ctrl+H", Icon::Clock, PaletteItemAction::BrowserAction(Action::OpenHistory)),
         ("Удалить cookies и данные сайтов…", "Delete cookies and site data…", "Clear Site Data Opens the history page, which has the button", "", Icon::Clock, PaletteItemAction::BrowserAction(Action::OpenHistory)),
         ("Закладки", "Bookmarks", "Bookmarks Manager Manage bookmark folders, tags & Chrome import (wooble://bookmarks)", "Ctrl+Shift+O", Icon::Star, PaletteItemAction::BrowserAction(Action::OpenBookmarks)),
+        ("Пароли", "Passwords", "Password Manager Saved sign-ins login (wooble://passwords)", "", Icon::Key, PaletteItemAction::OpenPasswords),
         ("Режим чтения", "Reader mode", "Toggle Reader Mode Clean distraction-free reading view on current article", "Alt+R", Icon::Reader, PaletteItemAction::BrowserAction(Action::ToggleReaderMode)),
         ("Импорт из Chrome, Edge, Brave…", "Import from Chrome, Edge, Brave…", "Import from Chrome / Edge / Brave… Select a Chromium profile folder to import bookmarks & history", "", Icon::Download, PaletteItemAction::ImportFromChromium),
         ("Сделать Wooble браузером по умолчанию", "Make Wooble the default browser", "Set Wooble as Default Browser Register Wooble in Windows (HKCU, no admin) & open Default Apps", "", Icon::Globe, PaletteItemAction::RegisterDefaultBrowser),
@@ -376,6 +378,9 @@ fn execute_palette_action(
                     .to_string();
                 core.import_chromium_profile(label, dir, true, true);
             }
+        }
+        PaletteItemAction::OpenPasswords => {
+            core.open_or_focus_internal_page("wooble://passwords", script);
         }
         PaletteItemAction::RegisterDefaultBrowser => {
             core.register_as_default_browser();
@@ -542,13 +547,8 @@ fn show_config_drawer(
                         .max_height(editor_h - 16.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.add_sized(
-                                Vec2::new(ui.available_width(), (editor_h - 24.0).max(100.0)),
-                                TextEdit::multiline(editor_buf)
-                                    .code_editor()
-                                    .frame(Frame::NONE)
-                                    .lock_focus(true),
-                            );
+                            let size = Vec2::new(ui.available_width(), (editor_h - 24.0).max(100.0));
+                            state.editor.show(ui, size, editor_buf, diagnostics, palette);
                         });
                 });
 

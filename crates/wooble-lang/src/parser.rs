@@ -4,7 +4,7 @@ use wooble_types::LangDiagnostic;
 
 use crate::ast::{
     ActionCall, BinaryOp, BindDecl, Expr, ExprKind, FieldEntry, FieldValue, FileDecl, HookDecl, HookEvent,
-    Item, LetDecl, MemoryBlock, NamedArg, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp,
+    Item, LetDecl, MemoryBlock, NamedArg, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp, WorkspaceDecl,
 };
 use crate::lexer::{Span, Token, TokenKind, tokenize};
 
@@ -113,7 +113,7 @@ impl Parser {
         }
     }
 
-    /// `site`, `command`, `search`, `if` and `else` are words only where they fit, so a constant
+    /// `site`, `workspace`, `command`, `search`, `if` and `else` are words only where they fit, so a constant
     /// may still have such a name.
     fn at_word(&self, word: &str) -> bool {
         matches!(&self.current().kind, TokenKind::Ident(name) if name == word)
@@ -124,7 +124,7 @@ impl Parser {
     }
 
     fn is_top_level_start(&self) -> bool {
-        ["site", "command", "search"].iter().any(|word| self.at_declaration(word)) || matches!(
+        ["site", "workspace", "command", "search"].iter().any(|word| self.at_declaration(word)) || matches!(
             self.current().kind,
             TokenKind::Let
                 | TokenKind::Theme
@@ -205,13 +205,14 @@ impl Parser {
                 _ if self.at_declaration("command") => self.parse_bind().map(Item::Command),
                 _ if self.at_declaration("search") => self.parse_search().map(Item::Search),
                 _ if self.at_declaration("site") => self.parse_site().map(Item::Site),
+                _ if self.at_declaration("workspace") => self.parse_workspace().map(Item::Workspace),
                 _ => {
                     let span = self.span();
                     let found = self.current().kind.describe();
                     self.error(
                         span,
                         format!(
-                            "unexpected {found} at top level (expected `let`, `theme`, `memory`, `site`, `on`, `bind`, `command`, or `search`)"
+                            "unexpected {found} at top level (expected `let`, `theme`, `memory`, `site`, `workspace`, `on`, `bind`, `command`, or `search`)"
                         ),
                     );
                     Err(())
@@ -281,10 +282,18 @@ impl Parser {
                 return Err(());
             }
         };
+        let dark = match &self.current().kind {
+            TokenKind::Ident(word) if word == "dark" => Some(true),
+            TokenKind::Ident(word) if word == "light" => Some(false),
+            _ => None,
+        };
+        if dark.is_some() {
+            self.bump();
+        }
         self.expect(&TokenKind::LBrace)?;
         let fields = self.parse_fields_block();
         self.expect(&TokenKind::RBrace)?;
-        Ok(ThemeBlock { name, fields, span })
+        Ok(ThemeBlock { name, dark, fields, span })
     }
 
     fn parse_config_block(&mut self) -> Result<MemoryBlock, ()> {
@@ -430,6 +439,18 @@ impl Parser {
         let fields = self.parse_fields_block();
         self.expect(&TokenKind::RBrace)?;
         Ok(SiteBlock { domains, fields, span })
+    }
+
+    fn parse_workspace(&mut self) -> Result<WorkspaceDecl, ()> {
+        self.bump(); // `workspace`
+        let name = self.parse_expr()?;
+        let mut fields = Vec::new();
+        if self.current().kind == TokenKind::LBrace {
+            self.bump();
+            fields = self.parse_fields_block();
+            self.expect(&TokenKind::RBrace)?;
+        }
+        Ok(WorkspaceDecl { name, fields })
     }
 
     fn parse_hook(&mut self) -> Result<HookDecl, ()> {

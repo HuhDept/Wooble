@@ -8,11 +8,13 @@ use egui::{Align, Color32, CornerRadius, DragValue, Rect, RichText, Sense, Slide
 use egui::color_picker::{Alpha, color_edit_button_srgba};
 use wooble_core::BrowserCore;
 use wooble_lang::edit::{self, Limits};
-use wooble_types::{Color, LangDiagnostic, MemoryPolicy, ScriptEngine, StatusBarConfig, TabLayout, ThemeConfig, TopbarStyle, tr};
+use wooble_types::{Color, LangDiagnostic, MemoryPolicy, ScriptEngine, StatusBarConfig, TabLayout, ThemeConfig, TopbarStyle, WorkspaceConfig, tr};
 
 use crate::icons::{self, Icon};
 use crate::presets::{PRESETS, preset_index, preset_themes};
-use crate::theme::{UiPalette, mix, semibold, text_line, to_color32};
+use crate::shortcuts::{Shortcuts, bad_chord_message, bad_chords};
+use crate::tabs::workspace_accent;
+use crate::theme::{UiPalette, is_dark_color, mix, semibold, text_line, to_color32};
 
 const UNDO_STEPS: usize = 50;
 
@@ -35,6 +37,10 @@ pub struct SettingsState {
     theme_before: Option<ThemeConfig>,
     limits: Option<Limits>,
     status_bar: Option<StatusBarConfig>,
+    workspaces: Option<Vec<WorkspaceConfig>>,
+    pub(crate) shortcuts: Shortcuts,
+    pub(crate) packs: crate::packs::Packs,
+    pub(crate) editor: crate::code_editor::CodeEditor,
     /// Texts to go back to, and the one the last change made. After any other edit they are stale.
     undo: Vec<String>,
     written: String,
@@ -48,20 +54,40 @@ pub(crate) fn apply(
     source: &str,
     diagnostics: &mut Vec<LangDiagnostic>,
 ) -> bool {
+    let known = bad_chords(script);
     if let Err(errors) = script.reload(source) {
         *diagnostics = errors;
         return false;
     }
+    for chord in bad_chords(script).iter().filter(|chord| !known.contains(chord)) {
+        core.push_toast(bad_chord_message(chord));
+    }
     diagnostics.clear();
     core.sync_request_filter(script);
     core.sync_script_context(script, Some(config_path));
+    core.sync_workspaces(script.workspaces());
     core.enforce_memory_policy(script);
     true
 }
 
+/// Replace the file in one step: a crash or a power loss leaves the old text or the new one, never a damaged file.
+pub(crate) fn write_file(path: &Path, source: &str) -> std::io::Result<()> {
+    // A link keeps pointing to its file.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let temp = path.with_extension("wbl.tmp");
+    let replaced = std::fs::File::create(&temp)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, source.as_bytes()).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&temp, &path));
+    // Another program may keep the file open, or the folder may be read-only.
+    replaced.or_else(|_| {
+        let _ = std::fs::remove_file(&temp);
+        std::fs::write(&path, source)
+    })
+}
+
 /// Write the applied text. The new modification time keeps the hot reload from loading it again.
 pub(crate) fn save(core: &mut BrowserCore, config_path: &Path, source: &str, last_file_mtime: &mut Option<SystemTime>) -> bool {
-    if let Err(error) = std::fs::write(config_path, source) {
+    if let Err(error) = write_file(config_path, source) {
         core.push_toast(tr!("Применено, но файл не сохранён: {error}", "Applied, but the file was not saved: {error}"));
         return false;
     }
@@ -78,7 +104,7 @@ pub(crate) struct Config<'a> {
 }
 
 impl SettingsState {
-    fn commit(
+    pub(crate) fn commit(
         &mut self,
         core: &mut BrowserCore,
         script: &mut dyn ScriptEngine,
@@ -109,13 +135,17 @@ impl SettingsState {
 
     /// Put the theme of `preset` into the file and leave the rest of it.
     pub(crate) fn choose_theme(&mut self, core: &mut BrowserCore, script: &mut dyn ScriptEngine, config: &mut Config, preset: &str) {
-        let edited = edit::with_theme(config.text, preset);
+        let theme = PRESETS.iter().position(|other| other.source == preset).map(|index| &preset_themes()[index]);
+        let edited = match (script.theme_mode(), theme) {
+            (Some(dark), Some(theme)) => edit::with_theme_change(config.text, script.theme(), theme, Some(dark)),
+            _ => edit::with_theme(config.text, preset),
+        };
         self.commit(core, script, config, edited);
     }
 
     /// Write the changes made with the controls, once the pointer is up and no number is being typed.
     pub(crate) fn save_changes(&mut self, ctx: &egui::Context, core: &mut BrowserCore, script: &mut dyn ScriptEngine, config: &mut Config) {
-        if self.theme_before.is_none() && self.limits.is_none() && self.status_bar.is_none() {
+        if self.theme_before.is_none() && self.limits.is_none() && self.status_bar.is_none() && self.workspaces.is_none() {
             return;
         }
         if ctx.input(|input| input.pointer.any_down()) || ctx.text_edit_focused() {
@@ -128,15 +158,19 @@ impl SettingsState {
         let theme = script.theme().clone();
         let limits = self.limits.take();
         let status_bar = self.status_bar.take();
+        let workspaces = self.workspaces.take().map(with_unique_names);
         let mut edited = Ok(config.text.clone());
         if let Some(before) = &before {
-            edited = edited.and_then(|source| edit::with_theme_change(&source, before, &theme));
+            edited = edited.and_then(|source| edit::with_theme_change(&source, before, &theme, script.theme_mode()));
         }
         if let Some(limits) = limits {
             edited = edited.and_then(|source| edit::with_limits(&source, limits_of(script.memory_policy()), limits));
         }
         if let Some(bar) = status_bar {
             edited = edited.and_then(|source| edit::with_status_bar(&source, bar));
+        }
+        if let Some(workspaces) = &workspaces {
+            edited = edited.and_then(|source| edit::with_workspaces(&source, script.workspaces(), workspaces));
         }
         if !self.commit(core, script, config, edited) {
             if let Some(before) = before {
@@ -148,8 +182,9 @@ impl SettingsState {
         if !same_theme
             || limits.is_some_and(|limits| limits != limits_of(script.memory_policy()))
             || status_bar.is_some_and(|bar| bar != script.status_bar())
+            || workspaces.is_some_and(|workspaces| workspaces != script.workspaces())
         {
-            core.push_toast(tr("Эту настройку задаёт файл, подключённый через import", "A file added with import sets this option"));
+            core.push_toast(set_by_import());
         }
     }
 
@@ -169,6 +204,8 @@ impl SettingsState {
     /// The controls, for the space above and including the undo button.
     pub(crate) fn show(&mut self, ui: &mut Ui, core: &mut BrowserCore, script: &mut dyn ScriptEngine, palette: &UiPalette, config: &mut Config) {
         let mut preset = None;
+        let mut follow = script.has_system_themes();
+        let followed = follow;
         let broken = !config.diagnostics.is_empty();
         if broken {
             ui.horizontal_wrapped(|ui| {
@@ -191,7 +228,19 @@ impl SettingsState {
                     ui.visuals_mut().widgets.inactive.bg_fill = mix(palette.bg_deep, palette.fg, 0.18);
                     ui.add_space(3.0);
                     preset = theme_cards(ui, palette, preset_index(script.theme()));
-                    self.controls(ui, script, palette);
+                    ui.checkbox(&mut follow, tr("Менять цвета вслед за Windows", "Change the colors with Windows"))
+                        .on_hover_text(tr("Отдельные цвета для светлой и тёмной темы Windows", "Separate colors for the light and the dark theme of Windows"));
+                    if follow {
+                        let note = match script.theme_mode() {
+                            Some(true) => tr("Сейчас вы настраиваете цвета для тёмной темы Windows.", "You are changing the colors for a dark Windows."),
+                            Some(false) => tr("Сейчас вы настраиваете цвета для светлой темы Windows.", "You are changing the colors for a light Windows."),
+                            None => tr("Сейчас вы настраиваете основные цвета.", "You are changing the main colors."),
+                        };
+                        ui.label(RichText::new(note).small().color(palette.muted));
+                    }
+                    self.controls(ui, core, script, palette);
+                    heading(ui, tr("Наборы", "Packs"), palette);
+                    self.packs.rows(ui, config.text, palette);
                 });
             });
         ui.add_space(8.0);
@@ -207,9 +256,31 @@ impl SettingsState {
         if let Some(preset) = preset {
             self.choose_theme(core, script, config, preset);
         }
+        self.change_packs(core, script, config);
+        if let Some(change) = self.shortcuts.edit.take() {
+            match change.apply(config.text) {
+                Ok(None) => core.push_toast(set_by_import()),
+                Ok(Some(source)) => {
+                    self.commit(core, script, config, Ok(source));
+                }
+                Err(errors) => *config.diagnostics = errors,
+            }
+        }
+        if follow != followed {
+            let edited = if follow {
+                let dark = !palette.is_dark;
+                let theme = preset_themes().iter().find(|theme| is_dark_color(to_color32(theme.bg)) == dark);
+                edit::with_system_theme(config.text, dark, theme.unwrap_or(script.theme()))
+            } else {
+                edit::without_system_themes(config.text)
+            };
+            if self.commit(core, script, config, edited) && script.has_system_themes() != follow {
+                core.push_toast(set_by_import());
+            }
+        }
     }
 
-    fn controls(&mut self, ui: &mut Ui, script: &mut dyn ScriptEngine, palette: &UiPalette) {
+    fn controls(&mut self, ui: &mut Ui, core: &BrowserCore, script: &mut dyn ScriptEngine, palette: &UiPalette) {
         let mut theme = script.theme().clone();
 
         heading(ui, tr("Главный цвет", "Main color"), palette);
@@ -221,7 +292,10 @@ impl SettingsState {
             }
             color_button(ui, &mut theme.accent).on_hover_text(tr("Любой другой цвет", "Any other color"));
         });
-        if theme.tabs == TabLayout::Folders {
+        if core.workspaces.iter().any(|ws| ws.id == core.active_workspace && ws.color.is_some()) {
+            let note = tr("У открытого пространства свой цвет, он выбирается ниже.", "The open workspace has its own color, set below.");
+            ui.label(RichText::new(note).small().color(palette.muted));
+        } else if theme.tabs == TabLayout::Folders {
             let note = tr("Цвет первого пространства. У остальных свои.", "The color of the first workspace. The others have their own.");
             ui.label(RichText::new(note).small().color(palette.muted));
         }
@@ -240,6 +314,9 @@ impl SettingsState {
                 }
             });
         });
+
+        heading(ui, tr("Пространства", "Workspaces"), palette);
+        self.workspace_rows(ui, core, script, palette);
 
         heading(ui, tr("Вкладки", "Tabs"), palette);
         ui.horizontal_wrapped(|ui| {
@@ -280,6 +357,14 @@ impl SettingsState {
             }
         });
 
+        heading(ui, tr("Клавиши", "Shortcuts"), palette);
+        for chord in bad_chords(script) {
+            ui.label(RichText::new(bad_chord_message(&chord)).color(palette.danger));
+        }
+        egui::CollapsingHeader::new(tr("Все сочетания", "All shortcuts")).id_salt("wooble_shortcuts").show(ui, |ui| {
+            self.shortcuts.rows(ui, script, palette);
+        });
+
         heading(ui, tr("Память", "Memory"), palette);
         let current = limits_of(script.memory_policy());
         let mut limits = self.limits.unwrap_or(current);
@@ -294,6 +379,62 @@ impl SettingsState {
             script.preview_theme(theme);
         }
     }
+}
+
+impl SettingsState {
+    fn workspace_rows(&mut self, ui: &mut Ui, core: &BrowserCore, script: &dyn ScriptEngine, palette: &UiPalette) {
+        let public: Vec<_> = core.workspaces.iter().filter(|ws| !ws.private).collect();
+        let current: Vec<_> = public.iter().map(|ws| WorkspaceConfig { name: ws.name.clone(), color: ws.color }).collect();
+        let mut list = self.workspaces.clone().unwrap_or_else(|| current.clone());
+        let mut removed = None;
+        let several = list.len() > 1;
+        for (index, workspace) in list.iter_mut().enumerate() {
+            ui.push_id(("workspace_row", index), |ui| {
+                ui.horizontal(|ui| {
+                    let shown = public.get(index).map_or(script.theme().accent, |ws| workspace_accent(core, script.theme(), ws.id));
+                    let mut color = workspace.color.unwrap_or(shown);
+                    if color_button(ui, &mut color).on_hover_text(tr("Цвет пространства", "Workspace color")).changed() {
+                        workspace.color = Some(color);
+                    }
+                    let name = ui.add(egui::TextEdit::singleline(&mut workspace.name).char_limit(40).desired_width(180.0));
+                    name.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, tr("Название пространства", "Workspace name")));
+                    let hint = tr("Удалить. Вкладки перейдут в первое пространство", "Delete. The tabs go to the first workspace");
+                    if several && icons::button(ui, Icon::Close, 26.0, true, false, palette, hint).clicked() {
+                        removed = Some(index);
+                    }
+                });
+            });
+        }
+        if let Some(index) = removed {
+            list.remove(index);
+        }
+        if ui.button(tr("Добавить пространство", "Add a workspace")).clicked() {
+            list.push(WorkspaceConfig { name: tr("Новое", "New").into(), color: Some(ACCENTS[list.len() % ACCENTS.len()]) });
+        }
+        self.workspaces = (list != current).then_some(list);
+    }
+}
+
+fn set_by_import() -> &'static str {
+    tr("Эту настройку задаёт файл, подключённый через import", "A file added with import sets this option")
+}
+
+/// Workspaces are told apart by name, so an empty or repeated one gets another.
+fn with_unique_names(mut list: Vec<WorkspaceConfig>) -> Vec<WorkspaceConfig> {
+    for index in 0..list.len() {
+        let typed = list[index].name.trim();
+        let base = if typed.is_empty() { tr("Пространство", "Workspace") } else { typed }.to_owned();
+        let taken = |name: &str| list[..index].iter().any(|other| other.name.to_lowercase() == name.to_lowercase());
+        let mut name = base.clone();
+        for number in 2.. {
+            if !taken(&name) {
+                break;
+            }
+            name = format!("{base} {number}");
+        }
+        list[index].name = name;
+    }
+    list
 }
 
 pub(crate) fn limits_of(policy: &MemoryPolicy) -> Limits {
@@ -436,6 +577,19 @@ pub(crate) fn drawer_header(ui: &mut Ui, code: &mut bool, palette: &UiPalette) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_settings_file_is_replaced_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wooble.wbl");
+        for text in ["one", "a longer text", "2"] {
+            write_file(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A file that cannot be replaced is reported.
+        assert!(write_file(dir.path(), "x").is_err());
+    }
+
     struct Fixture {
         core: BrowserCore,
         script: wooble_lang::WoobleRuntime,
@@ -558,5 +712,33 @@ mod tests {
         app.frame(Vec::new(), |state, core, script, config| state.choose_theme(core, script, config, PRESETS[2].source));
         assert!(app.file().contains("theme \"nord\"") && app.file().contains("block()"));
         assert_eq!(app.script.theme(), &preset_themes()[2]);
+    }
+
+    #[test]
+    fn workspaces_are_written_once_the_name_is_ready() {
+        let mut app = Fixture::new("memory { }\n");
+        let tab = app.core.open_tab_in_workspace(1, "https://a.test/", true, &app.script);
+        app.frame(Vec::new(), |state, _, _, _| {
+            let named = |name: &str| WorkspaceConfig { name: name.into(), color: None };
+            let red = WorkspaceConfig { name: "Работа".into(), color: Some(ACCENTS[4]) };
+            state.workspaces = Some(vec![named("Main"), red, named(" main "), named("")]);
+        });
+        let names: Vec<_> = app.core.workspaces.iter().map(|ws| ws.name.as_str()).collect();
+        assert_eq!(names, ["Main", "Работа", "main 2", tr("Пространство", "Workspace")]);
+        assert!(app.file().contains("workspace \"Работа\" { color: #c93c2e }"));
+        assert_eq!(app.core.tab(tab).unwrap().workspace_id, app.core.workspaces[1].id);
+        app.frame(Vec::new(), |state, core, script, config| state.undo(core, script, config));
+        assert_eq!((app.file().as_str(), app.core.workspaces[1].name.as_str()), ("memory { }\n", "Dev"));
+    }
+
+    #[test]
+    fn a_theme_chosen_in_the_dark_leaves_the_day_colors() {
+        let mut app = Fixture::new(wooble_lang::DEFAULT_SCRIPT);
+        app.script.set_system_dark(true);
+        app.frame(Vec::new(), |state, core, script, config| state.choose_theme(core, script, config, PRESETS[2].source));
+        assert_eq!(preset_index(app.script.theme()), Some(2));
+        app.script.set_system_dark(false);
+        let (day, chosen) = (app.script.theme(), &preset_themes()[2]);
+        assert_eq!((day.bg, &day.tabs), (Color::rgb(255, 255, 255), &chosen.tabs));
     }
 }

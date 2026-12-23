@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 use wooble_engine::{EngineCursor, FrameBuffer, RendererMode};
-use wooble_types::{Action, TabSnapshot, extract_host};
+use wooble_types::{Action, Color, TabSnapshot, extract_host};
 
 /// Estimated RAM footprint (in MB) of an active web engine view.
 pub const ACTIVE_TAB_RAM_MB: f32 = 42.0;
@@ -108,30 +108,17 @@ pub struct Workspace {
     pub name: String,
     pub badge: String,
     pub private: bool,
+    /// Set by `workspace "…" { color: … }`.
+    pub color: Option<Color>,
 }
 
 impl Workspace {
+    /// The workspaces of a script that declares none.
     pub fn defaults() -> Vec<Self> {
-        vec![
-            Self {
-                id: 0,
-                name: "Main".to_string(),
-                badge: "1".to_string(),
-                private: false,
-            },
-            Self {
-                id: 1,
-                name: "Dev".to_string(),
-                badge: "2".to_string(),
-                private: false,
-            },
-            Self {
-                id: 2,
-                name: "Media".to_string(),
-                badge: "3".to_string(),
-                private: false,
-            },
-        ]
+        let names = ["Main", "Dev", "Media"].into_iter().enumerate();
+        names
+            .map(|(id, name)| Self { id, name: name.into(), badge: (id + 1).to_string(), private: false, color: None })
+            .collect()
     }
 
     pub fn private(id: usize) -> Self {
@@ -140,6 +127,7 @@ impl Workspace {
             name: "Private".to_string(),
             badge: "P".to_string(),
             private: true,
+            color: None,
         }
     }
 }

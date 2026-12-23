@@ -136,6 +136,13 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, Vec<LangDiagnostic>> {
     }
 }
 
+/// The tokens of text that is still being typed: whatever could not be read is left out.
+pub fn tokenize_unfinished(source: &str) -> Vec<Token> {
+    let mut lexer = Lexer::new(source);
+    lexer.lex_all();
+    lexer.tokens
+}
+
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],

@@ -9,6 +9,8 @@ impl BrowserCore {
             tab.last_active = Instant::now();
             tab.extra_idle_secs = 0;
         }
+        // First, because the page may clear or leave the form when it gets the input.
+        self.watch_login(tab_id, &input);
         self.engine.send_input(tab_id, input);
     }
 
@@ -25,6 +27,7 @@ impl BrowserCore {
             self.engine.open_as_page(tab_id, &url);
             self.navigate_tab(tab_id, &url, script);
         }
+        self.poll_logins();
         self.poll_bookmark_transfer();
         self.poll_chromium_import();
         self.autosave_session();

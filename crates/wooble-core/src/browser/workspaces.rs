@@ -3,6 +3,51 @@
 use crate::*;
 
 impl BrowserCore {
+    /// Make the public workspaces those of the script, or the default ones. A workspace is found by
+    /// its name; one with a new name takes over a vanished one, so renaming keeps the tabs.
+    /// Tabs of a removed workspace go to the first one.
+    pub fn sync_workspaces(&mut self, declared: &[WorkspaceConfig]) {
+        let (private, mut old): (Vec<_>, Vec<_>) = std::mem::take(&mut self.workspaces).into_iter().partition(|ws| ws.private);
+        // A private window has only its own workspace.
+        if old.is_empty() {
+            self.workspaces = private;
+            return;
+        }
+        let mut next_id = private.iter().chain(&old).map(|ws| ws.id + 1).max().unwrap_or(0);
+        let mut wanted = Workspace::defaults();
+        if !declared.is_empty() {
+            wanted = declared
+                .iter()
+                .map(|ws| Workspace { name: ws.name.clone(), color: ws.color, ..Workspace::defaults().remove(0) })
+                .collect();
+        }
+        let mut found: Vec<Option<usize>> = wanted
+            .iter()
+            .map(|ws| old.iter().position(|old| old.name.to_lowercase() == ws.name.to_lowercase()).map(|at| old.remove(at).id))
+            .collect();
+        for id in found.iter_mut().filter(|id| id.is_none()) {
+            *id = (!old.is_empty()).then(|| old.remove(0).id);
+        }
+        for (index, (ws, id)) in wanted.iter_mut().zip(found).enumerate() {
+            ws.badge = (index + 1).to_string();
+            ws.id = id.unwrap_or_else(|| {
+                next_id += 1;
+                next_id - 1
+            });
+        }
+        let first = wanted[0].id;
+        for tab in &mut self.tabs {
+            if old.iter().any(|ws| ws.id == tab.workspace_id) {
+                tab.workspace_id = first;
+            }
+        }
+        if old.iter().any(|ws| ws.id == self.active_workspace) {
+            self.active_workspace = first;
+        }
+        wanted.extend(private);
+        self.workspaces = wanted;
+    }
+
     /// Toggle Split View on/off, automatically choosing a secondary tab when enabling.
     pub fn toggle_split_auto(&mut self) {
         if self.split_tab_id.is_some() {

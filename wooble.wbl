@@ -14,6 +14,16 @@ theme "folders" {
     topbar: normal
 }
 
+// While Windows is dark. What is not set here comes from the theme above.
+theme "night" dark {
+    bg: #15161b
+    surface: #22242c
+    fg: #ececf1
+    muted: #a0a1ad
+    accent: #3a5fc4
+    border: #33353f
+}
+
 memory {
     hibernate_after: 3m
     ram_budget: 512mb
@@ -40,6 +50,7 @@ site ["youtube.com", "youtu.be", "twitch.tv", "vimeo.com"] {
 }
 
 // More examples, all options are in docs/WOOBLE-LANG.md:
+// workspace "Work" { color: #2b8a57 }
 // site "github.com" { zoom: 110 }
 // search "w" => "https://en.wikipedia.org/w/index.php?search=%s"
 // command "Morning" => { tabs.open("mail.google.com"), tabs.open("github.com") }

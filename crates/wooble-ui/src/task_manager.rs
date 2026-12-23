@@ -100,7 +100,7 @@ pub(crate) fn render_task_manager(
                         wooble_lang::edit::with_limits(&source, current, draft)
                     });
                     match edited {
-                        Ok(Ok(source)) if std::fs::write(config_path, &source).is_ok() => {}
+                        Ok(Ok(source)) if crate::settings::write_file(config_path, &source).is_ok() => {}
                         Ok(Err(_)) => core.push_toast(tr("Сначала исправьте ошибки в wooble.wbl", "Fix the errors in wooble.wbl first")),
                         _ => core.push_toast(tr("Не удалось сохранить лимиты в wooble.wbl", "Could not save the limits to wooble.wbl")),
                     }

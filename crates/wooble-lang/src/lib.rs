@@ -15,6 +15,7 @@ use std::sync::Arc;
 use wooble_types::{
     Action, CosmeticFilter, KeyBinding, LangDiagnostic, MemoryPolicy, PaletteCommand, RequestFilter, RequestInfo,
     RuleDecision, ScriptEngine, SearchEngine, StatusBarConfig, TabOpenFilter, TabSnapshot, ThemeConfig,
+    WorkspaceConfig,
 };
 
 use crate::compiler::{CompiledHook, compile_program};
@@ -34,6 +35,16 @@ theme "folders" {
     font_size: 14
     tabs: folders
     topbar: normal
+}
+
+// While Windows is dark. What is not set here comes from the theme above.
+theme "night" dark {
+    bg: #15161b
+    surface: #22242c
+    fg: #ececf1
+    muted: #a0a1ad
+    accent: #3a5fc4
+    border: #33353f
 }
 
 memory {
@@ -62,6 +73,7 @@ site ["youtube.com", "youtu.be", "twitch.tv", "vimeo.com"] {
 }
 
 // More examples, all options are in docs/WOOBLE-LANG.md:
+// workspace "Work" { color: #2b8a57 }
 // site "github.com" { zoom: 110 }
 // search "w" => "https://en.wikipedia.org/w/index.php?search=%s"
 // command "Morning" => { tabs.open("mail.google.com"), tabs.open("github.com") }
@@ -97,7 +109,13 @@ pub struct WoobleRuntime {
     config_path: Option<PathBuf>,
     domains: Arc<modules::DomainRules>,
     managed_domains: Arc<modules::DomainRules>,
+    /// The theme in use: one of the three below, or a preview.
     theme: ThemeConfig,
+    plain_theme: ThemeConfig,
+    light_theme: Option<ThemeConfig>,
+    dark_theme: Option<ThemeConfig>,
+    system_dark: bool,
+    workspaces: Vec<WorkspaceConfig>,
     memory: MemoryPolicy,
     status_bar: StatusBarConfig,
     bindings: Vec<KeyBinding>,
@@ -125,12 +143,17 @@ impl WoobleRuntime {
             None => (parser::parse(source)?, modules::DomainRules::default()),
         };
         let compiled = compile_program(&program)?;
-        Ok(Self {
+        let mut runtime = Self {
             source: source.to_string(),
             config_path: path.map(Path::to_path_buf),
             domains: Arc::new(domains),
             managed_domains: Arc::new(modules::DomainRules::default()),
-            theme: compiled.theme,
+            theme: compiled.theme.clone(),
+            plain_theme: compiled.theme,
+            light_theme: compiled.light_theme,
+            dark_theme: compiled.dark_theme,
+            system_dark: false,
+            workspaces: compiled.workspaces,
             memory: compiled.memory,
             status_bar: compiled.status_bar,
             bindings: compiled.bindings,
@@ -140,7 +163,9 @@ impl WoobleRuntime {
             tab_open_hooks: compiled.tab_open_hooks,
             tab_idle_hooks: compiled.tab_idle_hooks,
             bytecode_bytes: compiled.bytecode_bytes,
-        })
+        };
+        runtime.set_system_dark(false);
+        Ok(runtime)
     }
 
     /// Construct a runtime loaded with Wooble's built-in default configuration and rules.
@@ -169,6 +194,7 @@ impl ScriptEngine for WoobleRuntime {
         let managed = Arc::clone(&self.managed_domains);
         let mut next = Self::compile_source(source, self.config_path.as_deref())?;
         next.managed_domains = managed;
+        next.set_system_dark(self.system_dark);
         *self = next;
         Ok(())
     }
@@ -179,6 +205,21 @@ impl ScriptEngine for WoobleRuntime {
 
     fn theme(&self) -> &ThemeConfig {
         &self.theme
+    }
+
+    fn set_system_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
+        let chosen = if dark { &self.dark_theme } else { &self.light_theme };
+        self.theme = chosen.as_ref().unwrap_or(&self.plain_theme).clone();
+    }
+
+    fn theme_mode(&self) -> Option<bool> {
+        let chosen = if self.system_dark { &self.dark_theme } else { &self.light_theme };
+        chosen.as_ref().map(|_| self.system_dark)
+    }
+
+    fn has_system_themes(&self) -> bool {
+        self.light_theme.is_some() || self.dark_theme.is_some()
     }
 
     fn preview_theme(&mut self, theme: ThemeConfig) {
@@ -203,6 +244,10 @@ impl ScriptEngine for WoobleRuntime {
 
     fn search_engines(&self) -> &[SearchEngine] {
         &self.search_engines
+    }
+
+    fn workspaces(&self) -> &[WorkspaceConfig] {
+        &self.workspaces
     }
 
     fn rule_count(&self) -> usize {
@@ -323,6 +368,20 @@ impl ScriptEngine for WoobleRuntime {
             self.domains.cosmetic_count() + self.managed_domains.cosmetic_count(),
         )
     }
+}
+
+/// Mistakes of `source` found without its imports and block lists: fast enough to run while typing.
+pub fn check(source: &str) -> Vec<LangDiagnostic> {
+    let mut program = match parser::parse(source) {
+        Ok(program) => program,
+        Err(errors) => return errors,
+    };
+    // An imported file may define the constants used here.
+    if program.items.iter().any(|item| matches!(item, ast::Item::Import(_))) {
+        return Vec::new();
+    }
+    program.items.retain(|item| !matches!(item, ast::Item::Blocklist(_)));
+    compile_program(&program).err().unwrap_or_default()
 }
 
 /// What `action` decides about `req`. The first decision of a rule is the one in force.

@@ -10686,6 +10686,7 @@ dependencies = [
 name = "wooble-core"
 version = "0.0.3-beta"
 dependencies = [
+ "serde_json",
  "sysinfo",
  "ureq",
  "url",

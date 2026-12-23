@@ -38,6 +38,7 @@ pub fn run_private_worker_loop(
     let mut tracked_tabs: HashSet<u64> = HashSet::new();
     let mut last_frame_gen: HashMap<u64, u64> = HashMap::new();
     let mut pending_finds: Vec<(u64, Receiver<PageFindResult>)> = Vec::new();
+    let mut pending_scripts: Vec<(u64, Receiver<String>)> = Vec::new();
     let mut rgba_packet_buf: Vec<u8> = Vec::new();
     #[cfg(windows)]
     let mut shm_pool = win_shm::ShmWriterPool::new();
@@ -50,7 +51,7 @@ pub fn run_private_worker_loop(
         let loading = tracked_tabs
             .iter()
             .any(|&id| engine.view_info(id).is_some_and(|view| !view.loaded));
-        let wait = if loading || engine.has_pending_activity() || !pending_finds.is_empty() {
+        let wait = if loading || engine.has_pending_activity() || !pending_finds.is_empty() || !pending_scripts.is_empty() {
             Duration::from_millis(8)
         } else {
             Duration::from_millis(25)
@@ -175,6 +176,11 @@ pub fn run_private_worker_loop(
                         pending_finds.push((request_id, rx));
                     }
                 }
+                WorkerCommand::RunPageScript { request_id, tab_id, source } => {
+                    // A closed channel answers `None` below.
+                    let result = engine.run_page_script(tab_id, source).unwrap_or_else(|| mpsc::channel().1);
+                    pending_scripts.push((request_id, result));
+                }
                 WorkerCommand::ClearHttpCache => engine.clear_http_cache(),
                 WorkerCommand::TriggerMemoryPressure => engine.trigger_memory_pressure(),
                 WorkerCommand::PauseMedia { tab_id } => engine.pause_media(tab_id),
@@ -232,6 +238,19 @@ pub fn run_private_worker_loop(
             write_packet(&mut writer, FRAME_KIND_MSG, &payload)?;
         }
 
+        let mut answers = Vec::new();
+        pending_scripts.retain(|(request_id, result)| {
+            let text = match result.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                answer => answer.ok(),
+            };
+            answers.push(WorkerMessage::ScriptResult { request_id: *request_id, text });
+            false
+        });
+        for answer in answers {
+            let payload = serde_json::to_vec(&answer).map_err(io::Error::other)?;
+            write_packet(&mut writer, FRAME_KIND_MSG, &payload)?;
+        }
         let mut i = 0;
         while i < pending_finds.len() {
             match pending_finds[i].1.try_recv() {

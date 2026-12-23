@@ -20,9 +20,9 @@ pub fn preset_themes() -> &'static [ThemeConfig] {
     &THEMES
 }
 
-/// The built-in theme that `theme` is, unless the user changed something in it.
+/// The built-in theme that `theme` is, whatever its name, unless the user changed something in it.
 pub fn preset_index(theme: &ThemeConfig) -> Option<usize> {
-    preset_themes().iter().position(|preset| preset == theme)
+    preset_themes().iter().position(|preset| ThemeConfig { name: preset.name.clone(), ..theme.clone() } == *preset)
 }
 
 pub const PRESETS: &[WblPreset] = &[

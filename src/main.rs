@@ -705,6 +705,108 @@ mod tests {
         assert!(busy < Duration::from_secs(1), "used {busy:?} of processor time in 2 s");
     }
 
+    #[cfg(all(windows, feature = "servo-backend"))]
+    #[test]
+    #[ignore = "runs Servo against a local server"]
+    fn passwords_are_offered_after_a_sign_in_and_filled_in() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        use wooble_engine::{EngineInput, EngineKey, EngineModifiers, EngineMouseButton};
+        if isolated_diagnostic("tests::passwords_are_offered_after_a_sign_in_and_filled_in") { return; }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let signed_in = request.starts_with("GET /in?") && request.contains("p=test%22right");
+                let title = if signed_in { "in" } else if request.starts_with("GET /in?") { "wrong" } else { "form" };
+                let form = "<style>body{margin:0} input,button{position:absolute;left:0;width:200px;height:40px}</style>
+                    <form action=/in><input name=u style='top:0'><input name=p type=password style='top:50px'><button style='top:100px'>go</button></form>
+                    <script>document.forms[0].p.oninput = () => document.title = document.forms[0].u.value + '|' + document.forms[0].p.value</script>";
+                let body = format!("<title>{title}</title>{}", if signed_in { "" } else { form });
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("wooble-passwords-{}", std::process::id()));
+        let script = WoobleRuntime::compile("memory { }").unwrap();
+        let mut core = BrowserCore::new(super::create_backend(true));
+        core.open_profile_at(&dir.join("profile.sqlite3"));
+        let wait = |core: &mut BrowserCore, what: &str, done: &dyn Fn(&BrowserCore) -> bool| {
+            let start = Instant::now();
+            while !done(core) {
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}: {:?}", core.tabs.iter().map(|t| (&t.url, &t.title)).collect::<Vec<_>>());
+                core.tick(&script);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let pause = |core: &mut BrowserCore, seconds| {
+            let start = Instant::now();
+            wait(core, "pause", &|_| start.elapsed() > Duration::from_secs(seconds));
+        };
+        let click = |core: &mut BrowserCore, tab, y| {
+            let (x, button, modifiers) = (20.0, EngineMouseButton::Left, EngineModifiers::default());
+            core.send_input(tab, EngineInput::MouseMove { x, y });
+            core.send_input(tab, EngineInput::MouseDown { x, y, button, modifiers });
+            core.send_input(tab, EngineInput::MouseUp { x, y, button, modifiers });
+            wait(core, "focus", &|core| core.engine.ime_area(tab).is_some_and(|area| area.password == (y > 45.0)));
+        };
+        let enter = |core: &mut BrowserCore, tab| {
+            core.send_input(tab, EngineInput::KeyDown { key: EngineKey::Enter, modifiers: EngineModifiers::default() });
+            core.send_input(tab, EngineInput::KeyUp { key: EngineKey::Enter, modifiers: EngineModifiers::default() });
+        };
+        let title = |core: &BrowserCore, tab| core.tab(tab).unwrap().title.clone();
+        let site = format!("http://127.0.0.1:{port}");
+        let tab = core.open_tab(&site, &script);
+        for (password, result) in [("test-wrong", "wrong"), ("test\"right", "in")] {
+            wait(&mut core, "form", &|core| ["form", "wrong"].contains(&title(core, tab).as_str()) && core.engine.frame_buffer(tab).is_some());
+            pause(&mut core, 1);
+            click(&mut core, tab, 20.0);
+            core.send_input(tab, EngineInput::TextInput("me".into()));
+            click(&mut core, tab, 70.0);
+            core.send_input(tab, EngineInput::TextInput(password.into()));
+            wait(&mut core, "typed", &|core| title(core, tab) == format!("me|{password}"));
+            enter(&mut core, tab);
+            wait(&mut core, "answer", &|core| title(core, tab) == result);
+            if result == "wrong" {
+                pause(&mut core, 3);
+                assert!(core.login_offer().is_none(), "offered a wrong password");
+            }
+        }
+        wait(&mut core, "offer", &|core| core.login_offer().is_some());
+        let offer = core.login_offer().unwrap();
+        assert_eq!((offer.login.origin.as_str(), offer.login.username.as_str(), offer.update), (site.as_str(), "me", false));
+        core.answer_login_offer(wooble_core::LoginAnswer::Save);
+        wait(&mut core, "save", &|core| !core.logins_for(tab).is_empty());
+
+        // Filled in after a click of the user, sent, and not offered again.
+        core.navigate_tab(tab, &format!("{site}/again"), &script);
+        wait(&mut core, "form again", &|core| title(core, tab) == "form");
+        pause(&mut core, 1);
+        let login = core.logins_for(tab).remove(0);
+        core.fill_login(tab, login.clone());
+        wait(&mut core, "filled", &|core| title(core, tab) == "me|test\"right");
+        click(&mut core, tab, 70.0);
+        enter(&mut core, tab);
+        wait(&mut core, "signed in", &|core| title(core, tab) == "in");
+        pause(&mut core, 3);
+        assert!(core.login_offer().is_none() && !core.is_busy_with_logins());
+
+        // Another origin and a private tab get nothing.
+        let other = core.open_tab(&format!("http://localhost:{port}/"), &script);
+        assert!(core.logins_for(other).is_empty());
+        let private = core.open_private_workspace(&script);
+        let private = core.open_tab_in_workspace(private, &site, true, &script);
+        assert!(core.logins_for(private).is_empty());
+        core.fill_login(private, login.clone());
+        assert!(!core.is_busy_with_logins());
+        core.delete_login(&login);
+        assert!(core.logins_for(tab).is_empty());
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(feature = "servo-backend")]
     #[test]
     #[ignore = "runs Servo against a local server"]
@@ -1769,6 +1871,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(core.tab(tab_id).unwrap().title, "command|rgb(1, 2, 3)");
+        verify_servo_element_picking(core, tab_id);
+    }
+
+    /// Run a script on the page and wait for its answer.
+    #[cfg(feature = "servo-backend")]
+    fn ask_servo_page(core: &mut BrowserCore, tab_id: u64, source: String) -> Option<String> {
+        use std::time::{Duration, Instant};
+
+        let answer = core.engine.run_page_script(tab_id, source).unwrap();
+        let script = WoobleRuntime::default_runtime();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.tick(&script);
+            match answer.try_recv() {
+                Ok(text) => return Some(text),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("the page did not answer")
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_element_picking(core: &mut BrowserCore, tab_id: u64) {
+        let page = r#"(() => {
+            document.body.innerHTML = '<main><div class="ad"><p style="margin:0;height:90vh">a</p></div><div class="ad"></div></main>';
+            document.body.style.margin = '0';
+            return 'ready';
+        })()"#;
+        assert_eq!(ask_servo_page(core, tab_id, page.into()).as_deref(), Some("ready"));
+        let picker = include_str!("../crates/wooble-ui/src/hide_element.js");
+        let found = ask_servo_page(core, tab_id, format!("(() => {{ const at = [0.5, 0.5];\n{picker}\n}})()"));
+        // The paragraph and its wrappers have the same size, so the outermost one stands for all.
+        assert_eq!(found.as_deref(), Some("body > main:nth-of-type(1)"));
+        assert_eq!(ask_servo_page(core, tab_id, "throw new Error('x')".into()), None);
     }
 
     #[cfg(feature = "servo-backend")]

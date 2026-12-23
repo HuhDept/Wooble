@@ -37,7 +37,7 @@ fn only_scroll_changed(old: &Session, new: &Session) -> bool {
 }
 
 pub(super) struct SessionPersistence {
-    storage: Storage,
+    pub(crate) storage: Storage,
     last_saved: Option<Session>,
     last_check: Instant,
     last_write: Instant,
@@ -87,8 +87,11 @@ impl BrowserCore {
                 Profile {
                     session: saved,
                     sites,
+                    logins,
+                    never_logins,
                 },
             )) => {
+                self.logins.open(logins, never_logins);
                 let last_saved = saved.clone();
                 self.session = Some(SessionPersistence {
                     storage,
@@ -563,6 +566,7 @@ impl BrowserCore {
                 name: workspace.name.clone(),
                 badge: workspace.badge.clone(),
                 private: false,
+                color: None,
             })
             .collect();
         self.active_workspace = session.active_workspace;

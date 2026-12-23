@@ -5,12 +5,12 @@ use std::collections::HashMap;
 
 use wooble_types::{
     Action, Color, KeyBinding, LangDiagnostic, MemoryPolicy, PaletteCommand, SearchEngine, StatusBarConfig, TabLayout,
-    ThemeConfig, TopbarStyle,
+    ThemeConfig, TopbarStyle, WorkspaceConfig,
 };
 
 use crate::ast::{
     ActionCall, BinaryOp, BindDecl, Expr, ExprKind, FieldValue, HookDecl, HookEvent, Item, LetDecl,
-    MemoryBlock, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp,
+    MemoryBlock, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp, WorkspaceDecl,
 };
 use crate::lexer::Span;
 use crate::vm::{Chunk, Const, MAX_TEXT, OpCode, PropId};
@@ -25,6 +25,9 @@ pub struct CompiledHook {
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     pub theme: ThemeConfig,
+    pub light_theme: Option<ThemeConfig>,
+    pub dark_theme: Option<ThemeConfig>,
+    pub workspaces: Vec<WorkspaceConfig>,
     pub memory: MemoryPolicy,
     pub status_bar: StatusBarConfig,
     pub bindings: Vec<KeyBinding>,
@@ -112,6 +115,9 @@ pub fn compile_program(program: &Program) -> Result<CompiledProgram, Vec<LangDia
     if compiler.errors.is_empty() {
         Ok(CompiledProgram {
             theme: compiler.theme,
+            light_theme: compiler.light_theme,
+            dark_theme: compiler.dark_theme,
+            workspaces: compiler.workspaces,
             memory: compiler.memory,
             status_bar: compiler.status_bar,
             bindings: compiler.bindings,
@@ -130,6 +136,9 @@ pub fn compile_program(program: &Program) -> Result<CompiledProgram, Vec<LangDia
 struct Compiler {
     consts: HashMap<String, ConstVal>,
     theme: ThemeConfig,
+    light_theme: Option<ThemeConfig>,
+    dark_theme: Option<ThemeConfig>,
+    workspaces: Vec<WorkspaceConfig>,
     memory: MemoryPolicy,
     status_bar: StatusBarConfig,
     bindings: Vec<KeyBinding>,
@@ -149,6 +158,9 @@ impl Compiler {
         Self {
             consts: HashMap::new(),
             theme: ThemeConfig::default(),
+            light_theme: None,
+            dark_theme: None,
+            workspaces: Vec::new(),
             memory: MemoryPolicy::default(),
             status_bar: StatusBarConfig::default(),
             bindings: Vec::new(),
@@ -175,7 +187,12 @@ impl Compiler {
         for item in &program.items {
             match item {
                 Item::Let(decl) => self.compile_let(decl),
-                Item::Theme(block) => self.compile_theme(block),
+                Item::Theme(block) if block.dark.is_none() => {
+                    self.theme = self.compile_theme(block, ThemeConfig::default());
+                }
+                // Below: it adds to the plain theme, which may come after it.
+                Item::Theme(_) => {}
+                Item::Workspace(decl) => self.compile_workspace(decl),
                 Item::Memory(block) => self.compile_memory(block),
                 Item::StatusBar(block) => self.compile_status_bar(block),
                 Item::Bind(decl) => {
@@ -194,6 +211,14 @@ impl Compiler {
                 Item::Import(file) | Item::Blocklist(file) => {
                     self.error(file.span, "file directives require a saved .wbl configuration");
                 }
+            }
+        }
+        for item in &program.items {
+            if let Item::Theme(block) = item
+                && let Some(dark) = block.dark
+            {
+                let theme = self.compile_theme(block, self.theme.clone());
+                *(if dark { &mut self.dark_theme } else { &mut self.light_theme }) = Some(theme);
             }
         }
         // At the end, because a later `memory` block replaces the whole policy.
@@ -254,6 +279,31 @@ impl Compiler {
             body,
             span: block.span,
         });
+    }
+
+    fn compile_workspace(&mut self, decl: &WorkspaceDecl) {
+        let Some(name) = self.eval_const_str(&decl.name, "workspace name") else { return };
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            self.error(decl.name.span, "workspace name cannot be empty");
+            return;
+        }
+        let mut color = None;
+        for field in &decl.fields {
+            match (&field.value, field.key.as_str()) {
+                (FieldValue::Expr(value), "color") => match self.eval_const(value) {
+                    Some(ConstVal::Color(value)) => color = Some(value),
+                    Some(other) => self.error(value.span, format!("`workspace.color` expects a hex color, found {}", other.type_name())),
+                    None => {}
+                },
+                _ => self.error(field.key_span, format!("unknown `workspace` field `{}` (expected `color`)", field.key)),
+            }
+        }
+        // The last one of repeated workspaces sets the color, so a file can recolor an imported one.
+        match self.workspaces.iter_mut().find(|other| other.name.to_lowercase() == name.to_lowercase()) {
+            Some(other) => other.color = color.or(other.color),
+            None => self.workspaces.push(WorkspaceConfig { name, color }),
+        }
     }
 
     fn compile_search(&mut self, decl: &SearchDecl) {
@@ -542,8 +592,8 @@ impl Compiler {
         }
     }
 
-    fn compile_theme(&mut self, block: &ThemeBlock) {
-        let mut theme = ThemeConfig::default();
+    /// `theme` has the values of the fields that the block leaves out.
+    fn compile_theme(&mut self, block: &ThemeBlock, mut theme: ThemeConfig) -> ThemeConfig {
         if let Some(name) = self.eval_const_str(&block.name, "theme name") {
             theme.name = name;
         }
@@ -715,7 +765,7 @@ impl Compiler {
             }
         }
 
-        self.theme = theme;
+        theme
     }
 
     fn compile_memory(&mut self, block: &MemoryBlock) {

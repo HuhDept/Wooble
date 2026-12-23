@@ -170,6 +170,7 @@ pub fn render_topbar(
                             });
                         }
                     }
+                    crate::passwords::key_button(ui, core, script, palette);
                     if roomy && (active_url.starts_with("https://") || active_url.starts_with("http://"))
                         && icons::button(ui, Icon::Reader, 26.0, true, false, palette, tr("Режим чтения (Alt+R)", "Reader mode (Alt+R)")).clicked()
                     {
@@ -464,6 +465,14 @@ pub fn render_topbar(
                                                         zoom_delta = Some(Some(10));
                                                     }
                                                 });
+                                                if !is_private_tab && crate::page_style::can_style(&tab_snapshot.url) {
+                                                    ui.add_space(4.0);
+                                                    let hint = tr("Изменить вид этого сайта. Записывается в файл настроек", "Change how this site looks. Written into the settings file");
+                                                    if ui.button(tr("Свой CSS…", "Your own CSS…")).on_hover_text(hint).clicked() {
+                                                        core.site_css_requested = true;
+                                                        ui.close();
+                                                    }
+                                                }
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
                                                     let js_label = if tab_snapshot.js_enabled {

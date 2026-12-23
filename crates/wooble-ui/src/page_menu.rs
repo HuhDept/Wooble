@@ -10,6 +10,7 @@ enum Command {
     CopyLink,
     OpenTab,
     OpenSplit,
+    HideElement(f32, f32),
 }
 
 pub(crate) fn surface_id(tab_id: u64) -> Id {
@@ -124,6 +125,7 @@ fn apply(
                 ctx.copy_text(url.clone());
             }
         }
+        Command::HideElement(x, y) => core.hide_element_requested = Some((menu.tab_id, x, y)),
         Command::OpenTab | Command::OpenSplit => {
             if let Some(url) = openable_link(menu) {
                 let activate = matches!(command, Command::OpenTab);
@@ -150,6 +152,7 @@ pub(crate) fn render(ctx: &Context, core: &mut BrowserCore, script: &dyn ScriptE
         core.engine.dismiss_context_menu();
         return;
     };
+    let (width, height) = (frame.width.max(1) as f32, frame.height.max(1) as f32);
     let scale = crate::viewport::surface_points_per_pixel(surface.rect, frame);
     let position = surface
         .rect
@@ -176,6 +179,11 @@ pub(crate) fn render(ctx: &Context, core: &mut BrowserCore, script: &dyn ScriptE
                     openable_link(&menu).is_some(),
                     tr("Открыть в Split View", "Open in Split View"),
                     Command::OpenSplit,
+                ),
+                (
+                    crate::page_style::can_style(&tab.url),
+                    tr("Скрыть элемент", "Hide the element"),
+                    Command::HideElement(menu.x as f32 / width, menu.y as f32 / height),
                 ),
             ] {
                 if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {

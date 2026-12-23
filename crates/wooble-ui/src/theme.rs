@@ -149,9 +149,12 @@ impl UiPalette {
             Color32::from_rgb(0x0b, 0x0e, 0x14)
         };
 
-        let success = Color32::from_rgb(0x34, 0xd3, 0x99);
-        let warning = Color32::from_rgb(0xf5, 0x9e, 0x0b);
-        let danger = Color32::from_rgb(0xf8, 0x71, 0x71);
+        // The bright ones are for dark themes: as text on a light background they can hardly be read.
+        let (success, warning, danger) = if is_dark {
+            (Color32::from_rgb(0x34, 0xd3, 0x99), Color32::from_rgb(0xf5, 0x9e, 0x0b), Color32::from_rgb(0xf8, 0x71, 0x71))
+        } else {
+            (Color32::from_rgb(0x0b, 0x70, 0x4c), Color32::from_rgb(0x8f, 0x55, 0x00), Color32::from_rgb(0xb9, 0x1c, 0x1c))
+        };
 
         let soft_alpha = if is_dark { 38 } else { 32 };
         let radius = theme.radius.round().clamp(0.0, 20.0) as u8;

@@ -64,6 +64,8 @@ pub(crate) struct PrivateWorkerProxy {
     file_picker: Option<PageFilePicker>,
     events: Vec<EngineEvent>,
     find_waiters: HashMap<u64, Sender<PageFindResult>>,
+    script_waiters: HashMap<u64, Sender<String>>,
+    /// For both of the maps above.
     next_find_id: u64,
     pending_activity: bool,
     dark_mode: bool,

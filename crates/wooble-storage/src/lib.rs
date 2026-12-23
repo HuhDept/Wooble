@@ -2,10 +2,12 @@
 
 mod bookmarks;
 mod browser_import;
+mod logins;
 
 pub use browser_import::{
     ChromiumImportSummary, DetectedBrowserProfile, detect_chromium_profiles,
 };
+pub use logins::Login;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -91,6 +93,9 @@ pub struct SitePrefs {
 pub struct Profile {
     pub session: Option<Session>,
     pub sites: HashMap<String, SitePrefs>,
+    pub logins: Vec<Login>,
+    /// Sites whose passwords are never offered to be saved.
+    pub never_logins: Vec<String>,
 }
 
 enum Command {
@@ -138,6 +143,20 @@ enum Command {
     },
     DeleteBookmark {
         url: String,
+    },
+    SaveLogin {
+        login: Login,
+        password: String,
+        reply: Sender<std::result::Result<(), String>>,
+    },
+    LoginPassword {
+        login: Login,
+        reply: Sender<Option<String>>,
+    },
+    DeleteLogin(Login),
+    NeverSaveLogins {
+        origin: String,
+        never: bool,
     },
     ImportChromium {
         profile_dir: PathBuf,
@@ -196,6 +215,7 @@ impl Storage {
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let (logins, never_logins) = logins::list(&db)?;
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("wooble-storage".into())
@@ -205,7 +225,7 @@ impl Storage {
                 updates: Some(sender),
                 worker: Some(worker),
             },
-            Profile { session, sites },
+            Profile { session, sites, logins, never_logins },
         ))
     }
 
@@ -299,6 +319,26 @@ impl Storage {
         self.send(Command::DeleteBookmark { url });
     }
 
+    pub fn save_login(&self, login: Login, password: String) -> Receiver<std::result::Result<(), String>> {
+        let (reply, result) = mpsc::channel();
+        self.send(Command::SaveLogin { login, password, reply });
+        result
+    }
+
+    pub fn login_password(&self, login: Login) -> Receiver<Option<String>> {
+        let (reply, result) = mpsc::channel();
+        self.send(Command::LoginPassword { login, reply });
+        result
+    }
+
+    pub fn delete_login(&self, login: Login) {
+        self.send(Command::DeleteLogin(login));
+    }
+
+    pub fn never_save_logins(&self, origin: String, never: bool) {
+        self.send(Command::NeverSaveLogins { origin, never });
+    }
+
     pub fn import_chromium_profile(
         &self,
         profile_dir: PathBuf,
@@ -357,7 +397,7 @@ fn migrate(db: &mut Connection) -> Result<()> {
              );
              PRAGMA user_version = 1;",
         )?,
-        1..=6 => {}
+        1..=7 => {}
         _ => return Err(format!("Unsupported Wooble database version {version}").into()),
     }
     if version < 2 {
@@ -436,6 +476,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
              ALTER TABLE session_tabs ADD COLUMN history_index INTEGER NOT NULL DEFAULT 0;
              PRAGMA user_version = 6;",
         )?;
+    }
+    if version < 7 {
+        tx.execute_batch(logins::TABLES)?;
     }
     tx.commit()?;
     Ok(())
@@ -603,6 +646,22 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
             Ok(Command::DeleteBookmark { url }) => {
                 if let Err(error) = db.execute("DELETE FROM bookmarks WHERE url = ?1", [url]) {
                     eprintln!("Wooble could not delete bookmark: {error}");
+                }
+            }
+            Ok(Command::SaveLogin { login, password, reply }) => {
+                let _ = reply.send(logins::save(&db, &login, &password));
+            }
+            Ok(Command::LoginPassword { login, reply }) => {
+                let _ = reply.send(logins::password(&db, &login));
+            }
+            Ok(Command::DeleteLogin(login)) => {
+                if let Err(error) = logins::delete(&db, &login) {
+                    eprintln!("Wooble could not delete a saved password: {error}");
+                }
+            }
+            Ok(Command::NeverSaveLogins { origin, never }) => {
+                if let Err(error) = logins::set_never(&db, &origin, never) {
+                    eprintln!("Wooble could not save a password setting: {error}");
                 }
             }
             Ok(Command::ImportChromium {

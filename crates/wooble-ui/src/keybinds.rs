@@ -30,64 +30,10 @@ pub(crate) fn dispatch_navigation(
             else {
                 return true;
             };
-            let shortcut = if modifiers.matches_exact(Modifiers::COMMAND) {
-                match key {
-                    Key::L => Some(NavigationShortcut::Action(Action::FocusAddressBar)),
-                    Key::R => Some(NavigationShortcut::Action(Action::Reload)),
-                    Key::H => Some(NavigationShortcut::Action(Action::OpenHistory)),
-                    Key::Equals | Key::Plus => Some(NavigationShortcut::Zoom(Some(10))),
-                    Key::Minus => Some(NavigationShortcut::Zoom(Some(-10))),
-                    Key::Num0 => Some(NavigationShortcut::Zoom(None)),
-                    Key::Num1 => Some(NavigationShortcut::SwitchTabIndex(0)),
-                    Key::Num2 => Some(NavigationShortcut::SwitchTabIndex(1)),
-                    Key::Num3 => Some(NavigationShortcut::SwitchTabIndex(2)),
-                    Key::Num4 => Some(NavigationShortcut::SwitchTabIndex(3)),
-                    Key::Num5 => Some(NavigationShortcut::SwitchTabIndex(4)),
-                    Key::Num6 => Some(NavigationShortcut::SwitchTabIndex(5)),
-                    Key::Num7 => Some(NavigationShortcut::SwitchTabIndex(6)),
-                    Key::Num8 => Some(NavigationShortcut::SwitchTabIndex(7)),
-                    Key::Num9 => Some(NavigationShortcut::SwitchTabIndex(usize::MAX)),
-                    Key::Tab => Some(NavigationShortcut::Action(Action::NextTab)),
-                    _ => match physical_key {
-                        Some(Key::L) => Some(NavigationShortcut::Action(Action::FocusAddressBar)),
-                        Some(Key::R) => Some(NavigationShortcut::Action(Action::Reload)),
-                        Some(Key::H) => Some(NavigationShortcut::Action(Action::OpenHistory)),
-                        _ => None,
-                    },
-                }
-            } else if modifiers.matches_exact(Modifiers::ALT) {
-                match key {
-                    Key::ArrowLeft => Some(NavigationShortcut::Action(Action::Back)),
-                    Key::ArrowRight => Some(NavigationShortcut::Action(Action::Forward)),
-                    Key::R => Some(NavigationShortcut::Action(Action::ToggleReaderMode)),
-                    _ => match physical_key {
-                        Some(Key::R) => Some(NavigationShortcut::Action(Action::ToggleReaderMode)),
-                        _ => None,
-                    },
-                }
-            } else if modifiers.is_none() && *key == Key::F5 {
-                Some(NavigationShortcut::Action(Action::Reload))
-            } else if modifiers.is_none()
-                && *key == Key::Escape
-                && core.page_fullscreen_tab.is_some()
-            {
+            let shortcut = if modifiers.is_none() && *key == Key::Escape && core.page_fullscreen_tab.is_some() {
                 Some(NavigationShortcut::ExitFullscreen)
-            } else if modifiers.matches_exact(Modifiers::SHIFT) && *key == Key::Escape {
-                Some(NavigationShortcut::Action(Action::ToggleTaskManager))
-            } else if modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
-                match key {
-                    Key::Equals | Key::Plus => Some(NavigationShortcut::Zoom(Some(10))),
-                    Key::T => Some(NavigationShortcut::Action(Action::ReopenClosedTab)),
-                    Key::O => Some(NavigationShortcut::Action(Action::OpenBookmarks)),
-                    Key::Tab => Some(NavigationShortcut::Action(Action::PrevTab)),
-                    _ => match physical_key {
-                        Some(Key::T) => Some(NavigationShortcut::Action(Action::ReopenClosedTab)),
-                        Some(Key::O) => Some(NavigationShortcut::Action(Action::OpenBookmarks)),
-                        _ => None,
-                    },
-                }
             } else {
-                None
+                built_in(*modifiers, *key, *physical_key)
             };
             if let Some(shortcut) = shortcut {
                 if *pressed && (!repeat || matches!(shortcut, NavigationShortcut::Zoom(_))) {
@@ -113,7 +59,88 @@ pub(crate) fn dispatch_navigation(
     }
 }
 
-/// Parse a `.wbl` chord string such as `"Ctrl+K"`, `"Ctrl+Shift+H"`, or `"Alt+S"`.
+fn built_in(modifiers: Modifiers, key: Key, physical_key: Option<Key>) -> Option<NavigationShortcut> {
+    if modifiers.matches_exact(Modifiers::COMMAND) {
+        match key {
+            Key::L => Some(NavigationShortcut::Action(Action::FocusAddressBar)),
+            Key::R => Some(NavigationShortcut::Action(Action::Reload)),
+            Key::H => Some(NavigationShortcut::Action(Action::OpenHistory)),
+            Key::Equals | Key::Plus => Some(NavigationShortcut::Zoom(Some(10))),
+            Key::Minus => Some(NavigationShortcut::Zoom(Some(-10))),
+            Key::Num0 => Some(NavigationShortcut::Zoom(None)),
+            Key::Num1 => Some(NavigationShortcut::SwitchTabIndex(0)),
+            Key::Num2 => Some(NavigationShortcut::SwitchTabIndex(1)),
+            Key::Num3 => Some(NavigationShortcut::SwitchTabIndex(2)),
+            Key::Num4 => Some(NavigationShortcut::SwitchTabIndex(3)),
+            Key::Num5 => Some(NavigationShortcut::SwitchTabIndex(4)),
+            Key::Num6 => Some(NavigationShortcut::SwitchTabIndex(5)),
+            Key::Num7 => Some(NavigationShortcut::SwitchTabIndex(6)),
+            Key::Num8 => Some(NavigationShortcut::SwitchTabIndex(7)),
+            Key::Num9 => Some(NavigationShortcut::SwitchTabIndex(usize::MAX)),
+            Key::Tab => Some(NavigationShortcut::Action(Action::NextTab)),
+            _ => match physical_key {
+                Some(Key::L) => Some(NavigationShortcut::Action(Action::FocusAddressBar)),
+                Some(Key::R) => Some(NavigationShortcut::Action(Action::Reload)),
+                Some(Key::H) => Some(NavigationShortcut::Action(Action::OpenHistory)),
+                _ => None,
+            },
+        }
+    } else if modifiers.matches_exact(Modifiers::ALT) {
+        match key {
+            Key::ArrowLeft => Some(NavigationShortcut::Action(Action::Back)),
+            Key::ArrowRight => Some(NavigationShortcut::Action(Action::Forward)),
+            Key::R => Some(NavigationShortcut::Action(Action::ToggleReaderMode)),
+            _ => match physical_key {
+                Some(Key::R) => Some(NavigationShortcut::Action(Action::ToggleReaderMode)),
+                _ => None,
+            },
+        }
+    } else if modifiers.is_none() && key == Key::F5 {
+        Some(NavigationShortcut::Action(Action::Reload))
+    } else if modifiers.matches_exact(Modifiers::SHIFT) && key == Key::Escape {
+        Some(NavigationShortcut::Action(Action::ToggleTaskManager))
+    } else if modifiers.matches_exact(Modifiers::COMMAND | Modifiers::SHIFT) {
+        match key {
+            Key::Equals | Key::Plus => Some(NavigationShortcut::Zoom(Some(10))),
+            Key::T => Some(NavigationShortcut::Action(Action::ReopenClosedTab)),
+            Key::O => Some(NavigationShortcut::Action(Action::OpenBookmarks)),
+            Key::Tab => Some(NavigationShortcut::Action(Action::PrevTab)),
+            _ => match physical_key {
+                Some(Key::T) => Some(NavigationShortcut::Action(Action::ReopenClosedTab)),
+                Some(Key::O) => Some(NavigationShortcut::Action(Action::OpenBookmarks)),
+                _ => None,
+            },
+        }
+    } else {
+        None
+    }
+}
+
+/// The browser itself uses this shortcut for something else than `action`.
+pub(crate) fn taken_by_browser(modifiers: Modifiers, key: Key, action: &Action) -> bool {
+    // The find bar and the inspector look at the keys before the bindings do.
+    if key == Key::F12 && modifiers.is_none() || key == Key::F && modifiers.matches_exact(Modifiers::COMMAND) {
+        return true;
+    }
+    match built_in(modifiers, key, None) {
+        Some(NavigationShortcut::Action(own)) => own != *action,
+        other => other.is_some(),
+    }
+}
+
+/// The text for a `bind`, which [`parse_chord`] reads back.
+pub(crate) fn chord_text(modifiers: Modifiers, key: Key) -> String {
+    let mut text = String::new();
+    for (held, name) in [(modifiers.command || modifiers.ctrl, "Ctrl+"), (modifiers.alt, "Alt+"), (modifiers.shift, "Shift+")] {
+        if held {
+            text.push_str(name);
+        }
+    }
+    text + key.name()
+}
+
+/// Parse a `.wbl` chord string such as `"Ctrl+K"`, `"Ctrl+Shift+H"`, or `"Alt+S"`. `None` when any part
+/// of it is unknown.
 pub fn parse_chord(chord: &str) -> Option<(Modifiers, Key)> {
     let mut modifiers = Modifiers::NONE;
     let mut key: Option<Key> = None;
@@ -133,9 +160,7 @@ pub fn parse_chord(chord: &str) -> Option<(Modifiers, Key)> {
             "alt" | "opt" | "option" => {
                 modifiers.alt = true;
             }
-            token => {
-                key = parse_key(token);
-            }
+            token => key = Some(parse_key(token)?),
         }
     }
 
@@ -239,7 +264,7 @@ fn parse_key(token: &str) -> Option<Key> {
         "." | "period" => Some(Key::Period),
         "[" | "openbracket" => Some(Key::OpenBracket),
         "]" | "closebracket" => Some(Key::CloseBracket),
-        _ => None,
+        _ => Key::ALL.iter().find(|key| key.name().eq_ignore_ascii_case(token)).copied(),
     }
 }
 
@@ -269,6 +294,15 @@ mod tests {
             |ui| run(ui),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn every_key_can_be_written_and_read_back() {
+        for &key in Key::ALL {
+            let modifiers = Modifiers::COMMAND | Modifiers::ALT;
+            assert_eq!(parse_chord(&chord_text(modifiers, key)), Some((modifiers, key)), "{key:?}");
+        }
+        assert_eq!((parse_chord("Ctrl+Shft+K"), parse_chord("Ctrl+Kk"), parse_chord("Ctrl")), (None, None, None));
     }
 
     #[test]

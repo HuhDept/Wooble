@@ -1,17 +1,22 @@
 //! Wooble UI — sleek, low-noise native egui/eframe browser shell.
 
 pub mod downloads_ui;
+mod code_editor;
 mod find_bar;
 pub mod icons;
 mod inspector;
 mod internal_pages;
 pub mod keybinds;
+mod packs;
 mod page_menu;
+mod page_style;
+mod passwords;
 mod web_dialog;
 mod web_form;
 pub mod overlays;
 pub mod presets;
 mod settings;
+mod shortcuts;
 pub mod tabs;
 mod task_manager;
 pub mod theme;
@@ -106,6 +111,8 @@ pub struct WoobleApp {
     palette_selected: usize,
     palette_just_opened: bool,
     last_applied_theme: Option<ThemeConfig>,
+    system_dark: bool,
+    page_style: page_style::PageStyle,
     last_file_mtime: Option<SystemTime>,
     last_mtime_poll: Instant,
     page_textures: HashMap<u64, CachedPageTexture>,
@@ -160,6 +167,16 @@ impl WoobleApp {
                 false
             }
         };
+        // The file did not compile, so the defaults are in use. The first reload poll reports the errors,
+        // and the editor shows the file instead of defaults that would overwrite it.
+        let rejected = std::fs::read_to_string(&config_path).ok().filter(|text| text != script.source());
+        // The defaults would merge the user's own workspaces, which the saved session still has.
+        if rejected.is_none() {
+            core.sync_workspaces(script.workspaces());
+        }
+        for chord in shortcuts::bad_chords(script.as_ref()) {
+            core.push_toast(shortcuts::bad_chord_message(&chord));
+        }
         if !initial_urls.is_empty() {
             for url in initial_urls {
                 core.open_tab(&url, script.as_ref());
@@ -168,9 +185,6 @@ impl WoobleApp {
             core.open_tab("wooble://start", script.as_ref());
         }
 
-        // The file did not compile, so the defaults are in use. The first reload poll reports the errors,
-        // and the editor shows the file instead of defaults that would overwrite it.
-        let rejected = std::fs::read_to_string(&config_path).ok().filter(|text| text != script.source());
         let initial_url = core
             .active_tab()
             .map(|t| t.url.clone())
@@ -200,6 +214,8 @@ impl WoobleApp {
             palette_selected: 0,
             palette_just_opened: true,
             last_applied_theme: None,
+            system_dark: false,
+            page_style: Default::default(),
             last_file_mtime,
             last_mtime_poll: Instant::now(),
             page_textures: HashMap::new(),
@@ -357,6 +373,12 @@ impl eframe::App for WoobleApp {
             pacer.frame_started(now, self.last_input);
         }
 
+        let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        if system_dark != self.system_dark {
+            self.system_dark = system_dark;
+            self.script.set_system_dark(system_dark);
+        }
+
         // 1. Background maintenance: external hot-reload, single-instance URLs, filter updates, engine tick.
         let visible_tabs = (self.core.active_tab_id, self.core.split_tab_id);
         self.poll_incoming_urls(&ctx);
@@ -368,6 +390,8 @@ impl eframe::App for WoobleApp {
         self.core.tick(self.script.as_ref());
         self.sync_page_textures(frame);
 
+        let settings_shown = self.core.config_editor_open && !self.settings.code;
+        self.settings.shortcuts.capture(&ctx, settings_shown, self.script.as_ref());
         self.inspector.shortcut(&ctx);
         // 2. Dispatch `.wbl` keybindings before rendering widgets.
         let is_page_fullscreen = self.core.page_fullscreen_tab.is_some();
@@ -475,6 +499,8 @@ impl eframe::App for WoobleApp {
             );
         }
 
+        // Whatever floats over the page starts below the bars of any layout.
+        let page = ui.available_rect_before_wrap();
         viewport::render_viewport(
             ui,
             &mut self.core,
@@ -509,13 +535,23 @@ impl eframe::App for WoobleApp {
         }
         page_menu::render(&ctx, &mut self.core, self.script.as_ref());
         if !modal_open {
+            let mut config = settings::Config {
+                path: &self.config_path,
+                text: &mut self.editor_buf,
+                diagnostics: &mut self.diagnostics,
+                mtime: &mut self.last_file_mtime,
+            };
+            passwords::render_offer(&ctx, &mut self.core, &palette, page);
+            self.page_style.render(&ctx, page, &mut self.core, self.script.as_mut(), &palette, &mut self.settings, &mut config);
+        }
+        if !modal_open {
             self.select_popup.render(&ctx, &mut self.core);
         }
 
         // 5. Floating overlays: Command Palette modal, fading Toasts, Zen escape pill.
         if !modal_open {
             if !self.core.palette_open && page_select.is_none() {
-                self.find_bar.render(&ctx, &mut self.core, &palette);
+                self.find_bar.render(&ctx, &mut self.core, &palette, page);
             }
             overlays::render_command_palette(
                 &ctx,
@@ -567,6 +603,9 @@ impl eframe::App for WoobleApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else if let Some(delay) = self.next_policy_wakeup() {
             ctx.request_repaint_after(delay);
+        }
+        if self.core.is_busy_with_logins() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
         if let Some(deadline) = self.core.engine.next_resize_deadline() {
             ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
@@ -662,6 +701,33 @@ mod tests {
         let _ = std::fs::remove_file(config);
         assert_eq!(app.editor_buf, "theme {{{");
         assert!(!app.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_mistake_in_the_config_does_not_merge_the_users_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, profile) = (dir.path().join("wooble.wbl"), dir.path().join("profile.sqlite3"));
+        let source = "workspace \"A\"\nworkspace \"B\"\nworkspace \"C\"\nworkspace \"D\"\n";
+        let start = |script: wooble_lang::WoobleRuntime| {
+            let engine = Box::new(wooble_engine::StubEngine::new());
+            WoobleApp::new_with_profile(engine, Box::new(script), config.clone(), BrowserProfile::Portable(profile.clone()), None, Vec::new(), None)
+        };
+        let names = |app: &WoobleApp| app.core.workspaces.iter().map(|ws| ws.name.clone()).collect::<String>();
+        std::fs::write(&config, source).unwrap();
+        let mut app = start(wooble_lang::WoobleRuntime::compile(source).unwrap());
+        assert_eq!(names(&app), "ABCD");
+        let last = app.core.workspaces[3].id;
+        app.core.open_tab_in_workspace(last, "https://a.test/", true, app.script.as_ref());
+        drop(app);
+
+        std::fs::write(&config, format!("{source}theme {{{{")).unwrap();
+        let mut app = start(wooble_lang::WoobleRuntime::default_runtime());
+        assert_eq!(names(&app), "ABCD");
+        std::fs::write(&config, source).unwrap();
+        app.last_mtime_poll -= HOT_RELOAD_POLL_INTERVAL;
+        app.poll_external_hot_reload();
+        assert_eq!(names(&app), "ABCD");
+        assert_eq!(app.core.active_tab().unwrap().workspace_id, last);
     }
 
     #[test]

@@ -86,6 +86,9 @@ pub fn derive_title(url: &str) -> String {
     if url == "wooble://bookmarks" {
         return tr("Закладки", "Bookmarks").to_string();
     }
+    if url == "wooble://passwords" {
+        return tr("Пароли", "Passwords").to_string();
+    }
     let host = extract_host(url);
     if host.is_empty() {
         return url.to_string();

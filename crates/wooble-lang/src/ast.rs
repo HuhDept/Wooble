@@ -21,6 +21,7 @@ pub enum Item {
     Command(BindDecl),
     Search(SearchDecl),
     Site(SiteBlock),
+    Workspace(WorkspaceDecl),
     Hook(HookDecl),
     Import(FileDecl),
     Blocklist(FileDecl),
@@ -41,10 +42,12 @@ pub struct LetDecl {
     pub span: Span,
 }
 
-/// `theme "<name>" { key: value ... }`
+/// `theme "<name>" { key: value ... }`, or `theme "<name>" dark { ... }` for a dark Windows theme.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeBlock {
     pub name: Expr,
+    /// `Some(true)` for `dark`, `Some(false)` for `light`.
+    pub dark: Option<bool>,
     pub fields: Vec<FieldEntry>,
     pub span: Span,
 }
@@ -106,6 +109,13 @@ pub struct SiteBlock {
     pub domains: Expr,
     pub fields: Vec<FieldEntry>,
     pub span: Span,
+}
+
+/// `workspace "<name>"`, also with `{ color: #rrggbb }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceDecl {
+    pub name: Expr,
+    pub fields: Vec<FieldEntry>,
 }
 
 /// Call form used in `bind` actions and hook body statements:

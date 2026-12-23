@@ -182,6 +182,12 @@ pub fn render_viewport(
         .chain(core.split_tab())
         .any(|tab| tab.url == "wooble://bookmarks");
 
+    if core.active_tab().into_iter().chain(core.split_tab()).any(|tab| tab.url == "wooble://passwords") {
+        library_state.passwords.update(ui.ctx(), core);
+    } else {
+        library_state.passwords = Default::default();
+    }
+
     if has_start {
         let (bookmarks, pending) = core.start_bookmarks();
         start_bookmarks.extend_from_slice(bookmarks);
@@ -720,6 +726,8 @@ fn render_pane(
                                         palette,
                                         library_actions,
                                     );
+                                } else if tab.url == "wooble://passwords" {
+                                    library_state.passwords.show(ui, palette, library_actions);
                                 } else if is_start_page(&tab.url) {
                                     // Beside a filtered history page the records are its search results.
                                     let history_query_is_empty = library_state.history_query.trim().is_empty();
@@ -1244,7 +1252,7 @@ fn render_start_page(
                     }
                 };
                 let link = |text: &str| egui::Button::new(RichText::new(text).color(palette.muted)).fill(Color32::TRANSPARENT);
-                for (label, url) in [(tr("История", "History"), "wooble://history"), (tr("Закладки", "Bookmarks"), "wooble://bookmarks")] {
+                for (label, url) in [(tr("История", "History"), "wooble://history"), (tr("Закладки", "Bookmarks"), "wooble://bookmarks"), (tr("Пароли", "Passwords"), "wooble://passwords")] {
                     fit(ui, label);
                     if ui.add(link(label)).clicked() {
                         actions.push(ViewportAction::Navigate { tab_id: tab.id, url: url.into() });
@@ -1426,7 +1434,7 @@ fn is_start_page(url: &str) -> bool {
 }
 
 fn is_library_page(url: &str) -> bool {
-    matches!(url, "wooble://history" | "wooble://bookmarks")
+    matches!(url, "wooble://history" | "wooble://bookmarks" | "wooble://passwords")
 }
 
 fn render_empty_state(ui: &mut Ui, palette: &UiPalette, actions: &mut Vec<ViewportAction>) {

@@ -402,6 +402,10 @@ pub trait WebEngineBackend {
     /// Register CSS/JS content to inject early during page load (`UserContentManager` + `UserScript`).
     fn set_early_page_content(&mut self, _tab_id: u64, _content: Vec<PageInjection>) {}
     fn inject_page_content(&mut self, _tab_id: u64, _url: &str, _content: Vec<PageInjection>) {}
+    /// Run JavaScript on the page and receive the text it returns. Nothing arrives after an error.
+    fn run_page_script(&mut self, _tab_id: u64, _source: String) -> Option<std::sync::mpsc::Receiver<String>> {
+        None
+    }
     fn find_in_page(
         &mut self,
         _tab_id: u64,

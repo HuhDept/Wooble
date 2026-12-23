@@ -782,6 +782,11 @@ pub(super) enum WorkerCommand {
         query: String,
         direction: WireFindDirection,
     },
+    RunPageScript {
+        request_id: u64,
+        tab_id: u64,
+        source: String,
+    },
     ClearHttpCache,
     TriggerMemoryPressure,
     PauseMedia {
@@ -823,6 +828,11 @@ pub(super) enum WorkerMessage {
         request_id: u64,
         current: usize,
         total: usize,
+    },
+    /// `None` when the script failed.
+    ScriptResult {
+        request_id: u64,
+        text: Option<String>,
     },
     ViewState {
         pending_activity: bool,

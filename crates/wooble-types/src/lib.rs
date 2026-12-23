@@ -199,6 +199,13 @@ pub struct PaletteCommand {
     pub action: Action,
 }
 
+/// Workspace that the user declares. Without a color it takes one by its position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceConfig {
+    pub name: String,
+    pub color: Option<Color>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchEngine {
     /// Typed before the query in the address bar. Empty for the engine used without a keyword.
@@ -263,6 +270,16 @@ pub trait ScriptEngine {
     fn reload(&mut self, source: &str) -> Result<(), Vec<LangDiagnostic>>;
     fn source(&self) -> &str;
     fn theme(&self) -> &ThemeConfig;
+    /// Choose between the `light` and `dark` themes of the script. Kept across reloads.
+    fn set_system_dark(&mut self, _dark: bool) {}
+    /// `Some(dark)` while a `light` or `dark` theme is in use, `None` for the plain one.
+    fn theme_mode(&self) -> Option<bool> {
+        None
+    }
+    /// The script has a `light` or a `dark` theme.
+    fn has_system_themes(&self) -> bool {
+        false
+    }
     /// Show `theme` until the next reload without touching the source.
     fn preview_theme(&mut self, _theme: ThemeConfig) {}
     fn status_bar(&self) -> StatusBarConfig {
@@ -274,6 +291,10 @@ pub trait ScriptEngine {
         &[]
     }
     fn search_engines(&self) -> &[SearchEngine] {
+        &[]
+    }
+    /// Empty when the script declares none.
+    fn workspaces(&self) -> &[WorkspaceConfig] {
         &[]
     }
     fn rule_count(&self) -> usize;

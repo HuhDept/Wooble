@@ -16,6 +16,7 @@ impl PrivateWorkerProxy {
             file_picker: None,
             events: Vec::new(),
             find_waiters: HashMap::new(),
+            script_waiters: HashMap::new(),
             next_find_id: 1,
             pending_activity: false,
             dark_mode: true,
@@ -270,6 +271,7 @@ impl PrivateWorkerProxy {
         self.select = None;
         self.file_picker = None;
         self.find_waiters.clear();
+        self.script_waiters.clear();
         self.pending_activity = false;
     }
 
@@ -613,6 +615,18 @@ impl PrivateWorkerProxy {
         Some(rx)
     }
 
+    pub(crate) fn run_page_script(&mut self, tab_id: u64, source: String) -> Option<Receiver<String>> {
+        if self.process.is_none() || !self.slots.contains_key(&tab_id) {
+            return None;
+        }
+        let request_id = self.next_find_id;
+        self.next_find_id += 1;
+        let (tx, rx) = mpsc::channel();
+        self.script_waiters.insert(request_id, tx);
+        self.send(WorkerCommand::RunPageScript { request_id, tab_id, source });
+        Some(rx)
+    }
+
     pub(crate) fn clear_http_cache(&mut self) {
         if self.process.is_some() {
             self.send(WorkerCommand::ClearHttpCache);
@@ -711,6 +725,11 @@ impl PrivateWorkerProxy {
                 }) => {
                     if let Some(sender) = self.find_waiters.remove(&request_id) {
                         let _ = sender.send(PageFindResult { current, total });
+                    }
+                }
+                IncomingPacket::Message(WorkerMessage::ScriptResult { request_id, text }) => {
+                    if let Some((sender, text)) = self.script_waiters.remove(&request_id).zip(text) {
+                        let _ = sender.send(text);
                     }
                 }
                 IncomingPacket::Message(WorkerMessage::ViewState {

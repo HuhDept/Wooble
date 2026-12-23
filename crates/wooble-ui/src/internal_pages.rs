@@ -34,6 +34,7 @@ pub struct LibraryPageState {
     pub(crate) save_theme: Option<&'static str>,
     /// The built-in theme marked there as chosen.
     pub(crate) theme_in_use: Option<usize>,
+    pub(crate) passwords: crate::passwords::PasswordsPage,
     detected_browsers: Option<Vec<DetectedBrowserProfile>>,
     windows_registered: Option<bool>,
 }
@@ -74,6 +75,9 @@ pub(crate) enum LibraryAction {
     ExportBookmarks(&'static str),
     RegisterDefaultBrowser,
     DownloadFilterLists,
+    ShowPassword(wooble_core::Login),
+    DeletePassword(wooble_core::Login),
+    AskAboutPasswords(String),
 }
 
 /// Render a reusable 1-click "Import from Chrome / Edge" menu button.
@@ -615,6 +619,9 @@ pub(crate) fn apply_library_actions(
             LibraryAction::DeleteHistory(url) => core.delete_history_entry(&url),
             LibraryAction::ClearHistory => core.clear_all_history(),
             LibraryAction::ClearSiteData => core.clear_site_data(),
+            LibraryAction::ShowPassword(login) => core.show_password(&login),
+            LibraryAction::DeletePassword(login) => core.delete_login(&login),
+            LibraryAction::AskAboutPasswords(origin) => core.never_save_logins(&origin, false),
             LibraryAction::DeleteBookmark(url) => core.delete_bookmark_entry(&url),
             LibraryAction::EditBookmark { url, details } => {
                 core.edit_bookmark_entry(&url, details);

@@ -16,7 +16,9 @@ A lightweight native Windows browser written in Rust. Pages are rendered by a pa
 - Private tabs in a separate process with a temporary profile.
 - Workspaces, split view, command palette (`Ctrl+K`), reader mode (`Alt+R`), full-text history search.
 - Import of bookmarks and history from Chrome, Edge, Brave and other Chromium browsers.
-- Settings with ready-made themes, colors, tab layouts and memory limits (`Ctrl+E`), saved to the same file you can edit by hand.
+- Settings with ready-made themes, colors, your own workspaces, shortcuts, packs and memory limits (`Ctrl+E`), saved to the same file you can edit by hand. The theme can follow Windows.
+- Hide any element of a page with a right-click, or write your own CSS for a site.
+- Saved passwords, encrypted by Windows and filled in on your click.
 - Themes, shortcuts, own commands and search engines, request rules and per-site zoom, CSS and JS in a [`wooble.wbl`](docs/WOOBLE-LANG.md) file that reloads on save.
 
 The interface follows the Windows display language: Russian or English, and English for any other. Measurements against Chrome are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -24,7 +26,7 @@ The interface follows the Windows display language: Russian or English, and Engl
 ## Limitations
 
 - Windows 10 and 11, x64 only.
-- No sandbox, extensions, password manager or sync.
+- No sandbox, extensions or sync.
 - The builds are not signed, so SmartScreen may warn about them.
 
 ## Install

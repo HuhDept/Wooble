@@ -4,6 +4,7 @@
 pub mod default_browser;
 pub mod downloads;
 pub mod filters;
+mod logins;
 pub mod network;
 pub mod ram;
 mod address;
@@ -24,7 +25,7 @@ use wooble_engine::{
 };
 use wooble_types::{
     Action, MemoryPolicy, RequestInfo, RuleDecision, ScriptEngine, SearchEngine, TabOpenFilter, TabSnapshot,
-    extract_host, glob_match, tr,
+    WorkspaceConfig, extract_host, glob_match, tr,
 };
 
 use address::*;
@@ -32,11 +33,12 @@ pub use address::{derive_title, normalize_url_input};
 use tab_views::*;
 pub use network::{MAX_NETWORK_LOG, NetworkEvent, NetworkOutcome, NetworkShield};
 pub use ram::RamMonitor;
+pub use logins::{LoginAnswer, LoginOffer};
 pub use session::default_servo_profile_dir;
 pub use tab::{ACTIVE_TAB_RAM_MB, ClosedTab, HIBERNATED_TAB_RAM_MB, Tab, TabState, Workspace};
 pub use wooble_storage::{
     BookmarkDetails, BookmarkRecord, ChromiumImportSummary, DetectedBrowserProfile, HistoryEntry,
-    HistoryRecord, detect_chromium_profiles,
+    HistoryRecord, Login, detect_chromium_profiles,
 };
 
 /// Default duration for transient UI toast notifications.
@@ -171,6 +173,10 @@ pub struct BrowserCore {
     pub task_manager_open: bool,
     pub page_fullscreen_tab: Option<u64>,
     pub focus_address_bar_requested: bool,
+    /// The user wants to hide the element at this point of the tab, both in `0.0..=1.0`.
+    pub hide_element_requested: Option<(u64, f32, f32)>,
+    /// The user wants to edit the CSS of the site in the active tab.
+    pub site_css_requested: bool,
     pub dark_mode: bool,
     /// The `on tab.open` rules, for loads that start without a script at hand.
     tab_open_rules: Option<TabOpenFilter>,
@@ -180,6 +186,7 @@ pub struct BrowserCore {
     last_policy_sweep: Instant,
     last_pressure: Option<Pressure>,
     session: Option<session::SessionPersistence>,
+    logins: logins::Logins,
 }
 
 impl BrowserCore {
@@ -203,6 +210,8 @@ impl BrowserCore {
             task_manager_open: false,
             page_fullscreen_tab: None,
             focus_address_bar_requested: false,
+            hide_element_requested: None,
+            site_css_requested: false,
             dark_mode: true,
             tab_open_rules: None,
             recently_closed: Vec::new(),
@@ -211,6 +220,7 @@ impl BrowserCore {
             last_policy_sweep: Instant::now(),
             last_pressure: None,
             session: None,
+            logins: Default::default(),
         }
     }
 
