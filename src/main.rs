@@ -1672,6 +1672,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(core.tab(normal_tab).unwrap().title, "prev=none");
+        verify_servo_page_command(core, normal_tab);
 
         // 2. Open an in-window Private Workspace alongside normal tabs and visit the SAME origin.
         //    Because it runs in an isolated ephemeral `--private-engine` worker, it MUST NOT see
@@ -1702,6 +1703,7 @@ mod tests {
             core.engine.frame_buffer(priv_tab).is_some(),
             "in-window Private Workspace must stream rendered RGBA frames"
         );
+        verify_servo_page_command(core, priv_tab);
 
         // 3. Close Private Workspace (terminates ephemeral worker) and open a fresh one:
         //    'private-val' must be completely gone!
@@ -1748,6 +1750,25 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = std::net::TcpStream::connect(addr);
         server.join().unwrap();
+    }
+
+    /// A `command` changes the page that is open now, a private one through its own process.
+    #[cfg(feature = "servo-backend")]
+    fn verify_servo_page_command(core: &mut BrowserCore, tab_id: u64) {
+        use std::time::{Duration, Instant};
+
+        let script = WoobleRuntime::compile(r#"command "Recolor" => {
+            tab.inject_css("body { color: rgb(1, 2, 3) }")
+            tab.inject_js("document.title = 'command|' + getComputedStyle(document.body).color;")
+        }"#).unwrap();
+        core.activate_tab(tab_id);
+        core.apply_action(script.commands()[0].action.clone(), &script);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !core.tab(tab_id).unwrap().title.starts_with("command") {
+            core.tick(&script);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(core.tab(tab_id).unwrap().title, "command|rgb(1, 2, 3)");
     }
 
     #[cfg(feature = "servo-backend")]

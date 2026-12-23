@@ -4,7 +4,7 @@ use wooble_types::LangDiagnostic;
 
 use crate::ast::{
     ActionCall, BinaryOp, BindDecl, Expr, ExprKind, FieldEntry, FieldValue, FileDecl, HookDecl, HookEvent,
-    Item, LetDecl, MemoryBlock, NamedArg, Program, ThemeBlock, UnaryOp,
+    Item, LetDecl, MemoryBlock, NamedArg, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp,
 };
 use crate::lexer::{Span, Token, TokenKind, tokenize};
 
@@ -113,8 +113,18 @@ impl Parser {
         }
     }
 
+    /// `site`, `command`, `search`, `if` and `else` are words only where they fit, so a constant
+    /// may still have such a name.
+    fn at_word(&self, word: &str) -> bool {
+        matches!(&self.current().kind, TokenKind::Ident(name) if name == word)
+    }
+
+    fn at_declaration(&self, word: &str) -> bool {
+        self.at_word(word) && matches!(self.peek(1).kind, TokenKind::Str(_) | TokenKind::Ident(_) | TokenKind::LBracket)
+    }
+
     fn is_top_level_start(&self) -> bool {
-        matches!(
+        ["site", "command", "search"].iter().any(|word| self.at_declaration(word)) || matches!(
             self.current().kind,
             TokenKind::Let
                 | TokenKind::Theme
@@ -192,13 +202,16 @@ impl Parser {
                 TokenKind::On => self.parse_hook().map(Item::Hook),
                 TokenKind::Import => self.parse_file_decl().map(Item::Import),
                 TokenKind::Blocklist => self.parse_file_decl().map(Item::Blocklist),
+                _ if self.at_declaration("command") => self.parse_bind().map(Item::Command),
+                _ if self.at_declaration("search") => self.parse_search().map(Item::Search),
+                _ if self.at_declaration("site") => self.parse_site().map(Item::Site),
                 _ => {
                     let span = self.span();
                     let found = self.current().kind.describe();
                     self.error(
                         span,
                         format!(
-                            "unexpected {found} at top level (expected `let`, `theme`, `memory`, `on`, or `bind`)"
+                            "unexpected {found} at top level (expected `let`, `theme`, `memory`, `site`, `on`, `bind`, `command`, or `search`)"
                         ),
                     );
                     Err(())
@@ -352,9 +365,11 @@ impl Parser {
     }
 
     fn parse_bind(&mut self) -> Result<BindDecl, ()> {
-        let span = self.bump().span; // `bind`
+        let word = self.bump(); // `bind` or `command`
+        let span = word.span;
+        let expected = if word.kind == TokenKind::Bind { "key chord string" } else { "command title" };
         let chord_span = self.span();
-        let chord = match &self.current().kind {
+        let trigger = match &self.current().kind {
             TokenKind::Str(_) => {
                 let tok = self.bump();
                 let TokenKind::Str(s) = tok.kind else {
@@ -377,17 +392,44 @@ impl Parser {
             }
             other => {
                 let desc = other.describe();
-                self.error(chord_span, format!("expected key chord string, found {desc}"));
+                self.error(chord_span, format!("expected {expected}, found {desc}"));
                 return Err(());
             }
         };
         self.expect(&TokenKind::FatArrow)?;
-        let action = self.parse_action_call()?;
-        Ok(BindDecl {
-            chord,
-            action,
-            span,
-        })
+        let mut actions = Vec::new();
+        if self.current().kind == TokenKind::LBrace {
+            self.bump();
+            while self.current().kind != TokenKind::RBrace || actions.is_empty() {
+                actions.push(self.parse_action_call()?);
+                if self.current().kind == TokenKind::Comma {
+                    self.bump();
+                }
+            }
+            self.bump(); // `}`
+        } else {
+            actions.push(self.parse_action_call()?);
+        }
+        Ok(BindDecl { trigger, actions, span })
+    }
+
+    fn parse_search(&mut self) -> Result<SearchDecl, ()> {
+        self.bump(); // `search`
+        let first = self.parse_expr()?;
+        if self.current().kind != TokenKind::FatArrow {
+            return Ok(SearchDecl { keyword: None, url: first });
+        }
+        self.bump();
+        Ok(SearchDecl { keyword: Some(first), url: self.parse_expr()? })
+    }
+
+    fn parse_site(&mut self) -> Result<SiteBlock, ()> {
+        let span = self.bump().span; // `site`
+        let domains = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace)?;
+        let fields = self.parse_fields_block();
+        self.expect(&TokenKind::RBrace)?;
+        Ok(SiteBlock { domains, fields, span })
     }
 
     fn parse_hook(&mut self) -> Result<HookDecl, ()> {
@@ -439,6 +481,16 @@ impl Parser {
             None
         };
 
+        Ok(HookDecl {
+            event,
+            condition,
+            body: self.parse_body()?,
+            span,
+        })
+    }
+
+    /// `{ <statements> }`
+    fn parse_body(&mut self) -> Result<Vec<Stmt>, ()> {
         self.expect(&TokenKind::LBrace)?;
         let mut body = Vec::new();
         while !self.at_eof() && !matches!(self.current().kind, TokenKind::RBrace) {
@@ -446,7 +498,7 @@ impl Parser {
                 break;
             }
             let start_pos = self.pos;
-            match self.parse_action_call() {
+            match self.parse_stmt() {
                 Ok(stmt) => {
                     body.push(stmt);
                     if matches!(self.current().kind, TokenKind::Comma) {
@@ -462,13 +514,26 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RBrace)?;
+        Ok(body)
+    }
 
-        Ok(HookDecl {
-            event,
-            condition,
-            body,
-            span,
-        })
+    fn parse_stmt(&mut self) -> Result<Stmt, ()> {
+        if !self.at_word("if") {
+            return self.parse_action_call().map(Stmt::Call);
+        }
+        self.bump();
+        let condition = self.parse_expr()?;
+        let then = self.parse_body()?;
+        let mut otherwise = Vec::new();
+        if self.at_word("else") {
+            self.bump();
+            if self.at_word("if") {
+                otherwise.push(self.parse_stmt()?);
+            } else {
+                otherwise = self.parse_body()?;
+            }
+        }
+        Ok(Stmt::If { condition, then, otherwise })
     }
 
     fn parse_action_call(&mut self) -> Result<ActionCall, ()> {
@@ -560,7 +625,7 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, ()> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_sum()?;
         loop {
             let op = match self.current().kind {
                 TokenKind::EqEq => BinaryOp::Eq,
@@ -572,13 +637,26 @@ impl Parser {
                 _ => break,
             };
             let span = self.bump().span;
-            let right = self.parse_unary()?;
+            let right = self.parse_sum()?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
                     op,
                     right: Box::new(right),
                 },
+                span,
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_sum(&mut self) -> Result<Expr, ()> {
+        let mut left = self.parse_unary()?;
+        while self.current().kind == TokenKind::Plus {
+            let span = self.bump().span;
+            let right = self.parse_unary()?;
+            left = Expr {
+                kind: ExprKind::Binary { left: Box::new(left), op: BinaryOp::Add, right: Box::new(right) },
                 span,
             };
         }

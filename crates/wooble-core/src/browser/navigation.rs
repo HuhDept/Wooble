@@ -13,7 +13,7 @@ impl BrowserCore {
             return;
         }
 
-        let normalized = normalize_url_input(trimmed);
+        let normalized = normalize_url_input(trimmed, script.search_engines());
         let req = build_request_info(&normalized, "document", false);
         let (decision, req_actions) = script.eval_request(&req);
         let is_private = self.is_tab_private(tab_id);

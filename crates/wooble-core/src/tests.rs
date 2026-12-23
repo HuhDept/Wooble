@@ -75,6 +75,8 @@ impl ScriptEngine for MockScript {
                 Action::SetJs(false),
                 Action::Notify("JS disabled on news domain".into()),
             ]
+        } else if tab.host == "zoomed.test" {
+            vec![Action::SetZoom(130)]
         } else {
             vec![]
         }
@@ -506,6 +508,42 @@ fn back_leaves_an_address_the_engine_rewrote() {
         assert_eq!(core.tab(id).unwrap().url, expected);
     }
     assert!(!core.go_back(id));
+}
+
+#[test]
+fn a_command_runs_all_its_actions() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    core.open_tab("https://first.test/", &script);
+    core.apply_action(
+        Action::Many(vec![
+            Action::OpenWorkspace("dev".into()),
+            Action::OpenUrl("mail.test".into()),
+            Action::TogglePin,
+            Action::SetZoom(150),
+        ]),
+        &script,
+    );
+    let tab = core.active_tab().unwrap();
+    assert_eq!((tab.url.as_str(), tab.workspace_id, tab.pinned, tab.zoom_percent), ("https://mail.test", 1, true, 150));
+
+    core.apply_action(Action::OpenWorkspace("nowhere".into()), &script);
+    assert_eq!(core.active_workspace, 1);
+    assert!(core.toasts.last().unwrap().message.contains("nowhere"));
+}
+
+#[test]
+fn zoom_rules_work_after_a_link_to_another_site() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(LoadingEngine::default()));
+    let id = core.open_tab("https://plain.test/", &script);
+    core.drain_engine_events(&script);
+    for (url, zoom) in [("https://zoomed.test/", 130), ("https://plain.test/", 100)] {
+        let event = EngineEvent::UrlChanged { tab_id: id, url: url.into(), replaced: false };
+        core.engine = Box::new(LoadingEngine { events: vec![event], ..Default::default() });
+        core.drain_engine_events(&script);
+        assert_eq!(core.tab(id).unwrap().zoom_percent, zoom, "{url}");
+    }
 }
 
 #[test]

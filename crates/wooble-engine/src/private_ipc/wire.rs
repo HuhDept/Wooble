@@ -744,6 +744,11 @@ pub(super) enum WorkerCommand {
         tab_id: u64,
         zoom: f32,
     },
+    InjectPageContent {
+        tab_id: u64,
+        url: String,
+        content: Vec<WireInjection>,
+    },
     Resize {
         tab_id: u64,
         width: u32,

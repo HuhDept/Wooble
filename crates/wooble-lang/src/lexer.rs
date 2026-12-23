@@ -54,6 +54,7 @@ pub enum TokenKind {
     Lt,       // <
     Gt,       // >
     Bang,     // !
+    Plus,     // +
     Eq,       // =
     Dot,      // .
     Colon,    // :
@@ -99,6 +100,7 @@ impl TokenKind {
             TokenKind::Lt => "`<`",
             TokenKind::Gt => "`>`",
             TokenKind::Bang => "`!`",
+            TokenKind::Plus => "`+`",
             TokenKind::Eq => "`=`",
             TokenKind::Dot => "`.`",
             TokenKind::Colon => "`:`",
@@ -261,6 +263,10 @@ impl<'a> Lexer<'a> {
                         self.push_token(TokenKind::Gt, span);
                     }
                 }
+                b'+' => {
+                    self.bump_char();
+                    self.push_token(TokenKind::Plus, span);
+                }
                 b'.' => {
                     self.bump_char();
                     self.push_token(TokenKind::Dot, span);
@@ -370,7 +376,28 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// `"""…"""`: any number of lines, taken as they are, so CSS and scripts need no escapes.
+    fn lex_block_string(&mut self, span: Span) {
+        const QUOTES: &str = "\"\"\"";
+        self.pos += QUOTES.len();
+        self.col += QUOTES.len();
+        let start = self.pos;
+        while !self.src[self.pos..].starts_with(QUOTES) {
+            if self.bump_char().is_none() {
+                self.push_error(span, "unterminated `\"\"\"` string");
+                return;
+            }
+        }
+        let text = self.src[start..self.pos].to_owned();
+        self.pos += QUOTES.len();
+        self.col += QUOTES.len();
+        self.push_token(TokenKind::Str(text), span);
+    }
+
     fn lex_string(&mut self, span: Span) {
+        if self.src[self.pos..].starts_with("\"\"\"") {
+            return self.lex_block_string(span);
+        }
         self.bump_char(); // opening '"'
         let mut out = String::new();
         let mut closed = false;

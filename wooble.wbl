@@ -35,9 +35,14 @@ on tab.open where host.matches("*.news.*") {
     notify("JS disabled on heavy news domain")
 }
 
-on tab.open where host.matches("*.youtube.com") or host.matches("youtube.com") or host.matches("youtu.be") or host.matches("*.twitch.tv") or host.matches("twitch.tv") or host.matches("*.vimeo.com") or host.matches("vimeo.com") {
-    tab.set_renderer(gpu)
+site ["youtube.com", "youtu.be", "twitch.tv", "vimeo.com"] {
+    renderer: gpu
 }
+
+// More examples, all options are in docs/WOOBLE-LANG.md:
+// site "github.com" { zoom: 110 }
+// search "w" => "https://en.wikipedia.org/w/index.php?search=%s"
+// command "Morning" => { tabs.open("mail.google.com"), tabs.open("github.com") }
 
 on tab.idle(3m) where !tab.audio and !tab.pinned {
     tab.hibernate()

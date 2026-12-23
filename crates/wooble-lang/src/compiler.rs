@@ -3,14 +3,17 @@
 
 use std::collections::HashMap;
 
-use wooble_types::{Action, Color, KeyBinding, LangDiagnostic, MemoryPolicy, StatusBarConfig, TabLayout, ThemeConfig, TopbarStyle};
+use wooble_types::{
+    Action, Color, KeyBinding, LangDiagnostic, MemoryPolicy, PaletteCommand, SearchEngine, StatusBarConfig, TabLayout,
+    ThemeConfig, TopbarStyle,
+};
 
 use crate::ast::{
     ActionCall, BinaryOp, BindDecl, Expr, ExprKind, FieldValue, HookDecl, HookEvent, Item, LetDecl,
-    MemoryBlock, Program, ThemeBlock, UnaryOp,
+    MemoryBlock, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp,
 };
 use crate::lexer::Span;
-use crate::vm::{Chunk, Const, OpCode, PropId};
+use crate::vm::{Chunk, Const, MAX_TEXT, OpCode, PropId};
 
 /// A single compiled event hook ready for VM execution.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +28,8 @@ pub struct CompiledProgram {
     pub memory: MemoryPolicy,
     pub status_bar: StatusBarConfig,
     pub bindings: Vec<KeyBinding>,
+    pub commands: Vec<PaletteCommand>,
+    pub search_engines: Vec<SearchEngine>,
     pub request_hooks: Vec<CompiledHook>,
     pub tab_open_hooks: Vec<CompiledHook>,
     pub tab_idle_hooks: Vec<CompiledHook>,
@@ -83,6 +88,14 @@ impl ConstVal {
         }
     }
 
+    /// Text and numbers, for joining.
+    fn as_text(&self) -> Option<String> {
+        match self {
+            Self::Str(text) => Some(text.clone()),
+            other => other.as_f64().map(|number| number.to_string()),
+        }
+    }
+
     fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Int(i) => Some(*i as f64),
@@ -102,6 +115,8 @@ pub fn compile_program(program: &Program) -> Result<CompiledProgram, Vec<LangDia
             memory: compiler.memory,
             status_bar: compiler.status_bar,
             bindings: compiler.bindings,
+            commands: compiler.commands,
+            search_engines: compiler.search_engines,
             request_hooks: compiler.request_hooks,
             tab_open_hooks: compiler.tab_open_hooks,
             tab_idle_hooks: compiler.tab_idle_hooks,
@@ -118,6 +133,10 @@ struct Compiler {
     memory: MemoryPolicy,
     status_bar: StatusBarConfig,
     bindings: Vec<KeyBinding>,
+    commands: Vec<PaletteCommand>,
+    search_engines: Vec<SearchEngine>,
+    /// Hosts of `site` blocks with `sleep: false`.
+    awake: Vec<String>,
     request_hooks: Vec<CompiledHook>,
     tab_open_hooks: Vec<CompiledHook>,
     tab_idle_hooks: Vec<CompiledHook>,
@@ -133,6 +152,9 @@ impl Compiler {
             memory: MemoryPolicy::default(),
             status_bar: StatusBarConfig::default(),
             bindings: Vec::new(),
+            commands: Vec::new(),
+            search_engines: Vec::new(),
+            awake: Vec::new(),
             request_hooks: Vec::new(),
             tab_open_hooks: Vec::new(),
             tab_idle_hooks: Vec::new(),
@@ -156,13 +178,128 @@ impl Compiler {
                 Item::Theme(block) => self.compile_theme(block),
                 Item::Memory(block) => self.compile_memory(block),
                 Item::StatusBar(block) => self.compile_status_bar(block),
-                Item::Bind(decl) => self.compile_bind(decl),
+                Item::Bind(decl) => {
+                    if let Some((chord, action)) = self.compile_bind(decl, "bind key chord") {
+                        self.bindings.push(KeyBinding { chord, action });
+                    }
+                }
+                Item::Command(decl) => {
+                    if let Some((title, action)) = self.compile_bind(decl, "command title") {
+                        self.commands.push(PaletteCommand { title, action });
+                    }
+                }
+                Item::Search(decl) => self.compile_search(decl),
+                Item::Site(block) => self.compile_site(block),
                 Item::Hook(decl) => self.compile_hook(decl),
                 Item::Import(file) | Item::Blocklist(file) => {
                     self.error(file.span, "file directives require a saved .wbl configuration");
                 }
             }
         }
+        // At the end, because a later `memory` block replaces the whole policy.
+        self.memory.keep_alive.append(&mut self.awake);
+    }
+
+    /// `site "example.com" { zoom: 115 }` is an `on tab.open` hook for that domain.
+    fn compile_site(&mut self, block: &SiteBlock) {
+        let Some(domains) = self.eval_domains(&block.domains) else { return };
+        let mut body = Vec::new();
+        for field in &block.fields {
+            let context = format!("site.{}", field.key);
+            let FieldValue::Expr(value) = &field.value else {
+                self.error(field.key_span, format!("unexpected constructor call for `{context}`"));
+                continue;
+            };
+            let method = match field.key.as_str() {
+                "zoom" => "set_zoom",
+                "js" => "set_js",
+                "renderer" => "set_renderer",
+                "user_agent" => "set_user_agent",
+                "css" => "inject_css",
+                "script" => "inject_js",
+                "sleep" => {
+                    if self.eval_const_bool(value, &context) == Some(false) {
+                        for domain in &domains {
+                            self.awake.push(domain.clone());
+                            if !domain.contains('*') {
+                                self.awake.push(format!("*.{domain}"));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                other => {
+                    self.error(
+                        field.key_span,
+                        format!("unknown `site` field `{other}` (expected `zoom`, `js`, `css`, `script`, `sleep`, `renderer`, or `user_agent`)"),
+                    );
+                    continue;
+                }
+            };
+            body.push(Stmt::Call(ActionCall {
+                target: Some("tab".into()),
+                name: method.into(),
+                args: vec![value.clone()],
+                span: field.key_span,
+            }));
+        }
+        if body.is_empty() {
+            return;
+        }
+        let host = Expr { kind: ExprKind::Ident("host".into()), span: block.span };
+        let condition = ExprKind::MethodCall { receiver: Box::new(host), method: "in_domain".into(), args: vec![block.domains.clone()] };
+        self.compile_hook(&HookDecl {
+            event: HookEvent::TabOpen,
+            condition: Some(Expr { kind: condition, span: block.span }),
+            body,
+            span: block.span,
+        });
+    }
+
+    fn compile_search(&mut self, decl: &SearchDecl) {
+        let keyword = match &decl.keyword {
+            Some(expr) => {
+                let Some(keyword) = self.eval_const_str(expr, "search keyword") else { return };
+                if keyword.is_empty() || keyword.contains(char::is_whitespace) {
+                    self.error(expr.span, "search keyword must be one word, without spaces");
+                    return;
+                }
+                keyword
+            }
+            None => String::new(),
+        };
+        let Some(url) = self.eval_const_str(&decl.url, "search address") else { return };
+        if !(url.starts_with("https://") || url.starts_with("http://")) || !url.contains("%s") {
+            self.error(decl.url.span, "search address must start with `https://` and have `%s` in place of the query");
+            return;
+        }
+        self.search_engines.push(SearchEngine { keyword, url });
+    }
+
+    /// A string or a list of strings.
+    fn eval_const_strings(&mut self, expr: &Expr, label: &str) -> Option<Vec<String>> {
+        let items = match self.eval_const(expr)? {
+            ConstVal::List(items) => items,
+            item => vec![item],
+        };
+        let mut strings = Vec::with_capacity(items.len());
+        for item in items {
+            let ConstVal::Str(text) = item else {
+                self.error(expr.span, format!("{label} expects a string or a list of strings, found {}", item.type_name()));
+                return None;
+            };
+            strings.push(text);
+        }
+        Some(strings)
+    }
+
+    fn eval_domains(&mut self, expr: &Expr) -> Option<Vec<String>> {
+        let domains = self.eval_const_strings(expr, "domain")?;
+        if domains.iter().any(|domain| domain.is_empty() || domain.contains(|c: char| c == '/' || c.is_whitespace())) {
+            self.error(expr.span, "expected a domain like `example.com`, without `https://` and a path");
+            return None;
+        }
+        Some(domains.iter().map(|domain| domain.to_lowercase()).collect())
     }
 
     fn compile_status_bar(&mut self, block: &MemoryBlock) {
@@ -242,6 +379,24 @@ impl Compiler {
                             None
                         }
                     },
+                    BinaryOp::Add => {
+                        let joined = match (&l, &r) {
+                            (ConstVal::Str(a), b) => b.as_text().map(|b| format!("{a}{b}")),
+                            (a, ConstVal::Str(b)) => a.as_text().map(|a| format!("{a}{b}")),
+                            _ => None,
+                        };
+                        match joined {
+                            Some(text) if text.len() <= MAX_TEXT => Some(ConstVal::Str(text)),
+                            Some(_) => {
+                                self.error(expr.span, "text is too long");
+                                None
+                            }
+                            None => {
+                                self.error(expr.span, format!("`+` joins text, found {} and {}", l.type_name(), r.type_name()));
+                                None
+                            }
+                        }
+                    }
                     BinaryOp::Eq | BinaryOp::Ne => {
                         let eq = match (&l, &r) {
                             (ConstVal::Str(a), ConstVal::Str(b)) => a == b,
@@ -654,36 +809,53 @@ impl Compiler {
         self.memory = policy;
     }
 
-    fn compile_bind(&mut self, decl: &BindDecl) {
-        let Some(chord) = self.eval_const_str(&decl.chord, "bind key chord") else {
-            return;
-        };
-        if chord.is_empty() {
-            self.error(decl.chord.span, "bind key chord cannot be empty");
-            return;
+    /// The chord or title of a `bind` or `command`, and what it does.
+    fn compile_bind(&mut self, decl: &BindDecl, label: &str) -> Option<(String, Action)> {
+        let trigger = self.eval_const_str(&decl.trigger, label)?;
+        if trigger.is_empty() {
+            self.error(decl.trigger.span, format!("{label} cannot be empty"));
+            return None;
         }
-
-        let Some(action) = self.compile_bind_action(&decl.action) else {
-            return;
-        };
-
-        self.bindings.push(KeyBinding { chord, action });
+        let mut actions: Vec<Action> = decl.actions.iter().filter_map(|call| self.compile_bind_action(call)).collect();
+        let action = if actions.len() == 1 { actions.remove(0) } else { Action::Many(actions) };
+        Some((trigger, action))
     }
 
     fn compile_bind_action(&mut self, call: &ActionCall) -> Option<Action> {
         let target = call.target.as_deref();
         let name = call.name.as_str();
 
-        if target.is_none() && name == "notify" {
-            if call.args.len() != 1 {
-                self.error(
-                    call.span,
-                    format!("`notify` expects 1 string argument, found {}", call.args.len()),
-                );
+        let full_name = match target {
+            Some(t) => format!("{t}.{name}"),
+            None => name.to_string(),
+        };
+
+        if let "notify" | "tabs.open" | "workspace.open" | "tab.set_zoom" | "tab.set_js" | "tab.inject_css" | "tab.inject_js" = full_name.as_str() {
+            let [arg] = call.args.as_slice() else {
+                self.error(call.span, format!("`{full_name}()` expects 1 argument, found {}", call.args.len()));
                 return None;
-            }
-            let msg = self.eval_const_str(&call.args[0], "`notify` message")?;
-            return Some(Action::Notify(msg));
+            };
+            let label = format!("{full_name}()");
+            return match name {
+                "set_zoom" => match self.eval_const(arg)? {
+                    ConstVal::Int(percent @ 50..=300) => Some(Action::SetZoom(percent as u16)),
+                    _ => {
+                        self.error(arg.span, "`tab.set_zoom()` expects an integer percentage from 50 to 300");
+                        None
+                    }
+                },
+                "set_js" => self.eval_const_bool(arg, &label).map(Action::SetJs),
+                _ => {
+                    let text = self.eval_const_str(arg, &format!("`{label}`"))?;
+                    Some(match full_name.as_str() {
+                        "notify" => Action::Notify(text),
+                        "tabs.open" => Action::OpenUrl(text),
+                        "workspace.open" => Action::OpenWorkspace(text),
+                        "tab.inject_css" => Action::InjectCss(text),
+                        _ => Action::InjectJs(text),
+                    })
+                }
+            };
         }
 
         let zero_arg_action = match (target, name) {
@@ -695,6 +867,7 @@ impl Compiler {
             (Some("tabs"), "reopen") => Some(Action::ReopenClosedTab),
             (Some("tabs"), "next") => Some(Action::NextTab),
             (Some("tabs"), "prev") => Some(Action::PrevTab),
+            (Some("tabs"), "pin_toggle") => Some(Action::TogglePin),
             (Some("view"), "split_toggle") => Some(Action::ToggleSplitView),
             (Some("view"), "sidebar_toggle") => Some(Action::ToggleSidebar),
             (Some("view"), "zen_toggle") => Some(Action::ToggleZenMode),
@@ -715,21 +888,13 @@ impl Compiler {
             if !call.args.is_empty() {
                 self.error(
                     call.span,
-                    format!(
-                        "`{}.{name}()` takes 0 arguments, found {}",
-                        target.unwrap_or(""),
-                        call.args.len()
-                    ),
+                    format!("`{full_name}()` takes 0 arguments, found {}", call.args.len()),
                 );
                 return None;
             }
             return Some(action);
         }
 
-        let full_name = match target {
-            Some(t) => format!("{t}.{name}"),
-            None => name.to_string(),
-        };
         self.error(call.span, format!("unknown bind action `{full_name}()`"));
         None
     }
@@ -766,29 +931,13 @@ impl Compiler {
         };
 
         if let Some(cond) = &hook.condition {
-            if let Some(ty) = self.compile_expr(&mut chunk, cond, hook_kind) {
-                if ty != ExprType::Bool {
-                    self.error(
-                        cond.span,
-                        format!(
-                            "`where` condition must evaluate to a boolean, found {}",
-                            ty.name()
-                        ),
-                    );
-                } else {
-                    skip_jumps.push(chunk.emit_jump(OpCode::JumpIfFalse));
-                }
-            }
+            skip_jumps.extend(self.compile_condition(&mut chunk, cond, "where", hook_kind));
         }
 
-        for stmt in &hook.body {
-            self.compile_hook_stmt(&mut chunk, stmt, hook_kind);
-        }
+        self.compile_body(&mut chunk, &hook.body, hook_kind);
 
         for jump in skip_jumps {
-            if let Err(msg) = chunk.patch_jump(jump) {
-                self.error(hook.span, msg);
-            }
+            self.patch_jump(&mut chunk, Some(jump), hook.span);
         }
         chunk.emit_op(OpCode::Halt);
 
@@ -798,6 +947,39 @@ impl Compiler {
             HookKind::Request => self.request_hooks.push(compiled),
             HookKind::TabOpen => self.tab_open_hooks.push(compiled),
             HookKind::TabIdle => self.tab_idle_hooks.push(compiled),
+        }
+    }
+
+    /// Compile a condition and the jump taken when it is false.
+    fn compile_condition(&mut self, chunk: &mut Chunk, cond: &Expr, word: &str, hook_kind: HookKind) -> Option<usize> {
+        let ty = self.compile_expr(chunk, cond, hook_kind)?;
+        if ty != ExprType::Bool {
+            self.error(cond.span, format!("`{word}` condition must evaluate to a boolean, found {}", ty.name()));
+            return None;
+        }
+        Some(chunk.emit_jump(OpCode::JumpIfFalse))
+    }
+
+    fn compile_body(&mut self, chunk: &mut Chunk, body: &[Stmt], hook_kind: HookKind) {
+        for stmt in body {
+            match stmt {
+                Stmt::Call(call) => self.compile_hook_stmt(chunk, call, hook_kind),
+                Stmt::If { condition, then, otherwise } => {
+                    let to_else = self.compile_condition(chunk, condition, "if", hook_kind);
+                    self.compile_body(chunk, then, hook_kind);
+                    let to_end = (!otherwise.is_empty()).then(|| chunk.emit_jump(OpCode::Jump));
+                    self.patch_jump(chunk, to_else, condition.span);
+                    self.compile_body(chunk, otherwise, hook_kind);
+                    self.patch_jump(chunk, to_end, condition.span);
+                }
+            }
+        }
+    }
+
+    /// Point `jump` at the next instruction.
+    fn patch_jump(&mut self, chunk: &mut Chunk, jump: Option<usize>, span: Span) {
+        if let Some(Err(message)) = jump.map(|jump| chunk.patch_jump(jump)) {
+            self.error(span, message);
         }
     }
 
@@ -1234,7 +1416,7 @@ impl Compiler {
             } => {
                 let recv_ty = self.compile_expr(chunk, receiver, hook_kind)?;
                 match method.as_str() {
-                    "matches" | "contains" | "starts_with" | "ends_with" => {
+                    "matches" | "contains" | "starts_with" | "ends_with" | "in_domain" => {
                         if recv_ty != ExprType::Str {
                             self.error(
                                 expr.span,
@@ -1255,7 +1437,24 @@ impl Compiler {
                             );
                             return None;
                         }
-                        let arg_ty = self.compile_expr(chunk, &args[0], hook_kind)?;
+                        let is_list = match &args[0].kind {
+                            ExprKind::List(_) => true,
+                            ExprKind::Ident(name) => matches!(self.consts.get(name), Some(ConstVal::List(_))),
+                            _ => false,
+                        };
+                        let arg_ty = if method == "in_domain" || is_list {
+                            let patterns = if method == "in_domain" {
+                                self.eval_domains(&args[0])?
+                            } else {
+                                self.eval_const_strings(&args[0], &format!("`.{method}()`"))?
+                            };
+                            let idx = self.add_const(chunk, Const::List(patterns), args[0].span)?;
+                            chunk.emit_op(OpCode::LoadConst);
+                            chunk.emit_u16(idx);
+                            ExprType::Str
+                        } else {
+                            self.compile_expr(chunk, &args[0], hook_kind)?
+                        };
                         if arg_ty != ExprType::Str {
                             self.error(
                                 args[0].span,
@@ -1271,10 +1470,23 @@ impl Compiler {
                             "contains" => OpCode::Contains,
                             "starts_with" => OpCode::StartsWith,
                             "ends_with" => OpCode::EndsWith,
+                            "in_domain" => OpCode::InDomain,
                             _ => unreachable!(),
                         };
                         chunk.emit_op(op);
                         Some(ExprType::Bool)
+                    }
+                    "replace" => {
+                        let mut types = vec![recv_ty];
+                        for arg in args {
+                            types.push(self.compile_expr(chunk, arg, hook_kind)?);
+                        }
+                        if types != [ExprType::Str; 3] {
+                            self.error(expr.span, "`.replace()` is called on a string and expects 2 strings: what to replace and with what");
+                            return None;
+                        }
+                        chunk.emit_op(OpCode::Replace);
+                        Some(ExprType::Str)
                     }
                     "is_tracker" => {
                         if recv_ty != ExprType::Str {
@@ -1319,6 +1531,16 @@ impl Compiler {
                 Some(ExprType::Bool)
             }
             ExprKind::Binary { left, op, right } => match op {
+                BinaryOp::Add => {
+                    let lty = self.compile_expr(chunk, left, hook_kind)?;
+                    let rty = self.compile_expr(chunk, right, hook_kind)?;
+                    if !matches!((lty, rty), (ExprType::Str, ExprType::Str | ExprType::Number) | (ExprType::Number, ExprType::Str)) {
+                        self.error(expr.span, format!("`+` joins text, found {} and {}", lty.name(), rty.name()));
+                        return None;
+                    }
+                    chunk.emit_op(OpCode::Concat);
+                    Some(ExprType::Str)
+                }
                 BinaryOp::And => {
                     let lty = self.compile_expr(chunk, left, hook_kind)?;
                     if lty != ExprType::Bool {

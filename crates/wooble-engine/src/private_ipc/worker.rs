@@ -134,6 +134,9 @@ pub fn run_private_worker_loop(
                 WorkerCommand::GoBack { tab_id } => engine.go_back(tab_id),
                 WorkerCommand::GoForward { tab_id } => engine.go_forward(tab_id),
                 WorkerCommand::SetPageZoom { tab_id, zoom } => engine.set_page_zoom(tab_id, zoom),
+                WorkerCommand::InjectPageContent { tab_id, url, content } => {
+                    engine.inject_page_content(tab_id, &url, content.into_iter().map(PageInjection::from).collect());
+                }
                 WorkerCommand::Resize {
                     tab_id,
                     width,

@@ -13,8 +13,8 @@ pub mod vm;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wooble_types::{
-    Action, CosmeticFilter, KeyBinding, LangDiagnostic, MemoryPolicy, RequestFilter, RequestInfo,
-    RuleDecision, ScriptEngine, StatusBarConfig, TabOpenFilter, TabSnapshot, ThemeConfig,
+    Action, CosmeticFilter, KeyBinding, LangDiagnostic, MemoryPolicy, PaletteCommand, RequestFilter, RequestInfo,
+    RuleDecision, ScriptEngine, SearchEngine, StatusBarConfig, TabOpenFilter, TabSnapshot, ThemeConfig,
 };
 
 use crate::compiler::{CompiledHook, compile_program};
@@ -57,9 +57,14 @@ on tab.open where host.matches("*.news.*") {
     notify("JS disabled on heavy news domain")
 }
 
-on tab.open where host.matches("*.youtube.com") or host.matches("youtube.com") or host.matches("youtu.be") or host.matches("*.twitch.tv") or host.matches("twitch.tv") or host.matches("*.vimeo.com") or host.matches("vimeo.com") {
-    tab.set_renderer(gpu)
+site ["youtube.com", "youtu.be", "twitch.tv", "vimeo.com"] {
+    renderer: gpu
 }
+
+// More examples, all options are in docs/WOOBLE-LANG.md:
+// site "github.com" { zoom: 110 }
+// search "w" => "https://en.wikipedia.org/w/index.php?search=%s"
+// command "Morning" => { tabs.open("mail.google.com"), tabs.open("github.com") }
 
 on tab.idle(3m) where !tab.audio and !tab.pinned {
     tab.hibernate()
@@ -96,6 +101,8 @@ pub struct WoobleRuntime {
     memory: MemoryPolicy,
     status_bar: StatusBarConfig,
     bindings: Vec<KeyBinding>,
+    commands: Vec<PaletteCommand>,
+    search_engines: Vec<SearchEngine>,
     request_hooks: Vec<CompiledHook>,
     tab_open_hooks: Vec<CompiledHook>,
     tab_idle_hooks: Vec<CompiledHook>,
@@ -127,6 +134,8 @@ impl WoobleRuntime {
             memory: compiled.memory,
             status_bar: compiled.status_bar,
             bindings: compiled.bindings,
+            commands: compiled.commands,
+            search_engines: compiled.search_engines,
             request_hooks: compiled.request_hooks,
             tab_open_hooks: compiled.tab_open_hooks,
             tab_idle_hooks: compiled.tab_idle_hooks,
@@ -188,6 +197,14 @@ impl ScriptEngine for WoobleRuntime {
         &self.bindings
     }
 
+    fn commands(&self) -> &[PaletteCommand] {
+        &self.commands
+    }
+
+    fn search_engines(&self) -> &[SearchEngine] {
+        &self.search_engines
+    }
+
     fn rule_count(&self) -> usize {
         self.request_hooks.len() + self.tab_open_hooks.len() + self.tab_idle_hooks.len()
     }
@@ -204,19 +221,7 @@ impl ScriptEngine for WoobleRuntime {
         for hook in &self.request_hooks {
             let actions = vm::execute(&hook.chunk, &ctx).into_actions();
             for action in actions {
-                match &action {
-                    Action::BlockRequest => decision = Some(RuleDecision::Block),
-                    Action::AllowRequest => decision = Some(RuleDecision::Allow),
-                    Action::Redirect(target) => {
-                        decision = Some(RuleDecision::Redirect(target.clone()));
-                    }
-                    Action::StripTracking => {
-                        if let Some(cleaned) = strip_tracking(&req.url) {
-                            decision = Some(RuleDecision::Redirect(cleaned));
-                        }
-                    }
-                    _ => {}
-                }
+                decision = decision.or_else(|| request_decision(&action, req));
                 all_actions.push(action);
             }
             if decision.is_some() {
@@ -261,16 +266,8 @@ impl ScriptEngine for WoobleRuntime {
             let ctx = EvalContext::Request(req);
             for hook in &hooks {
                 for action in vm::execute(&hook.chunk, &ctx).into_actions() {
-                    match action {
-                        Action::BlockRequest => return RuleDecision::Block,
-                        Action::AllowRequest => return RuleDecision::Allow,
-                        Action::Redirect(target) => return RuleDecision::Redirect(target),
-                        Action::StripTracking => {
-                            if let Some(cleaned) = strip_tracking(&req.url) {
-                                return RuleDecision::Redirect(cleaned);
-                            }
-                        }
-                        _ => {}
+                    if let Some(decision) = request_decision(&action, req) {
+                        return decision;
                     }
                 }
             }
@@ -325,6 +322,18 @@ impl ScriptEngine for WoobleRuntime {
             self.domains.blocked_count() + self.managed_domains.blocked_count(),
             self.domains.cosmetic_count() + self.managed_domains.cosmetic_count(),
         )
+    }
+}
+
+/// What `action` decides about `req`. The first decision of a rule is the one in force.
+fn request_decision(action: &Action, req: &RequestInfo) -> Option<RuleDecision> {
+    match action {
+        Action::BlockRequest => Some(RuleDecision::Block),
+        Action::AllowRequest => Some(RuleDecision::Allow),
+        // A page redirected to itself would load forever.
+        Action::Redirect(target) => (*target != req.url).then(|| RuleDecision::Redirect(target.clone())),
+        Action::StripTracking => strip_tracking(&req.url).map(RuleDecision::Redirect),
+        _ => None,
     }
 }
 
@@ -569,6 +578,181 @@ mod tests {
         );
         assert!(rt.eval_tab_idle(&sample_tab("example.com", 500, true, false, true)).is_empty());
         assert!(rt.eval_tab_idle(&sample_tab("example.com", 500, false, true, true)).is_empty());
+    }
+
+    #[test]
+    fn site_blocks_set_up_a_domain_and_its_subdomains() {
+        let rt = WoobleRuntime::compile(r#"
+let video = ["youtube.com", "music.*"]
+site "GitHub.com" {
+    zoom: 115
+    js: false
+    css: """
+        body::before { content: "\201C"; }
+    """
+    script: "go()"
+    user_agent: "UA"
+}
+site video { renderer: gpu, sleep: false }
+site "awake.test" { sleep: false }
+memory { keep_alive: ["localhost"] }
+"#).unwrap();
+        let open = |host: &str| rt.eval_tab_open(&sample_tab(host, 0, false, false, true));
+        let github = vec![
+            Action::SetZoom(115),
+            Action::SetJs(false),
+            Action::InjectCss("\n        body::before { content: \"\\201C\"; }\n    ".into()),
+            Action::InjectJs("go()".into()),
+            Action::SetUserAgent("UA".into()),
+        ];
+        assert_eq!(open("github.com"), github);
+        assert_eq!(open("gist.github.com"), github);
+        assert!(open("notgithub.com").is_empty());
+        assert_eq!(open("music.example").len(), 1);
+        assert_eq!(open("m.youtube.com").len(), 1);
+        assert!(open("awake.test").is_empty());
+        assert_eq!(rt.rule_count(), 2);
+        assert_eq!(
+            rt.memory_policy().keep_alive,
+            ["localhost", "youtube.com", "*.youtube.com", "music.*", "awake.test", "*.awake.test"]
+        );
+    }
+
+    #[test]
+    fn hooks_branch_with_if_and_else() {
+        let rt = WoobleRuntime::compile(r#"
+on request where resource_type.matches(["image", "media"]) {
+    if host.in_domain("cdn.test") { allow() }
+    else if is_third_party and path.ends_with([".gif", ".mp4"]) { block(), notify("Blocked " + host) }
+    else { if path == "/" { redirect("https://home.test/") } }
+    block()
+}
+"#).unwrap();
+        let filter = rt.snapshot_request_filter().unwrap();
+        let home = RuleDecision::Redirect("https://home.test/".into());
+        for (host, path, kind, third_party, expected) in [
+            ("a.cdn.test", "/x.gif", "image", true, RuleDecision::Allow),
+            ("ads.test", "/x.gif", "image", true, RuleDecision::Block),
+            ("own.test", "/", "media", false, home),
+            ("own.test", "/x.gif", "media", false, RuleDecision::Block),
+            ("own.test", "/x.gif", "script", false, RuleDecision::Allow),
+        ] {
+            let req = sample_req(host, path, kind, third_party);
+            assert_eq!(rt.eval_request(&req).0, expected, "{host}{path}");
+            assert_eq!(filter(&req), expected, "{host}{path}");
+        }
+        let blocked = rt.eval_request(&sample_req("ads.test", "/x.gif", "image", true)).1;
+        assert!(blocked.contains(&Action::Notify("Blocked ads.test".into())));
+    }
+
+    #[test]
+    fn text_is_joined_and_replaced() {
+        let rt = WoobleRuntime::compile(r#"
+let old = "old." + "reddit.com"
+on request where host.in_domain("reddit.com") { redirect(url.replace("www.reddit.com", old)) }
+on tab.idle where tab.host == "a.test" { notify(tab.host + ": " + tab.idle_secs + " s") }
+"#).unwrap();
+        let filter = rt.snapshot_request_filter().unwrap();
+        let old = RuleDecision::Redirect("https://old.reddit.com/r/rust/?sort=new".into());
+        let page = sample_req("www.reddit.com", "/r/rust/?sort=new", "document", false);
+        assert_eq!((rt.eval_request(&page).0, filter(&page)), (old.clone(), old));
+        // The rule fits the new address too, but a redirect to the same address would never end.
+        let page = sample_req("old.reddit.com", "/r/rust/", "document", false);
+        assert_eq!((rt.eval_request(&page).0, filter(&page)), (RuleDecision::Allow, RuleDecision::Allow));
+        assert_eq!(rt.eval_tab_idle(&sample_tab("a.test", 7, false, false, true)), vec![Action::Notify("a.test: 7 s".into())]);
+    }
+
+    #[test]
+    fn text_cannot_grow_without_a_limit() {
+        let doubled = |lines: usize| (1..=lines).map(|n| format!("let a{n} = a{} + a{}\n", n - 1, n - 1)).collect::<String>();
+        let source = format!("let a0 = \"0123456789abcdef\"\n{}", doubled(40));
+        let errors = WoobleRuntime::compile(&source).unwrap_err();
+        assert!(errors[0].message.contains("too long"), "{errors:?}");
+
+        let source = format!(
+            "let a0 = \"0123456789abcdef\"\n{}on tab.idle {{ notify(tab.host.replace(\"\", a14).replace(\"0\", a14)) }}",
+            doubled(14)
+        );
+        let rt = WoobleRuntime::compile(&source).unwrap();
+        assert!(rt.eval_tab_idle(&sample_tab("a.test", 1, false, false, true)).is_empty());
+    }
+
+    #[test]
+    fn binds_and_commands_run_several_actions() {
+        let rt = WoobleRuntime::compile(r#"
+let mail = "mail.test"
+bind "Ctrl+1" => tabs.open(mail)
+bind "Ctrl+2" => { workspace.open("Dev") tabs.open(mail), tabs.pin_toggle() }
+command "Big text" => { tab.set_zoom(150), tab.set_js(false) }
+command "Dark page" => tab.inject_js("""document.body.style.filter = "invert(1)";""")
+search "https://ya.ru/search/?text=%s"
+search "w" => "https://ru.wikipedia.org/w/index.php?search=%s"
+"#).unwrap();
+        let actions: Vec<_> = rt.bindings().iter().map(|bind| bind.action.clone()).collect();
+        let open = Action::OpenUrl("mail.test".into());
+        assert_eq!(actions, [open.clone(), Action::Many(vec![Action::OpenWorkspace("Dev".into()), open, Action::TogglePin])]);
+        let commands: Vec<_> = rt.commands().iter().map(|command| (command.title.as_str(), command.action.clone())).collect();
+        assert_eq!(commands, [
+            ("Big text", Action::Many(vec![Action::SetZoom(150), Action::SetJs(false)])),
+            ("Dark page", Action::InjectJs(r#"document.body.style.filter = "invert(1)";"#.into())),
+        ]);
+        let engines: Vec<_> = rt.search_engines().iter().map(|engine| engine.keyword.as_str()).collect();
+        assert_eq!(engines, ["", "w"]);
+    }
+
+    #[test]
+    fn words_of_new_blocks_are_still_free_names() {
+        let rt = WoobleRuntime::compile(r#"
+let site = "a.test"
+let search = "https://s.test/?q=%s"
+let command = "Go"
+let if = 120
+site site { zoom: if }
+search search
+command command => tabs.open(site)
+on tab.open where host == site { notify(command) }
+"#).unwrap();
+        assert_eq!(
+            rt.eval_tab_open(&sample_tab("a.test", 0, false, false, true)),
+            vec![Action::SetZoom(120), Action::Notify("Go".into())]
+        );
+        assert_eq!((rt.commands().len(), rt.search_engines().len()), (1, 1));
+    }
+
+    #[test]
+    fn examples_in_the_documentation_compile() {
+        let docs = include_str!("../../../docs/WOOBLE-LANG.md");
+        let examples: Vec<_> = docs.split("```wbl").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
+        assert_eq!(examples.len(), 2);
+        for example in examples {
+            WoobleRuntime::compile(example).unwrap_or_else(|errors| panic!("{errors:?}\n{example}"));
+        }
+    }
+
+    #[test]
+    fn mistakes_in_new_blocks_are_explained() {
+        for (source, line, col, message) in [
+            ("site \"https://a.test/\" { zoom: 110 }", 1, 6, "without `https://`"),
+            ("site \"a.test\" {\n  zom: 110\n}", 2, 3, "unknown `site` field `zom`"),
+            ("site \"a.test\" { zoom: 1000 }", 1, 17, "from 50 to 300"),
+            ("site [\"a.test\", 5] { zoom: 110 }", 1, 6, "list of strings"),
+            ("search \"https://a.test/\"", 1, 8, "`%s`"),
+            ("search \"two words\" => \"https://a.test/%s\"", 1, 8, "one word"),
+            ("command \"x\" => {}", 1, 17, "expected action name"),
+            ("command \"\" => tabs.new()", 1, 9, "command title cannot be empty"),
+            ("bind \"Ctrl+1\" => tabs.open()", 1, 18, "expects 1 argument"),
+            ("on tab.open { if host { tab.hibernate() } }", 1, 18, "`if` condition"),
+            ("on tab.open { if tab.js { block() } }", 1, 27, "on request"),
+            ("on tab.open { notify(1 + 2) }", 1, 24, "joins text"),
+            ("on tab.open where host.replace(\"a\") == \"b\" {}", 1, 24, "2 strings"),
+            ("let a = \"\"\"\n\nx", 1, 9, "unterminated"),
+            ("let a = \"\"\"\n\n\"\"\" + #fff000", 3, 5, "joins text"),
+        ] {
+            let errors = WoobleRuntime::compile(source).unwrap_err();
+            let error = &errors[0];
+            assert!(error.message.contains(message), "{source}: {errors:?}");
+            assert_eq!((error.line, error.col), (line, col), "{source}: {errors:?}");
+        }
     }
 
     #[test]

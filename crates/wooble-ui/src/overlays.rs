@@ -58,7 +58,7 @@ pub fn render_command_palette(
         return;
     }
 
-    let mut entries = build_palette_entries(core, query);
+    let mut entries = build_palette_entries(core, script, query);
     let (history, pending) = core.history_matches(query);
     for entry in history {
         if !entries.iter().any(|item| item.subtitle == entry.url) {
@@ -214,7 +214,7 @@ fn palette_row(
     response
 }
 
-fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
+fn build_palette_entries(core: &BrowserCore, script: &dyn ScriptEngine, query: &str) -> Vec<PaletteEntry> {
     let q = query.trim().to_lowercase();
     let mut items = Vec::new();
 
@@ -246,7 +246,23 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
         }
     }
 
-    // 2. Built-in browser commands
+    // 2. Commands from the `.wbl` file, then the built-in ones
+    let mut names_command = false;
+    for command in script.commands() {
+        let title = command.title.to_lowercase();
+        if title.contains(&q) {
+            names_command |= title.starts_with(&q);
+            items.push(PaletteEntry {
+                section: tr("Свои команды", "Your commands"),
+                icon: Icon::Code,
+                title: command.title.clone(),
+                subtitle: String::new(),
+                badge: String::new(),
+                action: PaletteItemAction::BrowserAction(command.action.clone()),
+            });
+        }
+    }
+
     // Title in both languages, more English words that also find it, shortcut.
     let commands: &[(&'static str, &'static str, &str, &str, Icon, PaletteItemAction)] = &[
         ("Новая вкладка", "New tab", "New Tab Open a fresh tab in current workspace", "Ctrl+T", Icon::Plus, PaletteItemAction::BrowserAction(Action::NewTab)),
@@ -279,7 +295,6 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
         ("Экспорт закладок в HTML", "Export bookmarks to HTML", "Export Bookmarks as HTML Save a Netscape bookmark file", "", Icon::Star, PaletteItemAction::ExportBookmarks("html")),
     ];
 
-    let mut names_command = false;
     for (ru, en, words, badge, icon, act) in commands {
         names_command |= [ru, en, words].iter().any(|name| name.to_lowercase().starts_with(&q));
         let hay = format!("{ru} {en} {words} {badge}").to_lowercase();
@@ -720,10 +735,21 @@ mod tests {
     use wooble_types::tr;
 
     #[test]
+    fn palette_puts_the_users_commands_first() {
+        let script = wooble_lang::WoobleRuntime::compile("command \"Новости\" => tabs.open(\"news.test\")").unwrap();
+        let core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        for query in ["", "нов"] {
+            assert_eq!(super::build_palette_entries(&core, &script, query)[0].title, "Новости");
+        }
+        assert!(super::build_palette_entries(&core, &script, "json").iter().all(|entry| entry.title != "Новости"));
+    }
+
+    #[test]
     fn palette_finds_commands_in_russian_and_english() {
+        let script = wooble_lang::WoobleRuntime::default_runtime();
         let core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
         for query in ["Усыпить тек", "hibernate current"] {
-            let entries = super::build_palette_entries(&core, query);
+            let entries = super::build_palette_entries(&core, &script, query);
             assert_eq!(entries[0].title, tr("Усыпить текущую вкладку", "Put this tab to sleep"));
             assert_eq!(entries.last().unwrap().section, tr("Поиск", "Search"));
         }
@@ -731,9 +757,10 @@ mod tests {
 
     #[test]
     fn enter_searches_for_words_that_commands_only_mention() {
+        let script = wooble_lang::WoobleRuntime::default_runtime();
         let core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
         for query in ["windows", "cookies", "chrome", "storage", "json", "rust", "погода"] {
-            assert_eq!(super::build_palette_entries(&core, query)[0].section, tr("Поиск", "Search"), "{query}");
+            assert_eq!(super::build_palette_entries(&core, &script, query)[0].section, tr("Поиск", "Search"), "{query}");
         }
     }
 
@@ -745,7 +772,7 @@ mod tests {
         core.open_private_workspace(&script);
         core.open_tab("https://secret.test/", &script);
         let listed = |core: &wooble_core::BrowserCore| {
-            super::build_palette_entries(core, "secret").iter().any(|entry| entry.section == tr("Вкладки", "Tabs"))
+            super::build_palette_entries(core, &script, "secret").iter().any(|entry| entry.section == tr("Вкладки", "Tabs"))
         };
         assert!(listed(&core));
         core.switch_workspace(0);

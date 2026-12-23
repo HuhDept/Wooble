@@ -128,8 +128,35 @@ impl BrowserCore {
             Action::Notify(msg) => {
                 self.push_toast(msg);
             }
-            Action::BlockRequest | Action::AllowRequest | Action::Redirect(_) | Action::StripTracking
-            | Action::InjectCss(_) | Action::InjectJs(_) => {}
+            Action::InjectCss(css) => self.inject_into_active_tab(PageInjection::Css(css)),
+            Action::InjectJs(js) => self.inject_into_active_tab(PageInjection::JavaScript(js)),
+            Action::OpenUrl(url) => {
+                self.open_tab(&url, script);
+            }
+            Action::TogglePin => {
+                if let Some(id) = self.active_tab_id {
+                    self.toggle_pin(id);
+                }
+            }
+            Action::OpenWorkspace(name) => {
+                let named = self.workspaces.iter().find(|ws| ws.name.to_lowercase() == name.to_lowercase());
+                match named.map(|ws| ws.id) {
+                    Some(id) => self.switch_workspace(id),
+                    None => self.push_toast(tr!("Нет пространства «{name}»", "There is no workspace “{name}”")),
+                }
+            }
+            Action::Many(actions) => {
+                for action in actions {
+                    self.apply_action(action, script);
+                }
+            }
+            Action::BlockRequest | Action::AllowRequest | Action::Redirect(_) | Action::StripTracking => {}
+        }
+    }
+
+    fn inject_into_active_tab(&mut self, content: PageInjection) {
+        if let Some((id, url)) = self.active_tab().map(|tab| (tab.id, tab.url.clone())) {
+            self.engine.inject_page_content(id, &url, vec![content]);
         }
     }
 
@@ -143,6 +170,8 @@ impl BrowserCore {
                 self.hibernate_tab(tab_id);
             }
             Action::Notify(msg) => self.push_toast(msg),
+            // Pages get these early in their load, see `set_early_page_content`.
+            Action::InjectCss(_) | Action::InjectJs(_) => {}
             other => self.apply_action(other, script),
         }
     }

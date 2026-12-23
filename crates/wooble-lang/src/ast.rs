@@ -18,6 +18,9 @@ pub enum Item {
     Memory(MemoryBlock),
     StatusBar(MemoryBlock),
     Bind(BindDecl),
+    Command(BindDecl),
+    Search(SearchDecl),
+    Site(SiteBlock),
     Hook(HookDecl),
     Import(FileDecl),
     Blocklist(FileDecl),
@@ -80,11 +83,28 @@ pub struct NamedArg {
     pub value: Expr,
 }
 
-/// `bind "<chord>" => <action_call>`
+/// `bind "<chord>" => <action_call>` or `command "<title>" => <action_call>`.
+/// Several actions go in braces: `=> { <action_call> <action_call> }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BindDecl {
-    pub chord: Expr,
-    pub action: ActionCall,
+    /// Key chord of a `bind`, title of a `command`.
+    pub trigger: Expr,
+    pub actions: Vec<ActionCall>,
+    pub span: Span,
+}
+
+/// `search "<url with %s>"` or `search "<keyword>" => "<url with %s>"`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchDecl {
+    pub keyword: Option<Expr>,
+    pub url: Expr,
+}
+
+/// `site "<domain>" { key: value ... }`, also with a list of domains.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiteBlock {
+    pub domains: Expr,
+    pub fields: Vec<FieldEntry>,
     pub span: Span,
 }
 
@@ -114,8 +134,20 @@ pub enum HookEvent {
 pub struct HookDecl {
     pub event: HookEvent,
     pub condition: Option<Expr>,
-    pub body: Vec<ActionCall>,
+    pub body: Vec<Stmt>,
     pub span: Span,
+}
+
+/// Statement of a hook body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Call(ActionCall),
+    /// `if <expr> { ... } else if <expr> { ... } else { ... }`
+    If {
+        condition: Expr,
+        then: Vec<Stmt>,
+        otherwise: Vec<Stmt>,
+    },
 }
 
 /// Unary operators.
@@ -135,6 +167,8 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+    /// Joins text.
+    Add,
 }
 
 /// Expression AST node with source span.

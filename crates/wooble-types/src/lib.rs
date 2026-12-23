@@ -165,6 +165,12 @@ pub enum Action {
     InjectJs(String),
     HibernateTab,
     Notify(String),
+    OpenUrl(String),
+    TogglePin,
+    /// Switch to the workspace with this name.
+    OpenWorkspace(String),
+    /// Several actions of one `bind` or `command`, in order.
+    Many(Vec<Action>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +190,21 @@ impl Default for StatusBarConfig {
 pub struct KeyBinding {
     pub chord: String,
     pub action: Action,
+}
+
+/// Entry that the user adds to the command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub title: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchEngine {
+    /// Typed before the query in the address bar. Empty for the engine used without a keyword.
+    pub keyword: String,
+    /// Address with `%s` in place of the query.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +270,12 @@ pub trait ScriptEngine {
     }
     fn memory_policy(&self) -> &MemoryPolicy;
     fn bindings(&self) -> &[KeyBinding];
+    fn commands(&self) -> &[PaletteCommand] {
+        &[]
+    }
+    fn search_engines(&self) -> &[SearchEngine] {
+        &[]
+    }
     fn rule_count(&self) -> usize;
     fn bytecode_bytes(&self) -> usize;
     fn eval_request(&self, req: &RequestInfo) -> (RuleDecision, Vec<Action>);

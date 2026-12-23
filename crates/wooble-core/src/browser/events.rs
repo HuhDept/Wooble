@@ -91,16 +91,15 @@ impl BrowserCore {
                         if tab.url != url {
                             if tab.host() != host {
                                 let snapshot = TabSnapshot { url: url.clone(), host, ..tab.snapshot() };
-                                tab.js_enabled = script
-                                    .eval_tab_open(&snapshot)
-                                    .into_iter()
-                                    .rev()
-                                    .find_map(|action| match action {
-                                        Action::SetJs(enabled) => Some(enabled),
-                                        _ => None,
-                                    })
-                                    .unwrap_or(prefs.js_enabled.unwrap_or(true));
+                                tab.js_enabled = prefs.js_enabled.unwrap_or(true);
                                 tab.zoom_percent = prefs.zoom_percent.unwrap_or(100);
+                                for action in script.eval_tab_open(&snapshot) {
+                                    match action {
+                                        Action::SetJs(enabled) => tab.js_enabled = enabled,
+                                        Action::SetZoom(percent) => tab.zoom_percent = percent,
+                                        _ => {}
+                                    }
+                                }
                                 self.engine.set_js_enabled(tab_id, tab.js_enabled);
                                 self.engine.set_page_zoom(tab_id, f32::from(tab.zoom_percent) / 100.0);
                             }

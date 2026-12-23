@@ -15,6 +15,9 @@ pub const DEFAULT_FUEL: usize = 1024;
 /// Maximum operand stack height permitted during execution.
 const MAX_STACK_DEPTH: usize = 256;
 
+/// Longest text a script can build, in bytes.
+pub(crate) const MAX_TEXT: usize = 1 << 20;
+
 /// Bytecode instruction opcodes.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,9 @@ pub enum OpCode {
     StartsWith = 0x22,
     EndsWith = 0x23,
     IsTracker = 0x24,
+    InDomain = 0x25,
+    Concat = 0x26,
+    Replace = 0x27,
 
     Jump = 0x30,
     JumpIfFalse = 0x31,
@@ -78,6 +84,9 @@ impl OpCode {
             0x22 => Some(Self::StartsWith),
             0x23 => Some(Self::EndsWith),
             0x24 => Some(Self::IsTracker),
+            0x25 => Some(Self::InDomain),
+            0x26 => Some(Self::Concat),
+            0x27 => Some(Self::Replace),
             0x30 => Some(Self::Jump),
             0x31 => Some(Self::JumpIfFalse),
             0x32 => Some(Self::JumpIfFalsePeek),
@@ -150,6 +159,7 @@ pub enum Const {
     Float(f64),
     Bool(bool),
     Color(Color),
+    List(Vec<String>),
 }
 
 /// Compiled bytecode chunk for a single event hook.
@@ -250,6 +260,7 @@ enum Value<'a> {
     Float(f64),
     Bool(bool),
     Color(Color),
+    List(&'a [String]),
 }
 
 impl<'a> Value<'a> {
@@ -263,6 +274,16 @@ impl<'a> Value<'a> {
     fn as_str(&self) -> Option<&str> {
         match self {
             Value::Str(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Text and numbers, for joining.
+    fn into_text(self) -> Option<Cow<'a, str>> {
+        match self {
+            Value::Str(s) => Some(s),
+            Value::Int(i) => Some(i.to_string().into()),
+            Value::Float(f) => Some(f.to_string().into()),
             _ => None,
         }
     }
@@ -364,6 +385,7 @@ pub fn execute_with_fuel(chunk: &Chunk, ctx: &EvalContext<'_>, max_fuel: usize) 
                     Const::Float(f) => Value::Float(*f),
                     Const::Bool(b) => Value::Bool(*b),
                     Const::Color(col) => Value::Color(*col),
+                    Const::List(items) => Value::List(items),
                 };
                 push_val!(val);
             }
@@ -428,37 +450,47 @@ pub fn execute_with_fuel(chunk: &Chunk, ctx: &EvalContext<'_>, max_fuel: usize) 
                 );
                 push_val!(Value::Bool(res));
             }
-            OpCode::Matches => {
+            OpCode::Matches | OpCode::Contains | OpCode::StartsWith | OpCode::EndsWith | OpCode::InDomain => {
                 let pattern = pop_val!();
                 let target = pop_val!();
-                let (Some(t), Some(p)) = (target.as_str(), pattern.as_str()) else {
-                    fault!("expected strings for matches()");
+                let Some(text) = target.as_str() else {
+                    fault!("expected a string to compare");
                 };
-                push_val!(Value::Bool(glob_match(p, t)));
+                let test = |pattern: &str| match op {
+                    OpCode::Matches => glob_match(pattern, text),
+                    OpCode::Contains => text.contains(pattern),
+                    OpCode::StartsWith => text.starts_with(pattern),
+                    OpCode::EndsWith => text.ends_with(pattern),
+                    _ => in_domain(text, pattern),
+                };
+                push_val!(Value::Bool(match &pattern {
+                    Value::Str(pattern) => test(pattern),
+                    Value::List(patterns) => patterns.iter().any(|pattern| test(pattern)),
+                    _ => fault!("expected a string or a list of strings"),
+                }));
             }
-            OpCode::Contains => {
-                let sub = pop_val!();
-                let target = pop_val!();
-                let (Some(t), Some(s)) = (target.as_str(), sub.as_str()) else {
-                    fault!("expected strings for contains()");
+            OpCode::Concat => {
+                let right = pop_val!();
+                let left = pop_val!();
+                let (Some(left), Some(right)) = (left.into_text(), right.into_text()) else {
+                    fault!("expected text to join");
                 };
-                push_val!(Value::Bool(t.contains(s)));
+                if left.len() + right.len() > MAX_TEXT {
+                    fault!("text is too long");
+                }
+                push_val!(Value::Str(left + right));
             }
-            OpCode::StartsWith => {
-                let prefix = pop_val!();
+            OpCode::Replace => {
+                let to = pop_val!();
+                let from = pop_val!();
                 let target = pop_val!();
-                let (Some(t), Some(p)) = (target.as_str(), prefix.as_str()) else {
-                    fault!("expected strings for starts_with()");
+                let (Some(text), Some(from), Some(to)) = (target.as_str(), from.as_str(), to.as_str()) else {
+                    fault!("expected strings for replace()");
                 };
-                push_val!(Value::Bool(t.starts_with(p)));
-            }
-            OpCode::EndsWith => {
-                let suffix = pop_val!();
-                let target = pop_val!();
-                let (Some(t), Some(s)) = (target.as_str(), suffix.as_str()) else {
-                    fault!("expected strings for ends_with()");
-                };
-                push_val!(Value::Bool(t.ends_with(s)));
+                if text.matches(from).count().saturating_mul(to.len()).saturating_add(text.len()) > MAX_TEXT {
+                    fault!("text is too long");
+                }
+                push_val!(Value::Str(text.replace(from, to).into()));
             }
             OpCode::IsTracker => {
                 let target = pop_val!();
@@ -626,6 +658,14 @@ fn load_prop<'a>(prop: PropId, ctx: &EvalContext<'a>) -> Option<Value<'a>> {
             _ => None,
         },
     }
+}
+
+/// `domain` itself or a subdomain of it. With `*` it is a pattern for the whole host.
+fn in_domain(host: &str, domain: &str) -> bool {
+    if domain.contains('*') {
+        return glob_match(domain, host);
+    }
+    host.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 fn extract_path(url: &str) -> &str {

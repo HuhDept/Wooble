@@ -999,6 +999,9 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn inject_page_content(&mut self, tab_id: u64, url: &str, content: Vec<PageInjection>) {
+        if self.private_worker.has_tab(tab_id) {
+            return self.private_worker.inject_page_content(tab_id, url, &content);
+        }
         let Some(live) = self.slots.get(&tab_id).and_then(|slot| slot.live.as_ref()) else {
             return;
         };

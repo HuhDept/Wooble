@@ -17,7 +17,7 @@ impl BrowserCore {
         activate: bool,
         script: &dyn ScriptEngine,
     ) -> u64 {
-        self.open_url_in_workspace(workspace_id, normalize_url_input(raw_url), activate, script)
+        self.open_url_in_workspace(workspace_id, normalize_url_input(raw_url, script.search_engines()), activate, script)
     }
 
     /// Open an already-resolved URL, such as a hyperlink supplied by the engine.

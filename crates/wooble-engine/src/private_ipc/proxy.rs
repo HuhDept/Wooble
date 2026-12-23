@@ -518,6 +518,14 @@ impl PrivateWorkerProxy {
         self.send(WorkerCommand::SetPageZoom { tab_id, zoom });
     }
 
+    pub(crate) fn inject_page_content(&mut self, tab_id: u64, url: &str, content: &[PageInjection]) {
+        self.send(WorkerCommand::InjectPageContent {
+            tab_id,
+            url: url.into(),
+            content: content.iter().map(WireInjection::from).collect(),
+        });
+    }
+
     pub(crate) fn resize(&mut self, tab_id: u64, width: u32, height: u32) {
         if let Some(info) = self.slots.get_mut(&tab_id) {
             info.width = width.max(64);
