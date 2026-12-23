@@ -37,7 +37,7 @@ pub fn render_topbar(
     let v_pad = if compact { 6 } else { 9 };
     let has_sidebar = matches!(script.theme().tabs, TabLayout::Vertical { .. });
     let bar_frame = Frame::NONE
-        .fill(palette.bg_deep)
+        .fill(if palette.folders { palette.bg } else { palette.bg_deep })
         .inner_margin(Margin::symmetric(10, v_pad))
         .stroke(Stroke::NONE);
 
@@ -101,7 +101,7 @@ pub fn render_topbar(
                     if icons::button(ui, Icon::Menu, 30.0, true, core.palette_open, palette, tr("Все команды (Ctrl+K)", "All commands (Ctrl+K)")).clicked() {
                         open_palette = true;
                     }
-                    if icons::button(ui, Icon::Code, 30.0, true, core.config_editor_open, palette, tr("Редактор .wbl (Ctrl+E)", ".wbl editor (Ctrl+E)")).clicked() {
+                    if icons::button(ui, Icon::Settings, 30.0, true, core.config_editor_open, palette, tr("Настройки (Ctrl+E)", "Settings (Ctrl+E)")).clicked() {
                         toggle_editor = true;
                     }
                     if status_bar.downloads || core.downloads.has_active() {
@@ -123,16 +123,16 @@ pub fn render_topbar(
                         }
                     }
 
-                    // The address field takes the middle, no wider than ADDRESS_WIDTH.
+                    // The address field takes the middle, no wider than ADDRESS_WIDTH. Folder tabs give it the whole row.
                     let free = ui.available_width();
-                    let field_width = (free - 12.0).clamp(140.0, ADDRESS_WIDTH);
+                    let field_width = (free - 12.0).clamp(140.0, if palette.folders { f32::INFINITY } else { ADDRESS_WIDTH });
                     // A narrow window keeps the address readable; the reader and the shield log wait for more room.
                     let roomy = field_width >= 260.0;
                     ui.add_space(((free - field_width) * 0.5).max(0.0));
                     Frame::NONE
                         .fill(palette.surface)
                         .stroke(if url_focused { Stroke::new(1.5, palette.accent) } else { Stroke::NONE })
-                        .corner_radius(palette.corner_radius())
+                        .corner_radius(if palette.folders { egui::CornerRadius::same(17) } else { palette.corner_radius() })
                         .inner_margin(Margin::symmetric(4, 0))
                         .show(ui, |ui| {
                             ui.set_width(field_width - 8.0);

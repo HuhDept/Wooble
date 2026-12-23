@@ -6,7 +6,7 @@ use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
     TextStyle, Visuals,
 };
-use wooble_types::{Color, ThemeConfig};
+use wooble_types::{Color, TabLayout, ThemeConfig};
 
 const SEMIBOLD: &str = "semibold";
 
@@ -121,6 +121,8 @@ pub struct UiPalette {
     pub radius: u8,
     pub font_size: f32,
     pub is_dark: bool,
+    /// `tabs: folders`: the page area joins the active tab.
+    pub folders: bool,
 }
 
 impl UiPalette {
@@ -176,6 +178,21 @@ impl UiPalette {
             radius,
             font_size,
             is_dark,
+            folders: theme.tabs == TabLayout::Folders,
+        }
+    }
+
+    /// Colors on the frame of the folder layout, which is filled with the accent.
+    pub fn folder_frame(&self) -> Self {
+        Self {
+            bg_deep: self.accent,
+            surface: mix(self.accent, Color32::BLACK, 0.18),
+            surface_hover: mix(self.accent, Color32::BLACK, 0.3),
+            surface_active: mix(self.accent, Color32::BLACK, 0.24),
+            fg: self.accent_fg,
+            muted: mix(self.accent_fg, self.accent, 0.12),
+            accent: self.accent_fg,
+            ..*self
         }
     }
 
@@ -191,6 +208,29 @@ impl UiPalette {
         CornerRadius::same(self.radius.saturating_sub(2).max(3))
     }
 }
+
+/// Continue the folder frame into the title bar. Windows 10 ignores it.
+#[cfg(windows)]
+pub fn color_title_bar(frame: &eframe::Frame, theme: &ThemeConfig) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: isize, attribute: u32, value: *const u32, size: u32) -> i32;
+    }
+    const CAPTION_COLOR: u32 = 35;
+    const TEXT_COLOR: u32 = 36;
+    const DEFAULT: u32 = u32::MAX;
+    let Ok(handle) = frame.window_handle() else { return };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+    let palette = UiPalette::from_theme(theme);
+    let color = |c: Color32| if palette.folders { u32::from_le_bytes([c.r(), c.g(), c.b(), 0]) } else { DEFAULT };
+    for (attribute, value) in [(CAPTION_COLOR, color(palette.accent)), (TEXT_COLOR, color(palette.accent_fg))] {
+        unsafe { DwmSetWindowAttribute(handle.hwnd.get(), attribute, &value, 4) };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn color_title_bar(_: &eframe::Frame, _: &ThemeConfig) {}
 
 /// Apply a [`ThemeConfig`] to `egui`'s global visuals, typography, and spacing.
 pub fn apply_egui_theme(ctx: &Context, theme: &ThemeConfig) {

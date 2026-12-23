@@ -11,6 +11,7 @@ mod web_dialog;
 mod web_form;
 pub mod overlays;
 pub mod presets;
+mod settings;
 pub mod tabs;
 mod task_manager;
 pub mod theme;
@@ -100,6 +101,7 @@ pub struct WoobleApp {
     url_synced_value: String,
     editor_buf: String,
     diagnostics: Vec<LangDiagnostic>,
+    settings: settings::SettingsState,
     palette_query: String,
     palette_selected: usize,
     palette_just_opened: bool,
@@ -193,6 +195,7 @@ impl WoobleApp {
             url_synced_value: initial_url,
             editor_buf,
             diagnostics: Vec::new(),
+            settings: Default::default(),
             palette_query: String::new(),
             palette_selected: 0,
             palette_just_opened: true,
@@ -290,25 +293,17 @@ impl WoobleApp {
         if current_mtime.is_some() && current_mtime != self.last_file_mtime {
             self.last_file_mtime = current_mtime;
             if let Ok(contents) = std::fs::read_to_string(&self.config_path) {
-                match self.script.reload(&contents) {
-                    Ok(()) => {
-                        self.editor_buf = contents;
-                        self.diagnostics.clear();
-                        self.core.sync_request_filter(self.script.as_ref());
-                        self.core
-                            .sync_script_context(self.script.as_ref(), Some(&self.config_path));
-                        self.core.enforce_memory_policy(self.script.as_ref());
-                        let name = self
-                            .config_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("wooble.wbl");
-                        self.core.push_toast(tr!("Настройки {name} перезагружены", "Settings from {name} reloaded"));
-                    }
-                    Err(errs) => {
-                        self.diagnostics = errs;
-                        self.core.push_toast(tr("В изменённом файле .wbl есть ошибки", "The changed .wbl file has errors"));
-                    }
+                // With errors too: saving the older text would overwrite the user's file.
+                self.editor_buf = contents;
+                if settings::apply(&mut self.core, self.script.as_mut(), &self.config_path, &self.editor_buf, &mut self.diagnostics) {
+                    let name = self
+                        .config_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("wooble.wbl");
+                    self.core.push_toast(tr!("Настройки {name} перезагружены", "Settings from {name} reloaded"));
+                } else {
+                    self.core.push_toast(tr("В изменённом файле .wbl есть ошибки", "The changed .wbl file has errors"));
                 }
             }
         }
@@ -324,10 +319,13 @@ impl WoobleApp {
         keybinds::dispatch_navigation(ctx, &mut self.core, self.script.as_ref());
     }
 
-    fn sync_theme(&mut self, ctx: &egui::Context) {
-        let current = self.script.theme();
+    fn sync_theme(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let current = &tabs::workspace_theme(&self.core, self.script.theme());
         if self.last_applied_theme.as_ref() != Some(current) {
-            apply_egui_theme(ctx, current);
+            apply_egui_theme(ui.ctx(), current);
+            // `ui` was made with the old style.
+            ui.reset_style();
+            theme::color_title_bar(frame, current);
             let bg = current.bg;
             let luma = 0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32;
             self.core.set_dark_mode(luma < 140.0);
@@ -402,9 +400,9 @@ impl eframe::App for WoobleApp {
         }
 
         // 3. Synchronize egui Visuals & typography when `.wbl` theme changes.
-        self.sync_theme(&ctx);
+        self.sync_theme(ui, frame);
 
-        let palette = UiPalette::from_theme(self.script.theme());
+        let palette = UiPalette::from_theme(&tabs::workspace_theme(&self.core, self.script.theme()));
         let stats = self.core.stats();
         if let Some(dialog) = &page_dialog {
             let host = self
@@ -473,6 +471,7 @@ impl eframe::App for WoobleApp {
                 &mut self.editor_buf,
                 &mut self.diagnostics,
                 &mut self.last_file_mtime,
+                &mut self.settings,
             );
         }
 
@@ -488,10 +487,14 @@ impl eframe::App for WoobleApp {
             &mut self.library_pages,
             modal_open,
         );
-        if let Some(preset) = self.library_pages.save_theme.take()
-            && let Err(error) = save_theme(&self.config_path, preset)
-        {
-            self.core.push_toast(tr!("Не удалось сохранить тему: {error}", "Could not save the theme: {error}"));
+        if let Some(preset) = self.library_pages.save_theme.take() {
+            let mut config = settings::Config {
+                path: &self.config_path,
+                text: &mut self.editor_buf,
+                diagnostics: &mut self.diagnostics,
+                mtime: &mut self.last_file_mtime,
+            };
+            self.settings.choose_theme(&mut self.core, self.script.as_mut(), &mut config, preset);
         }
         if !modal_open {
             self.inspector.show(&ctx, &mut self.core);
@@ -544,7 +547,11 @@ impl eframe::App for WoobleApp {
                 self.benchmark_start = None;
             }
         }
-        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id) {
+        let theme = tabs::workspace_theme(&self.core, self.script.theme());
+        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id)
+            // Changed while this frame was drawn.
+            || self.last_applied_theme.as_ref() != Some(&theme)
+        {
             ctx.request_repaint();
         } else if self.core.engine.has_pending_activity() {
             match &self.repaint_pacer {
@@ -637,27 +644,9 @@ pub fn run_wooble_with_ipc(
     )
 }
 
-/// Put the theme of `preset` into the `.wbl` file and leave the rest of it. The hot reload applies it.
-fn save_theme(config: &std::path::Path, preset: &str) -> Result<(), String> {
-    let source = std::fs::read_to_string(config).map_err(|error| error.to_string())?;
-    let themed = wooble_lang::edit::with_theme(&source, preset)
-        .map_err(|_| tr("файл настроек содержит ошибки", "the settings file has errors").to_string())?;
-    std::fs::write(config, themed).map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_saved_theme_keeps_the_rules_of_the_file() {
-        let config = std::env::temp_dir().join(format!("wooble-theme-{}.wbl", std::process::id()));
-        std::fs::write(&config, wooble_lang::DEFAULT_SCRIPT).unwrap();
-        save_theme(&config, presets::PRESETS[1].source).unwrap();
-        let saved = std::fs::read_to_string(&config).unwrap();
-        let _ = std::fs::remove_file(config);
-        assert!(saved.contains("theme \"nord\"") && saved.contains("block()"));
-    }
 
     #[test]
     fn a_broken_config_is_reported_and_kept_in_the_editor() {

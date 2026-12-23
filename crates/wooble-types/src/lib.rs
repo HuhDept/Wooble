@@ -53,6 +53,8 @@ impl Color {
 pub enum TabLayout {
     Vertical { width: f32, autohide: bool },
     Horizontal,
+    /// Folder tabs above the page; the frame takes the color of the workspace.
+    Folders,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,9 +242,8 @@ pub trait ScriptEngine {
     fn reload(&mut self, source: &str) -> Result<(), Vec<LangDiagnostic>>;
     fn source(&self) -> &str;
     fn theme(&self) -> &ThemeConfig;
-    fn preview_theme(&mut self, _preset: &str) -> Result<(), Vec<LangDiagnostic>> {
-        Ok(())
-    }
+    /// Show `theme` until the next reload without touching the source.
+    fn preview_theme(&mut self, _theme: ThemeConfig) {}
     fn status_bar(&self) -> StatusBarConfig {
         StatusBarConfig::default()
     }

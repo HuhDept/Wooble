@@ -285,7 +285,8 @@ impl Parser {
     fn parse_fields_block(&mut self) -> Vec<FieldEntry> {
         let mut fields = Vec::new();
         while !self.at_eof() && !matches!(self.current().kind, TokenKind::RBrace) {
-            if self.is_top_level_start() {
+            // `memory` starts a block, but is also a field of `status_bar`.
+            if self.is_top_level_start() && self.peek(1).kind != TokenKind::Colon {
                 break;
             }
             let start_pos = self.pos;
@@ -308,7 +309,11 @@ impl Parser {
     }
 
     fn parse_field_entry(&mut self) -> Result<FieldEntry, ()> {
-        let (key, key_span) = self.expect_ident("field name")?;
+        let (key, key_span) = if self.current().kind == TokenKind::Memory {
+            ("memory".to_string(), self.bump().span)
+        } else {
+            self.expect_ident("field name")?
+        };
         self.expect(&TokenKind::Colon)?;
 
         let value = if matches!(self.current().kind, TokenKind::Ident(_))

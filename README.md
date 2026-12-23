@@ -16,6 +16,7 @@ A lightweight native Windows browser written in Rust. Pages are rendered by a pa
 - Private tabs in a separate process with a temporary profile.
 - Workspaces, split view, command palette (`Ctrl+K`), reader mode (`Alt+R`), full-text history search.
 - Import of bookmarks and history from Chrome, Edge, Brave and other Chromium browsers.
+- Settings with ready-made themes, colors, tab layouts and memory limits (`Ctrl+E`), saved to the same file you can edit by hand.
 - Themes, shortcuts, request rules and per-site CSS and JS in a [`wooble.wbl`](docs/WOOBLE-LANG.md) file that reloads on save.
 
 The interface follows the Windows display language: Russian or English, and English for any other. Measurements against Chrome are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

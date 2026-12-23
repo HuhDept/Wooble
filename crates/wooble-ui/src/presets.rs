@@ -1,5 +1,9 @@
 //! Built-in `.wbl` themes for the editor drawer and the start page.
 
+use std::sync::LazyLock;
+
+use wooble_types::{ScriptEngine, ThemeConfig};
+
 pub struct WblPreset {
     pub name: &'static str,
     pub subtitle: &'static str,
@@ -7,7 +11,39 @@ pub struct WblPreset {
     pub source: &'static str,
 }
 
+/// The compiled themes of [`PRESETS`], in the same order.
+pub fn preset_themes() -> &'static [ThemeConfig] {
+    static THEMES: LazyLock<Vec<ThemeConfig>> = LazyLock::new(|| {
+        let compile = |preset: &WblPreset| wooble_lang::WoobleRuntime::compile(preset.source).expect("a built-in theme compiles");
+        PRESETS.iter().map(|preset| compile(preset).theme().clone()).collect()
+    });
+    &THEMES
+}
+
+/// The built-in theme that `theme` is, unless the user changed something in it.
+pub fn preset_index(theme: &ThemeConfig) -> Option<usize> {
+    preset_themes().iter().position(|preset| preset == theme)
+}
+
 pub const PRESETS: &[WblPreset] = &[
+    WblPreset {
+        name: "Folders",
+        subtitle: "Light · folder tabs · a color for every workspace",
+        subtitle_ru: "Светлая · вкладки-папки · свой цвет у каждого пространства",
+        source: r#"theme "folders" {
+    bg: #ffffff
+    surface: #f0f0f3
+    fg: #16161a
+    muted: #5c5c66
+    accent: #2f5bd8
+    border: #dcdce2
+    radius: 10
+    font_size: 14
+    tabs: folders
+    topbar: normal
+}
+"#,
+    },
     WblPreset {
         name: "Midnight Vertical",
         subtitle: "Indigo dark · 224px vertical rail · compact bar",

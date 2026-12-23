@@ -10746,6 +10746,7 @@ version = "0.0.3-beta"
 dependencies = [
  "eframe",
  "egui",
+ "raw-window-handle",
  "rfd",
  "tempfile",
  "wooble-core",

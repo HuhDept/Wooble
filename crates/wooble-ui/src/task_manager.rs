@@ -8,6 +8,7 @@ use wooble_core::{BrowserCore, BrowserMetrics, TabState};
 use wooble_types::{ScriptEngine, tr};
 
 use crate::icons::{self, Icon};
+use crate::settings::{limit_fields, limits_of};
 use crate::tabs::{budget_color, memory_text};
 use crate::theme::{UiPalette, semibold, text_line};
 
@@ -82,30 +83,21 @@ pub(crate) fn render_task_manager(
             memory_map(ui, core, stats, policy.ram_budget_mib, pages, palette, &mut actions);
 
             ui.add_space(8.0);
-            let current = (
-                policy.ram_budget_mib.unwrap_or(512),
-                policy.max_active_tabs,
-                (policy.hibernate_after_secs / 60).max(1),
-            );
+            let current = limits_of(policy);
             // Edits live in egui's scratch memory until applied to the `.wbl` file.
             let draft_id = egui::Id::new("wooble_limits_draft");
             let mut draft = ui.data_mut(|d| *d.get_temp_mut_or(draft_id, current));
             let row = Vec2::new(ui.available_width(), 28.0);
             ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new(tr("Лимиты:", "Limits:")).strong().color(palette.fg));
-                ui.label(tr("память", "memory"));
-                ui.add(egui::DragValue::new(&mut draft.0).range(256..=16384).speed(16).suffix(tr(" МБ", " MB")));
-                ui.label(tr("вкладок в памяти", "tabs in memory"));
-                ui.add(egui::DragValue::new(&mut draft.1).range(1..=50));
-                ui.label(tr("усыплять через", "sleep after"));
-                ui.add(egui::DragValue::new(&mut draft.2).range(1..=240).suffix(tr(" мин", " min")));
+                limit_fields(ui, &mut draft);
                 if ui
                     .add_enabled(draft != current, egui::Button::new(tr("Сохранить", "Save")))
                     .on_hover_text(tr("Записывается в wooble.wbl. Лимит памяти JavaScript меняется после перезапуска.", "Saved to wooble.wbl. The JavaScript memory limit changes after a restart."))
                     .clicked()
                 {
                     let edited = std::fs::read_to_string(config_path).map(|source| {
-                        wooble_lang::edit::with_limits(&source, draft.0, draft.1, draft.2)
+                        wooble_lang::edit::with_limits(&source, current, draft)
                     });
                     match edited {
                         Ok(Ok(source)) if std::fs::write(config_path, &source).is_ok() => {}

@@ -113,6 +113,8 @@ impl ServoEngine {
                         dom_intersection_observer_enabled: true,
                         // Off by default in Servo 0.9.0, but used by YouTube and other web apps.
                         dom_adoptedstylesheet_enabled: true,
+                        // Without it every block sized by `aspect-ratio` has no height: cards, video frames.
+                        layout_css_aspect_ratio_enabled: true,
                         dom_fontface_enabled: true,
                         dom_indexeddb_enabled: true,
                         dom_web_animations_enabled: true,

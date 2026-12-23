@@ -484,18 +484,21 @@ impl Compiler {
                         "horizontal" if args.is_empty() => {
                             theme.tabs = TabLayout::Horizontal;
                         }
+                        "folders" if args.is_empty() => {
+                            theme.tabs = TabLayout::Folders;
+                        }
                         other => {
                             self.error(
                                 *span,
                                 format!(
-                                    "invalid `tabs` layout `{other}(...)` (expected `vertical(width: N, autohide: bool)` or `horizontal`)"
+                                    "invalid `tabs` layout `{other}(...)` (expected `vertical(width: N, autohide: bool)`, `horizontal`, or `folders`)"
                                 ),
                             );
                         }
                     },
                     FieldValue::Expr(expr) => {
                         let layout_name = match &expr.kind {
-                            ExprKind::Ident(s) if matches!(s.as_str(), "horizontal" | "vertical") => {
+                            ExprKind::Ident(s) if matches!(s.as_str(), "horizontal" | "vertical" | "folders") => {
                                 Some(s.clone())
                             }
                             _ => self.eval_const_str(expr, "theme.tabs"),
@@ -503,6 +506,7 @@ impl Compiler {
                         if let Some(s) = layout_name {
                             match s.as_str() {
                                 "horizontal" => theme.tabs = TabLayout::Horizontal,
+                                "folders" => theme.tabs = TabLayout::Folders,
                                 "vertical" => {
                                     theme.tabs = TabLayout::Vertical {
                                         width: 224.0,
@@ -512,7 +516,7 @@ impl Compiler {
                                 other => self.error(
                                     expr.span,
                                     format!(
-                                        "unknown `theme.tabs` layout `{other}` (expected `vertical(width: N, autohide: bool)` or `horizontal`)"
+                                        "unknown `theme.tabs` layout `{other}` (expected `vertical(width: N, autohide: bool)`, `horizontal`, or `folders`)"
                                     ),
                                 ),
                             }

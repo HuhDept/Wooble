@@ -17,7 +17,7 @@ use wooble_types::{ScriptEngine, tr};
 
 use crate::internal_pages::{
     LibraryAction, LibraryPageState, apply_library_actions, render_bookmarks_page,
-    render_chromium_import_menu, render_history_page,
+    format_visit_time, render_chromium_import_menu, render_history_page, unix_now_secs,
 };
 use crate::icons::{self, Icon};
 use crate::tabs::{paint_favicon, paint_letter, preview_texture};
@@ -139,7 +139,6 @@ enum ViewportAction {
     OpenInSplit(u64),
     OpenNewTab,
     OpenEditor,
-    PreviewTheme(&'static str),
     OpenPalette,
     Activate(u64),
 }
@@ -207,8 +206,11 @@ pub fn render_viewport(
     };
     let mut history_records: Vec<HistoryRecord> = Vec::new();
     let mut history_pending = false;
-    if has_history {
-        let (items, pending) = core.history_page_items(&library_state.history_query);
+    // The start page of the folder layout lists recent pages, but not in a private workspace.
+    let has_recent = has_start && palette.folders && !core.is_workspace_private(core.active_workspace);
+    if has_history || has_recent {
+        let query = if has_history { library_state.history_query.as_str() } else { "" };
+        let (items, pending) = core.history_page_items(query);
         history_records.extend_from_slice(items);
         history_pending = pending;
         if pending {
@@ -224,6 +226,9 @@ pub fn render_viewport(
         if pending {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
         }
+    }
+    if library_state.welcome {
+        library_state.theme_in_use = crate::presets::preset_index(script.theme());
     }
     let importing_chromium = core.is_importing_chromium();
     library_state.offer_filter_lists = core.active_tab().is_some_and(|tab| is_start_page(&tab.url))
@@ -466,12 +471,6 @@ pub fn render_viewport(
             }
             ViewportAction::OpenPalette => core.palette_open = true,
             ViewportAction::Activate(id) => core.activate_tab(id),
-            ViewportAction::PreviewTheme(source) => {
-                match script.preview_theme(source) {
-                    Ok(()) => ui.ctx().request_repaint(),
-                    Err(_) => core.push_toast(tr("Не удалось применить тему", "Could not apply the theme")),
-                }
-            }
         }
     }
     if !library_actions.is_empty() {
@@ -722,6 +721,8 @@ fn render_pane(
                                         library_actions,
                                     );
                                 } else if is_start_page(&tab.url) {
+                                    // Beside a filtered history page the records are its search results.
+                                    let history_query_is_empty = library_state.history_query.trim().is_empty();
                                     render_start_page(
                                         ui,
                                         tab,
@@ -731,6 +732,7 @@ fn render_pane(
                                         library_actions,
                                         library_state,
                                         start_bookmarks,
+                                        if history_query_is_empty { history_records } else { &[] },
                                         importing_chromium,
                                     );
                                 } else {
@@ -1124,11 +1126,12 @@ fn render_start_page(
     library_actions: &mut Vec<LibraryAction>,
     library_state: &mut LibraryPageState,
     start_bookmarks: &[HistoryEntry],
+    recent: &[HistoryRecord],
     importing_chromium: bool,
 ) {
-    let width = ui.available_width().min(760.0);
+    let width = ui.available_width().min(if palette.folders { 1080.0 } else { 760.0 });
     let side = ((ui.available_width() - width) * 0.5).max(0.0);
-    ui.add_space((ui.available_height() * 0.16).min(130.0));
+    ui.add_space((ui.available_height() * if palette.folders { 0.05 } else { 0.16 }).min(130.0));
     if library_state.welcome {
         ui.horizontal(|ui| {
             ui.add_space(side);
@@ -1150,6 +1153,10 @@ fn render_start_page(
             let (rect, search) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
             let fill = if search.hovered() || search.has_focus() { palette.surface_hover } else { palette.surface };
             ui.painter().rect_filled(rect, palette.pill_radius(), fill);
+            if palette.folders {
+                let stroke = Stroke::new(2.0, palette.accent);
+                ui.painter().rect(rect, palette.pill_radius(), palette.bg, stroke, egui::StrokeKind::Inside);
+            }
             icons::paint(ui.painter(), Icon::Search, egui::pos2(rect.left() + 26.0, rect.center().y), 19.0, palette.muted);
             let text = Rect::from_min_max(egui::pos2(rect.left() + 48.0, rect.top()), rect.right_bottom() - Vec2::new(18.0, 0.0));
             let label = tr("Поиск, адрес или команда", "Search, address or command");
@@ -1161,7 +1168,9 @@ fn render_start_page(
             }
             ui.add_space(18.0);
 
-            if !start_bookmarks.is_empty() {
+            if palette.folders {
+                folder_columns(ui, tab, width, palette, actions, start_bookmarks, recent);
+            } else if !start_bookmarks.is_empty() {
                 let columns = ((width / 92.0).floor() as usize).clamp(1, 8);
                 let cell = Vec2::new(width / columns as f32, 86.0);
                 ui.horizontal(|ui| {
@@ -1241,17 +1250,8 @@ fn render_start_page(
                         actions.push(ViewportAction::Navigate { tab_id: tab.id, url: url.into() });
                     }
                 }
-                fit(ui, tr("Тема", "Theme"));
-                ui.menu_button(RichText::new(tr("Тема", "Theme")).color(palette.muted), |ui| {
-                    for preset in crate::presets::PRESETS {
-                        if ui.button(preset.name).clicked() {
-                            actions.push(ViewportAction::PreviewTheme(preset.source));
-                            ui.close();
-                        }
-                    }
-                });
-                fit(ui, tr("Настройки .wbl", ".wbl settings"));
-                if ui.add(link(tr("Настройки .wbl", ".wbl settings"))).clicked() {
+                fit(ui, tr("Настройки", "Settings"));
+                if ui.add(link(tr("Настройки", "Settings"))).clicked() {
                     actions.push(ViewportAction::OpenEditor);
                 }
                 fit(ui, tr("Импорт из Chrome или Edge", "Import from Chrome or Edge"));
@@ -1290,6 +1290,87 @@ fn render_start_page(
     });
 }
 
+/// Bookmarks and recent pages, side by side or stacked in a narrow pane.
+fn folder_columns(
+    ui: &mut Ui,
+    tab: &Tab,
+    width: f32,
+    palette: &UiPalette,
+    actions: &mut Vec<ViewportAction>,
+    bookmarks: &[HistoryEntry],
+    recent: &[HistoryRecord],
+) {
+    if !bookmarks.is_empty() && !recent.is_empty() && width >= 640.0 {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.vertical(|ui| bookmark_cards(ui, tab, width * 0.54, palette, actions, bookmarks));
+            ui.add_space(width * 0.06);
+            ui.vertical(|ui| recent_pages(ui, tab, width * 0.4, palette, actions, recent));
+        });
+        ui.add_space(18.0);
+        return;
+    }
+    if !bookmarks.is_empty() {
+        bookmark_cards(ui, tab, width, palette, actions, bookmarks);
+        ui.add_space(18.0);
+    }
+    if !recent.is_empty() {
+        recent_pages(ui, tab, width, palette, actions, recent);
+        ui.add_space(18.0);
+    }
+}
+
+fn folder_heading(ui: &mut Ui, text: &str, palette: &UiPalette) {
+    ui.label(RichText::new(text).font(semibold(ui.ctx(), palette.font_size + 6.0)).color(palette.fg));
+    ui.add_space(6.0);
+}
+
+fn bookmark_cards(ui: &mut Ui, tab: &Tab, width: f32, palette: &UiPalette, actions: &mut Vec<ViewportAction>, bookmarks: &[HistoryEntry]) {
+    ui.set_width(width);
+    folder_heading(ui, tr("Закладки", "Bookmarks"), palette);
+    ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+    for pair in bookmarks[..bookmarks.len().min(8)].chunks(2) {
+        ui.horizontal(|ui| {
+            for page in pair {
+                let (rect, response) = ui.allocate_exact_size(Vec2::new((width - 8.0) * 0.5, 48.0), Sense::click());
+                let tint = if response.hovered() || response.has_focus() { 0.22 } else { 0.1 };
+                ui.painter().rect_filled(rect, palette.corner_radius(), mix(palette.bg, palette.accent, tint));
+                let host = wooble_types::extract_host(&page.url);
+                let title = if page.title.is_empty() { &host } else { &page.title };
+                let icon = Rect::from_center_size(egui::pos2(rect.left() + 25.0, rect.center().y), Vec2::splat(22.0));
+                paint_letter(ui, icon, &host, title, 255);
+                let line = Rect::from_min_max(egui::pos2(rect.left() + 46.0, rect.top()), rect.right_bottom() - Vec2::new(10.0, 0.0));
+                text_line(ui.painter(), line, Align::Min, title, egui::FontId::proportional(palette.font_size), palette.fg);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, title));
+                if response.on_hover_text(&page.url).clicked() {
+                    actions.push(ViewportAction::Navigate { tab_id: tab.id, url: page.url.clone() });
+                }
+            }
+        });
+    }
+}
+
+fn recent_pages(ui: &mut Ui, tab: &Tab, width: f32, palette: &UiPalette, actions: &mut Vec<ViewportAction>, recent: &[HistoryRecord]) {
+    ui.set_width(width);
+    folder_heading(ui, tr("Недавнее", "Recent"), palette);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let now = unix_now_secs();
+    for page in recent.iter().take(6) {
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 37.0), Sense::click());
+        let hot = response.hovered() || response.has_focus();
+        let font = egui::FontId::proportional(palette.font_size);
+        let time = text_line(ui.painter(), rect, Align::Max, &format_visit_time(page.last_visited, now), egui::FontId::proportional(palette.font_size - 1.5), palette.muted);
+        let title = if page.title.trim().is_empty() { &page.url } else { &page.title };
+        let line = rect.with_max_x(rect.right() - time - 12.0);
+        text_line(ui.painter(), line, Align::Min, title, font, if hot { palette.accent } else { palette.fg });
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, palette.border));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, title));
+        if response.on_hover_text(&page.url).clicked() {
+            actions.push(ViewportAction::Navigate { tab_id: tab.id, url: page.url.clone() });
+        }
+    }
+}
+
 /// The setup steps of a new user. Each one can be skipped and is also on the start page.
 fn render_welcome(
     ui: &mut Ui,
@@ -1310,13 +1391,9 @@ fn render_welcome(
     render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
 
     step(ui, tr("Выбрать тему", "Choose a theme"));
-    ui.horizontal_wrapped(|ui| {
-        for preset in crate::presets::PRESETS {
-            if ui.button(preset.name).clicked() {
-                library_state.save_theme = Some(preset.source);
-            }
-        }
-    });
+    if let Some(preset) = crate::settings::theme_cards(ui, palette, library_state.theme_in_use) {
+        library_state.save_theme = Some(preset);
+    }
 
     step(ui, tr("Блокировка рекламы и трекеров", "Ad and tracker blocking"));
     if library_state.offer_filter_lists {

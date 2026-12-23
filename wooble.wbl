@@ -1,17 +1,17 @@
 // Wooble Browser Customization Script (.wbl)
 // Edit live inside the browser (Ctrl+E) or save this file for instant hot-reload.
 
-theme "midnight" {
-    bg: #0e1017
-    surface: #161a24
-    fg: #e6ebf5
-    muted: #8b95ad
-    accent: #6c8cff
-    border: #252b3b
-    radius: 8
+theme "folders" {
+    bg: #ffffff
+    surface: #f0f0f3
+    fg: #16161a
+    muted: #5c5c66
+    accent: #2f5bd8
+    border: #dcdce2
+    radius: 10
     font_size: 14
-    tabs: vertical(width: 224, autohide: false)
-    topbar: compact
+    tabs: folders
+    topbar: normal
 }
 
 memory {

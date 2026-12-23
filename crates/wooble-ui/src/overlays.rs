@@ -11,8 +11,8 @@ use egui::{
 use wooble_core::BrowserCore;
 use wooble_types::{Action, LangDiagnostic, ScriptEngine, TopbarStyle, tr};
 
-use crate::presets::PRESETS;
 use crate::icons::{self, Icon};
+use crate::settings::{self, SettingsState};
 use crate::tabs::paint_favicon;
 use crate::theme::{UiPalette, semibold, text_line, with_alpha};
 
@@ -264,7 +264,7 @@ fn build_palette_entries(core: &BrowserCore, query: &str) -> Vec<PaletteEntry> {
         ("Усыпить текущую вкладку", "Put this tab to sleep", "Hibernate Current Tab Put current tab to sleep and switch away", "", Icon::Moon, PaletteItemAction::BrowserAction(Action::HibernateCurrent)),
         ("Split View: две вкладки рядом", "Split View: two tabs side by side", "Toggle Split View Show two tabs side-by-side", "Alt+S", Icon::Split, PaletteItemAction::BrowserAction(Action::ToggleSplitView)),
         ("Поменять половины Split View", "Swap the Split View halves", "Swap Split Panes Exchange primary and split tabs", "", Icon::Split, PaletteItemAction::SwapSplit),
-        ("Редактор .wbl", ".wbl editor", "Toggle Live .wbl Editor Edit theme, memory policy, rules, and bindings live", "Ctrl+E", Icon::Code, PaletteItemAction::BrowserAction(Action::ToggleConfigEditor)),
+        ("Настройки", "Settings", "Preferences Toggle Live .wbl Editor Edit theme, colors, tabs layout, memory policy, rules, and bindings live тема оформление цвет шрифт редактор", "Ctrl+E", Icon::Settings, PaletteItemAction::BrowserAction(Action::ToggleConfigEditor)),
         ("Дзен-режим", "Zen mode", "Toggle Zen Mode Hide all chrome for distraction-free reading", "Ctrl+Shift+Z", Icon::Reader, PaletteItemAction::BrowserAction(Action::ToggleZenMode)),
         ("Боковая панель", "Sidebar", "Toggle Sidebar Show or hide vertical tab sidebar", "Ctrl+B", Icon::Sidebar, PaletteItemAction::BrowserAction(Action::ToggleSidebar)),
         ("Закрыть вкладку", "Close tab", "Close Current Tab Close active tab and free its engine view", "Ctrl+W", Icon::Close, PaletteItemAction::BrowserAction(Action::CloseTab)),
@@ -395,7 +395,7 @@ fn execute_palette_action(
     }
 }
 
-/// Render the right-side Live `.wbl` Customization Drawer (`Ctrl+E`).
+/// Render the right-side settings drawer (`Ctrl+E`): the controls or the `.wbl` text.
 #[allow(clippy::too_many_arguments)]
 pub fn render_config_drawer(
     ui: &mut Ui,
@@ -406,16 +406,32 @@ pub fn render_config_drawer(
     editor_buf: &mut String,
     diagnostics: &mut Vec<LangDiagnostic>,
     last_file_mtime: &mut Option<SystemTime>,
+    state: &mut SettingsState,
 ) {
-    if !core.config_editor_open {
-        return;
+    if core.config_editor_open {
+        show_config_drawer(ui, core, script, config_path, palette, editor_buf, diagnostics, last_file_mtime, state);
     }
+    // Also after the drawer closes: it may have closed in the middle of a drag.
+    let mut config = settings::Config { path: config_path, text: editor_buf, diagnostics, mtime: last_file_mtime };
+    state.save_changes(&ui.ctx().clone(), core, script, &mut config);
+}
 
+#[allow(clippy::too_many_arguments)]
+fn show_config_drawer(
+    ui: &mut Ui,
+    core: &mut BrowserCore,
+    script: &mut dyn ScriptEngine,
+    config_path: &Path,
+    palette: &UiPalette,
+    editor_buf: &mut String,
+    diagnostics: &mut Vec<LangDiagnostic>,
+    last_file_mtime: &mut Option<SystemTime>,
+    state: &mut SettingsState,
+) {
     let mut apply_clicked = false;
     let mut save_clicked = false;
     let mut revert_clicked = false;
     let mut close_clicked = false;
-    let mut chosen_preset: Option<(&'static str, &'static str)> = None;
 
     let drawer_frame = Frame::NONE
         .fill(palette.bg_deep)
@@ -429,29 +445,13 @@ pub fn render_config_drawer(
         .show_separator_line(false)
         .frame(drawer_frame)
         .show(ui, |ui| {
-            // Header
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr("Настройки .wbl", ".wbl settings"))
-                        .strong()
-                        .size(palette.font_size + 1.0)
-                        .color(palette.fg),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("x").monospace().color(palette.muted))
-                                .frame(false),
-                        )
-                        .on_hover_text(tr("Закрыть (Ctrl+E)", "Close (Ctrl+E)"))
-                        .clicked()
-                    {
-                        close_clicked = true;
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
+            close_clicked = settings::drawer_header(ui, &mut state.code, palette);
+            ui.add_space(8.0);
+            if !state.code {
+                let mut config = settings::Config { path: config_path, text: editor_buf, diagnostics, mtime: last_file_mtime };
+                state.show(ui, core, script, palette, &mut config);
+                return;
+            }
 
             // Live compiler metrics row
             ui.horizontal_wrapped(|ui| {
@@ -477,40 +477,6 @@ pub fn render_config_drawer(
                     palette.surface,
                     palette,
                 );
-            });
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(tr("Готовые темы", "Ready-made themes"))
-                    .monospace()
-                    .size(10.0)
-                    .strong()
-                    .color(palette.muted),
-            );
-            ui.add_space(4.0);
-
-            // 3 Built-in Preset Buttons
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                for preset in PRESETS {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(preset.name)
-                                    .size((palette.font_size - 2.0).max(10.5))
-                                    .strong()
-                                    .color(palette.fg),
-                            )
-                            .fill(palette.surface)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(palette.small_radius()),
-                        )
-                        .on_hover_text(tr(preset.subtitle_ru, preset.subtitle))
-                        .clicked()
-                    {
-                        chosen_preset = Some((preset.name, preset.source));
-                    }
-                }
             });
 
             // Instant Diagnostic Error Banner
@@ -630,70 +596,14 @@ pub fn render_config_drawer(
         core.config_editor_open = false;
     }
 
-    if let Some((preset_name, preset_src)) = chosen_preset {
-        let applied = wooble_lang::edit::with_theme(editor_buf, preset_src).and_then(|source| {
-            *editor_buf = source;
-            script.reload(editor_buf)
-        });
-        match applied {
-            Ok(()) => {
-                diagnostics.clear();
-                core.sync_request_filter(script);
-                core.sync_script_context(script, Some(config_path));
-                core.enforce_memory_policy(script);
-                core.push_toast(tr!("Загружена тема {preset_name}", "Theme {preset_name} loaded"));
-            }
-            Err(errs) => {
-                *diagnostics = errs;
-                core.push_toast(tr!("Тема {preset_name} не собралась", "Theme {preset_name} did not compile"));
-            }
-        }
-    }
-
-    if apply_clicked {
-        match script.reload(editor_buf) {
-            Ok(()) => {
-                diagnostics.clear();
-                core.sync_request_filter(script);
-                core.sync_script_context(script, Some(config_path));
-                core.enforce_memory_policy(script);
-                core.push_toast(tr!(
-                    "Применено. Байткод: {} Б, правил: {}",
-                    "Applied. Bytecode: {} B, rules: {}",
-                    script.bytecode_bytes(),
-                    script.rule_count()
-                ));
-            }
-            Err(errs) => {
-                *diagnostics = errs;
-                core.push_toast(tr("Сначала исправьте ошибки в .wbl", "Fix the errors in the .wbl first"));
-            }
-        }
-    }
-
-    if save_clicked {
-        match script.reload(editor_buf) {
-            Ok(()) => {
-                diagnostics.clear();
-                core.sync_request_filter(script);
-                core.sync_script_context(script, Some(config_path));
-                core.enforce_memory_policy(script);
-                match std::fs::write(config_path, editor_buf.as_bytes()) {
-                    Ok(()) => {
-                        *last_file_mtime = std::fs::metadata(config_path)
-                            .and_then(|m| m.modified())
-                            .ok();
-                        core.push_toast(tr!("Сохранено и применено: {}", "Saved and applied: {}", config_path.display()));
-                    }
-                    Err(e) => {
-                        core.push_toast(tr!("Применено, но файл не сохранён: {e}", "Applied, but the file was not saved: {e}"));
-                    }
-                }
-            }
-            Err(errs) => {
-                *diagnostics = errs;
-                core.push_toast(tr("Не сохранено: в .wbl есть ошибки", "Not saved: the .wbl has errors"));
-            }
+    if apply_clicked || save_clicked {
+        let applied = settings::apply(core, script, config_path, editor_buf, diagnostics);
+        if !applied {
+            core.push_toast(tr("Сначала исправьте ошибки в .wbl", "Fix the errors in the .wbl first"));
+        } else if !save_clicked {
+            core.push_toast(tr("Применено до перезапуска, файл не изменён", "Applied until a restart, the file is unchanged"));
+        } else if settings::save(core, config_path, editor_buf, last_file_mtime) {
+            core.push_toast(tr!("Сохранено и применено: {}", "Saved and applied: {}", config_path.display()));
         }
     }
 
@@ -747,7 +657,8 @@ pub fn render_chrome_escape_pill(
     palette: &UiPalette,
 ) {
     let topbar_hidden = script.theme().topbar == TopbarStyle::Hidden;
-    if !core.zen_mode && !topbar_hidden {
+    // The settings drawer has its close button in the same corner.
+    if core.config_editor_open || (!core.zen_mode && !topbar_hidden) {
         return;
     }
 
@@ -779,7 +690,7 @@ pub fn render_chrome_escape_pill(
                         } else if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(tr("Редактор .wbl (Ctrl+E)", ".wbl editor (Ctrl+E)"))
+                                    RichText::new(tr("Настройки (Ctrl+E)", "Settings (Ctrl+E)"))
                                         .small()
                                         .color(palette.accent),
                                 )
@@ -787,7 +698,7 @@ pub fn render_chrome_escape_pill(
                             )
                             .clicked()
                         {
-                            core.config_editor_open = !core.config_editor_open;
+                            core.config_editor_open = true;
                         }
                     });
                 });

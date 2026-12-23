@@ -23,17 +23,17 @@ use crate::vm::EvalContext;
 /// Built-in default `.wbl` script compiled by [`WoobleRuntime::default_runtime`].
 pub const DEFAULT_SCRIPT: &str = r#"// Wooble Browser Default Customization Script (.wbl)
 
-theme "midnight" {
-    bg: #0e1017
-    surface: #161a24
-    fg: #e6ebf5
-    muted: #8b95ad
-    accent: #6c8cff
-    border: #252b3b
-    radius: 8
+theme "folders" {
+    bg: #ffffff
+    surface: #f0f0f3
+    fg: #16161a
+    muted: #5c5c66
+    accent: #2f5bd8
+    border: #dcdce2
+    radius: 10
     font_size: 14
-    tabs: vertical(width: 224, autohide: false)
-    topbar: compact
+    tabs: folders
+    topbar: normal
 }
 
 memory {
@@ -172,9 +172,8 @@ impl ScriptEngine for WoobleRuntime {
         &self.theme
     }
 
-    fn preview_theme(&mut self, preset: &str) -> Result<(), Vec<LangDiagnostic>> {
-        self.theme = Self::compile(preset)?.theme;
-        Ok(())
+    fn preview_theme(&mut self, theme: ThemeConfig) {
+        self.theme = theme;
     }
 
     fn status_bar(&self) -> StatusBarConfig {
@@ -477,8 +476,8 @@ mod tests {
     fn parses_and_executes_real_wooble_wbl() {
         let rt = WoobleRuntime::compile(REAL_WOOBLE_WBL).expect("wooble.wbl must compile cleanly");
 
-        // Theme matches ThemeConfig::default()
-        assert_eq!(rt.theme(), &ThemeConfig::default());
+        // The theme is the folder one
+        assert_eq!(rt.theme().tabs, TabLayout::Folders);
 
         // Memory policy matches MemoryPolicy::default()
         assert_eq!(rt.memory_policy(), &MemoryPolicy::default());
@@ -575,7 +574,7 @@ mod tests {
     #[test]
     fn default_runtime_works() {
         let rt = WoobleRuntime::default_runtime();
-        assert_eq!(rt.theme(), &ThemeConfig::default());
+        assert_eq!(rt.theme().tabs, TabLayout::Folders);
         assert_eq!(rt.memory_policy(), &MemoryPolicy::default());
         assert_eq!(rt.rule_count(), 5);
         assert_eq!(
@@ -748,6 +747,8 @@ bind "16" => notify("hello")
         let rt = WoobleRuntime::compile(src).expect("all actions must compile");
         assert_eq!(rt.theme().tabs, TabLayout::Horizontal);
         assert_eq!(rt.theme().topbar, TopbarStyle::Normal);
+        let folders = WoobleRuntime::compile("theme \"f\" { tabs: folders }").unwrap();
+        assert_eq!(folders.theme().tabs, TabLayout::Folders);
         let actions: Vec<Action> = rt.bindings().iter().map(|b| b.action.clone()).collect();
         assert_eq!(
             actions,

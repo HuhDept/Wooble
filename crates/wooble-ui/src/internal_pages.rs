@@ -32,6 +32,8 @@ pub struct LibraryPageState {
     pub(crate) welcome: bool,
     /// A theme picked there, waiting to be written into the `.wbl` file.
     pub(crate) save_theme: Option<&'static str>,
+    /// The built-in theme marked there as chosen.
+    pub(crate) theme_in_use: Option<usize>,
     detected_browsers: Option<Vec<DetectedBrowserProfile>>,
     windows_registered: Option<bool>,
 }
@@ -707,13 +709,13 @@ fn small_badge(
         });
 }
 
-fn unix_now_secs() -> i64 {
+pub(crate) fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-fn format_visit_time(timestamp: i64, now: i64) -> String {
+pub(crate) fn format_visit_time(timestamp: i64, now: i64) -> String {
     if timestamp <= 0 {
         return tr("Раньше", "Earlier").to_string();
     }

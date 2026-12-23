@@ -1,15 +1,23 @@
 //! Dynamic tab navigation supporting both Vertical Sidebar (with optional autohide)
-//! and Horizontal Tab Strip directly driven by `ThemeConfig::tabs`.
+//! Horizontal Tab Strip and Folder Tabs directly driven by `ThemeConfig::tabs`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Ui, Vec2};
 use wooble_core::{BrowserCore, BrowserMetrics, Tab};
-use wooble_types::{ScriptEngine, TabLayout, tr};
+use wooble_types::{Color, ScriptEngine, TabLayout, ThemeConfig, tr};
 
 use crate::icons::{self, Icon};
 use crate::theme::{UiPalette, mix, semibold, text_line, with_alpha};
+
+/// Where a [`tab_row`] stands.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Sidebar,
+    Strip,
+    Folder,
+}
 
 enum TabAction {
     SwitchWorkspace(usize),
@@ -35,6 +43,22 @@ pub(crate) const PRIVATE_ACCENT: Color32 = Color32::from_rgb(0xa7, 0x77, 0xff);
 
 pub(crate) struct DraggedTab(pub u64);
 
+/// With folder tabs each workspace has its own accent. The first one keeps the accent of the theme.
+pub(crate) fn workspace_theme(core: &BrowserCore, theme: &ThemeConfig) -> ThemeConfig {
+    const COLORS: [Color; 3] = [Color::rgb(0xb8, 0x43, 0x0f), Color::rgb(0xa8, 0x29, 0x6b), Color::rgb(0x0e, 0x6b, 0x6b)];
+    const PRIVATE: Color = Color::rgb(0x4a, 0x3f, 0x6b);
+    let mut theme = theme.clone();
+    if theme.tabs == TabLayout::Folders {
+        let mut public = core.workspaces.iter().filter(|ws| !ws.private);
+        match public.position(|ws| ws.id == core.active_workspace) {
+            Some(0) => {}
+            Some(index) => theme.accent = COLORS[(index - 1) % COLORS.len()],
+            None => theme.accent = PRIVATE,
+        }
+    }
+    theme
+}
+
 /// Render either the vertical sidebar or horizontal tab strip based on `script.theme().tabs`.
 pub fn render_tabs(
     ui: &mut Ui,
@@ -59,6 +83,7 @@ pub fn render_tabs(
         TabLayout::Horizontal => {
             render_horizontal_strip(ui, core, palette, &mut actions);
         }
+        TabLayout::Folders => render_folders(ui, core, palette, &mut actions),
     }
 
     apply_tab_actions(core, script, actions);
@@ -137,7 +162,7 @@ fn render_vertical_sidebar(
                 .show(ui, |ui| {
                     let size = Vec2::new(ui.available_width(), ROW_HEIGHT);
                     for tab in awake {
-                        tab_row(ui, core, tab, size, false, palette, actions);
+                        tab_row(ui, core, tab, size, Row::Sidebar, palette, actions);
                     }
                     if asleep.is_empty() {
                         return;
@@ -153,7 +178,7 @@ fn render_vertical_sidebar(
                     }
                     if !folded {
                         for tab in asleep {
-                            tab_row(ui, core, tab, size, false, palette, actions);
+                            tab_row(ui, core, tab, size, Row::Sidebar, palette, actions);
                         }
                     }
                 });
@@ -331,13 +356,13 @@ fn tile(
     finish_tab(ui, core, tab, response, active, false, false, actions);
 }
 
-/// One tab as a single line, used by the sidebar and by the horizontal strip.
+/// One tab as a single line, used by the sidebar, the horizontal strip and the folders.
 fn tab_row(
     ui: &mut Ui,
     core: &BrowserCore,
     tab: &Tab,
     size: Vec2,
-    horizontal: bool,
+    place: Row,
     palette: &UiPalette,
     actions: &mut Vec<TabAction>,
 ) {
@@ -349,7 +374,18 @@ fn tab_row(
         return;
     }
     let hovered = ui.rect_contains_pointer(rect);
-    if active || hovered {
+    let frame = palette.folder_frame();
+    let mut rect = rect;
+    let mut palette = palette;
+    if place == Row::Folder {
+        // The active folder is part of the page below it, the others stand behind in the frame.
+        let fill = if active { palette.bg } else if hovered { frame.surface_hover } else { frame.surface };
+        if !active {
+            rect.min.y += 4.0;
+            palette = &frame;
+        }
+        ui.painter().rect_filled(rect, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, fill);
+    } else if active || hovered {
         let fill = if active { palette.surface_active } else { palette.surface_hover };
         ui.painter().rect_filled(rect, palette.small_radius(), fill);
     }
@@ -398,7 +434,7 @@ fn tab_row(
     let area = Rect::from_min_max(egui::pos2(rect.left() + 34.0, rect.top()), egui::pos2(right - 2.0, rect.bottom()));
     let font = egui::FontId::proportional(palette.font_size - 0.5);
     text_line(ui.painter(), area, Align::Min, &tab.title, font, color);
-    finish_tab(ui, core, tab, response, active, split, horizontal, actions);
+    finish_tab(ui, core, tab, response, active, split, place != Row::Sidebar, actions);
 }
 
 /// Clicks, dragging, hover and the context menu shared by every tab widget.
@@ -578,35 +614,101 @@ fn render_horizontal_strip(
                         actions.push(TabAction::NewTab);
                     }
 
-                    // Tabs shrink to fit before the strip starts to scroll.
-                    let tabs = workspace_tabs_ordered(core);
                     let strip = ui.available_width().max(120.0);
-                    let labelled = tabs.iter().filter(|tab| !tab.pinned).count().max(1) as f32;
-                    let pinned = tabs.iter().filter(|tab| tab.pinned).count() as f32 * 38.0;
-                    let each = ((strip - pinned) / labelled - 4.0).clamp(110.0, 200.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(strip, 34.0),
                         Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ScrollArea::horizontal()
-                                .id_salt("wooble_horiz_tabs_scroll")
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        for tab in tabs {
-                                            if tab.pinned {
-                                                let active = core.active_tab_id == Some(tab.id);
-                                                tile(ui, core, tab, Vec2::splat(34.0), active, Color32::TRANSPARENT, palette, actions);
-                                            } else {
-                                                tab_row(ui, core, tab, Vec2::new(each, 34.0), true, palette, actions);
-                                            }
-                                        }
-                                    });
-                                });
-                        },
+                        |ui| tab_strip(ui, core, strip, Row::Strip, palette, actions),
                     );
                 });
             });
         });
+}
+
+/// Workspace names above a row of folder tabs, on a frame in the color of the workspace.
+fn render_folders(ui: &mut Ui, core: &BrowserCore, palette: &UiPalette, actions: &mut Vec<TabAction>) {
+    let frame = palette.folder_frame();
+    egui::Panel::top("wooble_folder_tabs")
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::NONE.fill(frame.bg_deep).inner_margin(Margin { left: 10, right: 10, top: 2, bottom: 0 }))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
+            ui.horizontal(|ui| {
+                for ws in core.workspaces.iter().filter(|ws| !ws.private) {
+                    let selected = ws.id == core.active_workspace;
+                    let font = semibold(ui.ctx(), palette.font_size + 2.0);
+                    let color = if selected { frame.fg } else { frame.muted };
+                    let text = ui.painter().layout_no_wrap(ws.name.clone(), font, color);
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(text.size().x + 24.0, 32.0), Sense::click());
+                    if selected || response.hovered() || response.has_focus() {
+                        let fill = if selected { frame.surface_active } else { frame.surface };
+                        ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
+                    }
+                    ui.painter().galley(rect.center() - text.size() * 0.5, text, color);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, selected, &ws.name));
+                    let response = response.on_hover_text(tr!("{} · вкладок: {}", "{} · tabs: {}", ws.name, core.workspace_tab_count(ws.id)));
+                    handle_workspace_button(&response, ws.id, actions);
+                }
+                let private = core.private_workspace_id();
+                let selected = private == Some(core.active_workspace);
+                let label = tr("Приватное пространство: без истории и cookies", "Private workspace: no history or cookies");
+                let lock = icons::button(ui, Icon::Lock, 32.0, true, selected, &frame, label);
+                match private {
+                    Some(id) => handle_workspace_button(&lock, id, actions),
+                    None if lock.clicked() => actions.push(TabAction::OpenPrivateWorkspace),
+                    None => {}
+                }
+                if selected
+                    && core.workspaces.iter().any(|ws| !ws.private)
+                    && ui
+                        .add(egui::Button::new(RichText::new(tr("Очистить", "Clear")).color(frame.fg)).fill(frame.surface))
+                        .on_hover_text(tr("Закрыть приватное пространство и стереть его cookies и данные", "Close the private workspace and erase its cookies and data"))
+                        .clicked()
+                {
+                    actions.push(TabAction::ClosePrivateWorkspace);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::button(ui, Icon::Moon, 32.0, true, false, &frame, tr("Усыпить остальные вкладки (Ctrl+Shift+H)", "Put other tabs to sleep (Ctrl+Shift+H)")).clicked() {
+                        actions.push(TabAction::HibernateOthers);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                let strip = ui.available_width() - 38.0;
+                tab_strip(ui, core, strip, Row::Folder, palette, actions);
+                if icons::button(ui, Icon::Plus, 34.0, true, false, &frame, tr("Новая вкладка (Ctrl+T)", "New tab (Ctrl+T)")).clicked() {
+                    actions.push(TabAction::NewTab);
+                }
+            });
+        });
+}
+
+/// The tabs side by side. They shrink to fit before the strip starts to scroll.
+fn tab_strip(ui: &mut Ui, core: &BrowserCore, width: f32, place: Row, palette: &UiPalette, actions: &mut Vec<TabAction>) {
+    let tabs = workspace_tabs_ordered(core);
+    let labelled = tabs.iter().filter(|tab| !tab.pinned).count().max(1) as f32;
+    let height = if place == Row::Folder { 38.0 } else { 34.0 };
+    let pinned = tabs.iter().filter(|tab| tab.pinned).count() as f32 * (height + 4.0);
+    let each = ((width - pinned) / labelled - 4.0).clamp(110.0, 200.0);
+    ScrollArea::horizontal().id_salt("wooble_horiz_tabs_scroll").max_width(width).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for tab in tabs {
+                if !tab.pinned {
+                    tab_row(ui, core, tab, Vec2::new(each, height), place, palette, actions);
+                    continue;
+                }
+                let active = core.active_tab_id == Some(tab.id);
+                let frame = palette.folder_frame();
+                // On the frame a selected tile is light, as an active folder is.
+                let (palette, fill) = match place {
+                    Row::Folder => (&UiPalette { surface_active: palette.bg, ..frame }, frame.surface),
+                    _ => (palette, Color32::TRANSPARENT),
+                };
+                tile(ui, core, tab, Vec2::splat(height), active, fill, palette, actions);
+            }
+        });
+    });
 }
 
 fn workspace_tabs_ordered(core: &BrowserCore) -> Vec<&Tab> {
@@ -816,6 +918,24 @@ mod tests {
         let item = find(&frame(&mut core, vec![]), tr("Усыпить", "Put to sleep")).expect("menu item");
         frame(&mut core, click(item, PointerButton::Primary));
         assert!(core.tab(first).unwrap().state.is_hibernated());
+    }
+
+    #[test]
+    fn folder_tabs_color_each_workspace_and_leave_other_layouts_alone() {
+        let script = wooble_lang::WoobleRuntime::default_runtime();
+        let theme = wooble_types::ScriptEngine::theme(&script).clone();
+        let mut core = wooble_core::BrowserCore::new(Box::new(wooble_engine::StubEngine::new()));
+        let public: Vec<usize> = core.workspaces.iter().filter(|ws| !ws.private).map(|ws| ws.id).collect();
+        let mut seen = Vec::new();
+        for id in public {
+            core.active_workspace = id;
+            let accent = super::workspace_theme(&core, &theme).accent;
+            assert!(!seen.contains(&accent));
+            seen.push(accent);
+        }
+        assert_eq!(seen[0], theme.accent);
+        let strip = wooble_types::ThemeConfig { tabs: wooble_types::TabLayout::Horizontal, ..theme };
+        assert_eq!(super::workspace_theme(&core, &strip), strip);
     }
 
     #[test]

@@ -903,6 +903,33 @@ mod tests {
     #[cfg(feature = "servo-backend")]
     #[test]
     #[ignore = "runs Servo"]
+    fn blocks_sized_by_aspect_ratio_have_a_height() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::blocks_sized_by_aspect_ratio_have_a_height") { return; }
+        let page = r#"data:text/html,<!doctype html><div style="width:160px"><div id=card style="aspect-ratio:16/10;width:100%">
+            <div id=inner style="height:100%"></div></div></div>
+            <script>document.title = 'sizes ' + card.offsetHeight + ' ' + inner.offsetHeight</script>"#;
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, page, 200, 200, true);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(20), "the page never finished");
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event
+                    && title.starts_with("sizes ")
+                {
+                    assert_eq!(title, "sizes 100 100");
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo"]
     fn script_animations_have_a_playback_clock() {
         use std::time::{Duration, Instant};
         if isolated_diagnostic("tests::script_animations_have_a_playback_clock") { return; }
