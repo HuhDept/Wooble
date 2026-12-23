@@ -43,6 +43,10 @@ impl TabUserContent {
                 Rc::new(UserScript::from(include_str!("../animation_fix.js").to_owned()));
             manager.add_script(animation_fix.clone());
             self.scripts.push(animation_fix);
+            let google_search =
+                Rc::new(UserScript::from(include_str!("../google_search.js").to_owned()));
+            manager.add_script(google_search.clone());
+            self.scripts.push(google_search);
             let is_youtube =
                 self.host == "youtube.com" || self.host.ends_with(".youtube.com");
             if is_youtube {
