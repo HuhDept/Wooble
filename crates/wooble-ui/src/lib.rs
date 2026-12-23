@@ -363,8 +363,9 @@ impl WoobleApp {
 }
 
 impl eframe::App for WoobleApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Runs before every `ui`, and alone while the window is minimized. The engine must go on then:
+    /// everything it sends to this thread waits in memory, up to 85 MB per second for a video.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         if ctx.input(|input| !input.events.is_empty()) {
             self.last_input = Some(now);
@@ -379,15 +380,27 @@ impl eframe::App for WoobleApp {
             self.script.set_system_dark(system_dark);
         }
 
-        // 1. Background maintenance: external hot-reload, single-instance URLs, filter updates, engine tick.
+        // Background maintenance: external hot-reload, single-instance URLs, filter updates, engine tick.
         let visible_tabs = (self.core.active_tab_id, self.core.split_tab_id);
-        self.poll_incoming_urls(&ctx);
+        self.poll_incoming_urls(ctx);
         self.poll_external_hot_reload();
         if self.core.poll_filter_updates(self.script.as_mut()) {
             self.core
                 .sync_script_context(self.script.as_ref(), Some(&self.config_path));
         }
         self.core.tick(self.script.as_ref());
+        if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id) {
+            ctx.request_repaint();
+        }
+        if ctx.input(|input| input.viewport().visible()) == Some(false) {
+            self.schedule_repaint(ctx);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let visible_tabs = (self.core.active_tab_id, self.core.split_tab_id);
+        // 1. Show what the engine tick in `logic` brought.
         self.sync_page_textures(frame);
 
         let settings_shown = self.core.config_editor_open && !self.settings.code;
@@ -589,7 +602,16 @@ impl eframe::App for WoobleApp {
             || self.last_applied_theme.as_ref() != Some(&theme)
         {
             ctx.request_repaint();
-        } else if self.core.engine.has_pending_activity() {
+        } else {
+            self.schedule_repaint(&ctx);
+        }
+    }
+}
+
+impl WoobleApp {
+    /// Wake up again when the engine, a download or the memory policy needs it.
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.core.engine.has_pending_activity() {
             match &self.repaint_pacer {
                 Some(pacer) => pacer.request_repaint(),
                 None => ctx.request_repaint(),
@@ -728,6 +750,23 @@ mod tests {
         app.poll_external_hot_reload();
         assert_eq!(names(&app), "ABCD");
         assert_eq!(app.core.active_tab().unwrap().workspace_id, last);
+    }
+
+    #[test]
+    fn the_engine_runs_while_the_window_is_minimized() {
+        let script = wooble_lang::WoobleRuntime::default_runtime();
+        let mut app = WoobleApp::new_with_profile(
+            Box::new(wooble_engine::StubEngine::new()), Box::new(script), PathBuf::from("missing.wbl"),
+            BrowserProfile::Private, None, Vec::new(), None,
+        );
+        // Only `BrowserCore::tick` removes an expired message.
+        app.core.toasts.push(wooble_core::Toast { duration: Duration::ZERO, ..wooble_core::Toast::new("old") });
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+        // What eframe does with a minimized window: `App::logic` without `App::ui`.
+        let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        assert!(app.core.toasts.is_empty());
     }
 
     #[test]

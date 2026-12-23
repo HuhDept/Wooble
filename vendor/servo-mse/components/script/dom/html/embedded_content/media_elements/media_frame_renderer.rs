@@ -68,6 +68,11 @@ impl FrameHolder {
     }
 }
 
+/// Paint reads frames on the embedder's window thread, which may stop for minutes, e.g. while a file
+/// dialog is open. Its queue has no limit, so new frames are skipped while this many are in memory.
+/// Paint and `current_frame_holder` keep one or two of them during normal playback.
+const MAX_FRAMES_IN_MEMORY: usize = 8;
+
 #[derive(MallocSizeOf)]
 pub(crate) struct MediaFrameRenderer {
     webview_id: WebViewId,
@@ -85,6 +90,8 @@ pub(crate) struct MediaFrameRenderer {
     old_frame: Option<ImageKey>,
     very_old_frame: Option<ImageKey>,
     current_frame_holder: Option<FrameHolder>,
+    #[ignore_malloc_size_of = "Weak"]
+    sent_frames: Vec<Weak<Vec<u8>>>,
     /// Whether to keep the picture of a released player, until the next one is at its position.
     skips_new_frames: bool,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
@@ -109,6 +116,7 @@ impl MediaFrameRenderer {
             old_frame: None,
             very_old_frame: None,
             current_frame_holder: None,
+            sent_frames: Vec::new(),
             skips_new_frames: false,
             poster_frame: None,
         }
@@ -270,6 +278,13 @@ impl VideoFrameRenderer for MediaFrameRenderer {
             (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
         {
             return;
+        }
+        if !frame.is_gl_texture() {
+            self.sent_frames.retain(|sent| sent.strong_count() > 0);
+            if self.sent_frames.len() >= MAX_FRAMES_IN_MEMORY {
+                return;
+            }
+            self.sent_frames.push(Arc::downgrade(&frame.get_data()));
         }
 
         let mut updates = smallvec::smallvec![];
