@@ -85,7 +85,7 @@ pub(crate) fn render_task_manager(
             ui.add_space(8.0);
             let current = limits_of(policy);
             // Edits live in egui's scratch memory until applied to the `.wbl` file.
-            let draft_id = egui::Id::new("wooble_limits_draft");
+            let draft_id = egui::Id::unique("wooble_limits_draft");
             let mut draft = ui.data_mut(|d| *d.get_temp_mut_or(draft_id, current));
             let row = Vec2::new(ui.available_width(), 28.0);
             ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {

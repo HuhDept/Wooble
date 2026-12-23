@@ -884,10 +884,24 @@ fn render_live_servo_surface(
     let held_id = egui::Id::unique(("wooble_page_press", tab.id));
     let was_held = ui.data(|data| data.get_temp::<Option<PointerButton>>(held_id)).flatten();
     let mut held = was_held;
+    // A window or popup drawn over the page takes the pointer for itself.
+    let (ctx, page_layer) = (ui.ctx().clone(), ui.layer_id());
+    let on_page = |pos| is_on_page(&ctx, rect, page_layer, pos);
+    // Asked before `input`: both lock the context.
+    let hover_on_page = ctx.pointer_hover_pos().is_some_and(on_page);
+    let pressed_on_page: Vec<egui::Pos2> = ctx
+        .input(|input| input.events.iter().filter_map(|event| match event {
+            Event::PointerButton { pos, .. } => Some(*pos),
+            _ => None,
+        }).collect::<Vec<_>>())
+        .into_iter()
+        .filter(|pos| on_page(*pos))
+        .collect();
     ui.input(|input_state| {
         if !popup_open
             && let Some(pos) = input_state.pointer.hover_pos()
-            && rect.contains(pos)
+            // A drag begun on the page keeps moving under a window.
+            && (hover_on_page || was_held.is_some() && rect.contains(pos))
         {
             let rel_x = (pos.x - rect.min.x) / points_per_pixel.x;
             let rel_y = (pos.y - rect.min.y) / points_per_pixel.y;
@@ -897,7 +911,7 @@ fn render_live_servo_surface(
             }
 
             let scroll = input_state.smooth_scroll_delta;
-            if scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01 {
+            if hover_on_page && (scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01) {
                 inputs.push((
                     tab.id,
                     EngineInput::Scroll {
@@ -927,7 +941,7 @@ fn render_live_servo_surface(
                     button,
                     pressed,
                     modifiers,
-                } if rect.contains(*pos) || popup_button_release => {
+                } if pressed_on_page.contains(pos) || popup_button_release => {
                     let rel_x = (pos.x - rect.min.x) / points_per_pixel.x;
                     let rel_y = (pos.y - rect.min.y) / points_per_pixel.y;
                     let btn = match button {
@@ -1031,6 +1045,10 @@ fn render_live_servo_surface(
     if held != was_held {
         ui.data_mut(|data| data.insert_temp(held_id, held));
     }
+}
+
+fn is_on_page(ctx: &egui::Context, rect: egui::Rect, page: egui::LayerId, pos: egui::Pos2) -> bool {
+    rect.contains(pos) && ctx.layer_id_at(pos).is_none_or(|layer| layer == page)
 }
 
 fn map_cursor_icon(cursor: EngineCursor) -> CursorIcon {
@@ -1501,4 +1519,28 @@ fn chip_button(
             .stroke(Stroke::NONE)
             .corner_radius(palette.small_radius()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_window_over_the_page_takes_the_pointer() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut page = None;
+        // A window gets its size in the first frame.
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| page = Some((ui.max_rect(), ui.layer_id())));
+                egui::Window::new("w").fixed_pos((100.0, 100.0)).fixed_size((200.0, 200.0)).show(ui.ctx(), |ui| {
+                    ui.allocate_space(egui::vec2(200.0, 200.0));
+                });
+            });
+            output.textures_delta.clear();
+        }
+        let (rect, layer) = page.unwrap();
+        assert!(!super::is_on_page(&ctx, rect, layer, egui::pos2(200.0, 200.0)));
+        assert!(super::is_on_page(&ctx, rect, layer, egui::pos2(600.0, 400.0)));
+    }
 }
