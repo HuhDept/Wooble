@@ -2,7 +2,7 @@ param(
     [string]$MediaSdk = $env:WOOBLE_GSTREAMER_SDK,
     [string]$Executable,
     [string]$Velopack,
-    [string]$Destination = "dist/Wooble-v0.0.3-beta-win64.zip"
+    [string]$Destination = "dist/Wooble-v0.0.4-beta-win64.zip"
 )
 
 $ErrorActionPreference = "Stop"

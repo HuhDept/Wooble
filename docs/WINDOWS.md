@@ -22,7 +22,7 @@ Wooble предлагает сохранить пароль после удач�
 .\scripts\package.ps1
 ```
 
-Скрипт собирает обычный release Wooble, компилирует исправленную библиотеку MSE, заменяет FFmpeg из SDK сборкой под LGPL, собирает лицензии и создаёт `dist/Wooble-v0.0.3-beta-win64.zip`. Для проверки распакованного экземпляра выполните команду из папки архива.
+Скрипт собирает обычный release Wooble, компилирует исправленную библиотеку MSE, заменяет FFmpeg из SDK сборкой под LGPL, собирает лицензии и создаёт `dist/Wooble-v0.0.4-beta-win64.zip`. Для проверки распакованного экземпляра выполните команду из папки архива.
 
 ```powershell
 .\wooble.exe --verify-youtube
@@ -57,7 +57,7 @@ vpk download github --repoUrl https://github.com/HuhDept/Wooble --pre --outputDi
 ```
 
 ```powershell
-vpk upload github --repoUrl https://github.com/HuhDept/Wooble --outputDir dist/velopack --publish --tag v0.0.4-beta --releaseName "Wooble 0.0.4 Beta" --token (gh auth token)
+vpk upload github --repoUrl https://github.com/HuhDept/Wooble --outputDir dist/velopack --publish --tag v0.0.5-beta --releaseName "Wooble 0.0.5 Beta" --token (gh auth token)
 ```
 
 Репозиторий должен быть публичным: программа читает выпуски без токена.
