@@ -33,7 +33,6 @@ const BUILTIN_COSMETIC_SELECTORS: &[&str] = &[
     "ytd-display-ad-renderer",
     "ytd-banner-promo-renderer",
     "#player-ads",
-    ".video-ads.ytp-ad-module",
     ".ytp-ad-overlay-container",
 ];
 
@@ -776,6 +775,13 @@ fn diagnostic(file: &FileDecl, message: String) -> Vec<LangDiagnostic> {
         col: file.span.col,
         message,
     }]
+}
+
+#[test]
+fn builtin_selectors_keep_the_youtube_skip_button() {
+    // "Skip ad" lives inside .video-ads.ytp-ad-module.
+    let css = CosmeticRules::default().css_for_host("www.youtube.com", true).unwrap();
+    assert!(!css.contains(".video-ads") && !css.contains(".ytp-ad-module"));
 }
 
 #[test]

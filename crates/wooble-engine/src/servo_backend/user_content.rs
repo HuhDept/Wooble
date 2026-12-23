@@ -23,9 +23,9 @@ impl TabUserContent {
         let Some(manager) = self.manager.clone() else {
             return;
         };
-        if let Some(filter) = cosmetic
-            && let Some(cosmetic_css) = filter(&self.host)
-        {
+        let cosmetic_css = cosmetic.and_then(|filter| filter(&self.host));
+        let blocking = cosmetic_css.is_some();
+        if let Some(cosmetic_css) = cosmetic_css {
             let cosmetic_url = Url::parse("https://wooble.local/cosmetic.css")
                 .expect("static cosmetic stylesheet url must parse");
             let sheet = Rc::new(UserStyleSheet::new(cosmetic_css, cosmetic_url));
@@ -55,6 +55,12 @@ impl TabUserContent {
                     Rc::new(UserScript::from(include_str!("../youtube_search.js").to_owned()));
                 manager.add_script(youtube_search.clone());
                 self.scripts.push(youtube_search);
+                if blocking {
+                    let youtube_ads =
+                        Rc::new(UserScript::from(include_str!("../youtube_ads.js").to_owned()));
+                    manager.add_script(youtube_ads.clone());
+                    self.scripts.push(youtube_ads);
+                }
             }
         }
         if js_enabled && let Some(ua) = &self.user_agent {
