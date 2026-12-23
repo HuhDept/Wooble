@@ -1368,6 +1368,59 @@ mod tests {
         }
     }
 
+    /// Sizes are answered without rebuilding the stacking context tree: they must still be new.
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo"]
+    fn sizes_follow_layout_changes() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::sizes_follow_layout_changes") { return; }
+        let page = r#"data:text/html,<!doctype html><body style="margin:0">
+            <img id="image" width="7" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+                style="display:block; width:50px; height:20px; padding:3px; transform:scale(2)">
+            <div id="box" style="height:10px; overflow:auto"><div id="content" style="height:100px"></div></div>
+            <div id="other" style="width:40px; border:1px solid"></div><script>
+            const check = (what, actual, expected) => { if (actual !== expected) throw what + ' is ' + actual + ', not ' + expected; };
+            const seen = [];
+            const resized = async (height, width) => {
+                for (let i = 0; seen.at(-1) !== height + ' ' + width; i++) {
+                    if (i > 100) throw 'observed ' + seen;
+                    await new Promise((resolve) => setTimeout(resolve, 20));
+                }
+            };
+            (async () => {
+                check('first image width', image.width, 50);
+                check('first scroll height', box.scrollHeight, 100);
+                new ResizeObserver(([entry]) => other.style.width = entry.contentRect.height / 2 + 'px').observe(content);
+                new ResizeObserver(([entry]) => seen.push(content.clientHeight + ' ' + entry.borderBoxSize[0].inlineSize))
+                    .observe(other, { box: 'border-box' });
+                await resized(100, 52);
+                image.style.width = '80px'; image.style.height = '30px'; content.style.height = '300px';
+                check('image width', image.width, 80);
+                check('image height', image.height, 30);
+                check('scroll height', box.scrollHeight, 300);
+                check('box top', box.getBoundingClientRect().top, 36);
+                await resized(300, 152);
+                image.style.display = 'none';
+                check('hidden image width', image.width, 7);
+                check('moved box top', box.getBoundingClientRect().top, 0);
+            })().then(() => document.title = 'passed', (error) => document.title = 'failed: ' + error)</script>"#;
+        let mut engine = super::create_backend(true);
+        engine.create_view(1, page, 400, 300, true);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(20), "the page never finished");
+            engine.tick();
+            for event in engine.drain_events() {
+                if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event {
+                    if title == "passed" { return; }
+                    assert!(!title.starts_with("failed"), "{title}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[cfg(feature = "servo-backend")]
     #[test]
     #[ignore = "loads YouTube through Servo for 15 seconds"]

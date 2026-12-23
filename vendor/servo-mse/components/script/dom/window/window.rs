@@ -3292,6 +3292,38 @@ impl Window {
         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
     }
 
+    /// Query the size of a node's box, not counting transforms. A size does not depend on where the
+    /// box is, so unlike [`Self::box_area_query`] this does not rebuild the stacking context tree.
+    pub(crate) fn box_size_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        area: BoxAreaType,
+    ) -> Option<Size2D<Au, CSSPixel>> {
+        self.layout_reflow(cx, QueryMsg::ClientRectQuery);
+        self.box_size_query_without_reflow(node, area)
+    }
+
+    /// Do the same kind of query as [`Self::box_size_query`], but do not force a reflow.
+    pub(crate) fn box_size_query_without_reflow(
+        &self,
+        node: &Node,
+        area: BoxAreaType,
+    ) -> Option<Size2D<Au, CSSPixel>> {
+        let layout = self.layout.borrow();
+        // Layout answers no box query before it has built its first stacking context tree. An
+        // outdated tree is enough here. A tree always knows the scroll offset of the viewport.
+        if layout
+            .scroll_offset(self.pipeline_id().root_scroll_id())
+            .is_none()
+        {
+            layout.ensure_stacking_context_tree(self.viewport_details.get());
+        }
+        layout
+            .query_box_area(node.to_trusted_node_address(), area, true)
+            .map(|rect| rect.size)
+    }
+
     pub(crate) fn box_areas_query(
         &self,
         cx: &mut JSContext,
@@ -3326,13 +3358,14 @@ impl Window {
     }
 
     /// Find the scroll area of the given node, if it is not None. If the node
-    /// is None, find the scroll area of the viewport.
+    /// is None, find the scroll area of the viewport. For a node only the size is
+    /// up to date, as its position would need a new stacking context tree.
     pub(crate) fn scrolling_area_query(
         &self,
         cx: &mut JSContext,
         node: Option<&Node>,
     ) -> Rect<i32, CSSPixel> {
-        self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
+        self.layout_reflow(cx, QueryMsg::ClientRectQuery);
         self.layout
             .borrow()
             .query_scrolling_area(node.map(Node::to_trusted_node_address))

@@ -39,7 +39,7 @@ use js::jsapi::JSObject;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
 use layout_api::{
-    ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
+    ContainerTimingRecord, LCPCandidate, PendingRestyle, QueryMsg, ReflowGoal, ReflowPhasesRun,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
 };
 use malloc_size_of::MallocSizeOfOps;
@@ -3630,8 +3630,9 @@ impl Document {
         // Step 16.2. While true:
         loop {
             // Step 16.2.1. Recalculate styles and update layout for doc.
-            self.window()
-                .reflow_for_non_flushing_update_the_rendering_queries(cx);
+            // Observers mostly need sizes, which do not need a stacking context tree. The queries
+            // that do need it build it themselves.
+            self.window().layout_reflow(cx, QueryMsg::ClientRectQuery);
 
             // Step 16.2.2. Let hadInitialVisibleContentVisibilityDetermination be false.
             // Step 16.2.3. For each element element with 'auto' used value of 'content-visibility':

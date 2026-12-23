@@ -1433,11 +1433,11 @@ impl HTMLImageElement {
         if let Some(content_box) =
             element
                 .owner_window()
-                .box_area_query(cx, element.upcast(), BoxAreaType::Content, true)
+                .box_size_query(cx, element.upcast(), BoxAreaType::Content)
         {
             return (
-                content_box.size.width.to_px() as u32,
-                content_box.size.height.to_px() as u32,
+                content_box.width.to_px() as u32,
+                content_box.height.to_px() as u32,
             );
         }
         // Step 2. Let width and height be 0.

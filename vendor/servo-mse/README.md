@@ -20,6 +20,8 @@ Pages get light default colors unless they ask for dark ones. Stylo picks system
 
 Four changes keep the page thread from standing still, which was most visible on YouTube. `screen.*`, `outerWidth` and `screenX` come from a process-wide value that Wooble sets with `servo::set_screen_geometry`; the original asks the window thread on every read and waits for its next tick. Repeated ids are no longer put in document order before every reflow and every selector query: only a query on the document that contains an id does so, and a query on another node walks its own subtree instead of the whole document (`tree_ordered_index_map.rs`). A closed player is disposed of on a thread of its own, because GStreamer takes about 200 ms to stop. `requestIdleCallback` runs page callbacks when the event loop has nothing else to do.
 
+Questions about sizes do not rebuild the stacking context tree: `scrollWidth` and `scrollHeight`, the `width` and `height` of images, and the check for changed sizes in the resize observer step (`box_size_query` in `window.rs`). The original rebuilds it for the whole page whenever one of them follows a change, although only positions need it. Entries of a resize observer still do, because their device pixel size depends on the position.
+
 `getVideoPlaybackQuality` counts the frames that reached the GStreamer sink. The dropped ones are those the sink dropped and those skipped while eight frames were in memory.
 
 Build and package from a Visual Studio developer shell with `scripts/package.ps1`. Refer to `docs/WINDOWS.md` for SDK requirements and the playback check.

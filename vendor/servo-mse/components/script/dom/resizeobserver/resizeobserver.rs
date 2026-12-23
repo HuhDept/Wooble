@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app_units::Au;
 use dom_struct::dom_struct;
-use euclid::Rect;
 use euclid::num::Zero;
+use euclid::{Rect, Size2D};
 use html5ever::ns;
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -413,12 +413,12 @@ fn calculate_box_size(
             // but the spec will expand to cover all fragments.
             let content_box = target
                 .owner_window()
-                .box_area_query_without_reflow(target.upcast(), BoxAreaType::Content, true)
-                .unwrap_or_else(Rect::zero);
+                .box_size_query_without_reflow(target.upcast(), BoxAreaType::Content)
+                .unwrap_or_else(Size2D::zero);
 
             (
-                content_box.size.width.to_f64_px(),
-                content_box.size.height.to_f64_px(),
+                content_box.width.to_f64_px(),
+                content_box.height.to_f64_px(),
             )
         },
         ResizeObserverBoxOptions::Border_box => {
@@ -426,11 +426,11 @@ fn calculate_box_size(
             // but the spec will expand to cover all fragments.
             let border_box = target
                 .owner_window()
-                .box_area_query_without_reflow(target.upcast(), BoxAreaType::Border, true)
-                .unwrap_or_else(Rect::zero);
+                .box_size_query_without_reflow(target.upcast(), BoxAreaType::Border)
+                .unwrap_or_else(Size2D::zero);
             (
-                border_box.size.width.to_f64_px(),
-                border_box.size.height.to_f64_px(),
+                border_box.width.to_f64_px(),
+                border_box.height.to_f64_px(),
             )
         },
         ResizeObserverBoxOptions::Device_pixel_content_box => {
