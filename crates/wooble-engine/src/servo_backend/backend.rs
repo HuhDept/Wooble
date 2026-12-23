@@ -420,6 +420,16 @@ impl WebEngineBackend for ServoEngine {
         }
     }
 
+    fn set_screen(&mut self, size: [i32; 2], window: [i32; 4]) {
+        self.private_worker.set_screen(size, window);
+        let [x, y, width, height] = window;
+        servo::set_screen_geometry(servo::ScreenGeometry {
+            size: size.into(),
+            available_size: size.into(),
+            window_rect: servo::DeviceIntRect::from_origin_and_size((x, y).into(), (width, height).into()),
+        });
+    }
+
     fn set_dark_mode(&mut self, dark: bool) {
         if self.dark_mode == dark {
             return;

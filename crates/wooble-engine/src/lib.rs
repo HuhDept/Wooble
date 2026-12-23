@@ -388,6 +388,11 @@ pub trait WebEngineBackend {
     fn set_dark_mode(&mut self, dark: bool) {
         let _ = dark;
     }
+    /// Size of the screen and the window's `[x, y, width, height]` in physical pixels, which pages
+    /// read as `screen.*`, `outerWidth` and `screenX`. Zeros until the first call.
+    fn set_screen(&mut self, size: [i32; 2], window: [i32; 4]) {
+        let _ = (size, window);
+    }
     fn set_js_enabled(&mut self, tab_id: u64, enabled: bool);
     /// Choose the low-power (`Software`, default) or high-performance (`Gpu`) adapter for a tab.
     fn set_tab_renderer(&mut self, _tab_id: u64, _mode: RendererMode) {}

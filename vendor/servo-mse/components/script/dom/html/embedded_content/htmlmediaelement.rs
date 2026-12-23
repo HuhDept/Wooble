@@ -2614,6 +2614,15 @@ impl HTMLMediaElement {
         }
     }
 
+    /// How many frames of the current video were decoded, and how many of them were not shown.
+    pub(crate) fn video_frames(&self) -> (u64, u64) {
+        let Some(player) = self.player.borrow().clone() else {
+            return (0, 0);
+        };
+        let (total, dropped) = player.lock().unwrap().video_frames();
+        (total, dropped + self.video_renderer.lock().unwrap().skipped_frames())
+    }
+
     pub(crate) fn set_audio_track(&self, idx: usize, enabled: bool) {
         if let Some(ref player) = *self.player.borrow() &&
             let Err(error) = player.lock().unwrap().set_audio_track(idx as i32, enabled)

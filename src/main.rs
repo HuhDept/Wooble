@@ -1032,6 +1032,76 @@ mod tests {
     #[cfg(feature = "servo-backend")]
     #[test]
     #[ignore = "runs Servo"]
+    fn pages_read_the_window_repeated_ids_and_idle_time_without_waiting() {
+        use std::time::{Duration, Instant};
+        if isolated_diagnostic("tests::pages_read_the_window_repeated_ids_and_idle_time_without_waiting") { return; }
+        let page = r#"data:text/html,<!doctype html><p id=a class=one></p><div id=box><p id=a class=two><b></b></p></div><script>(async () => {
+            const check = (ok, what) => { if (!ok) throw what; };
+            const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+            const classes = (root, selector) => [...root.querySelectorAll(selector)].map((e) => e.className).join();
+            check([screen.width, screen.availHeight, outerWidth, outerHeight, screenX, screenTop].join() === '1920,1080,800,600,10,20',
+                'window ' + [screen.width, screen.availHeight, outerWidth, outerHeight, screenX, screenTop]);
+            const start = performance.now();
+            for (let i = 0; i < 500; i++) screen.width + outerWidth;
+            check(performance.now() - start < 500, 'the window was read in ' + (performance.now() - start) + ' ms');
+            const third = document.createElement('p');
+            third.id = 'a';
+            third.className = 'three';
+            box.prepend(third);
+            check(classes(box, '%23a') === 'three,two', 'ids in a subtree: ' + classes(box, '%23a'));
+            check(box.querySelector('%23a').className === 'three' && box.querySelector('%23a b').parentNode.className === 'two', 'first id in a subtree');
+            check(classes(document, '%23a') === 'one,three,two', 'ids in the document: ' + classes(document, '%23a'));
+            box.append(third);
+            check(document.getElementById('a').className === 'one' && classes(box, '%23a') === 'two,three', 'ids after a move');
+            third.remove();
+            check(classes(document, '%23a') === 'one,two' && !third.querySelector('%23a'), 'ids after a removal');
+            const deadlines = [];
+            cancelIdleCallback(requestIdleCallback(() => deadlines.push('canceled')));
+            requestIdleCallback(function again(deadline) {
+                deadlines.push(deadline.timeRemaining());
+                check(deadline instanceof IdleDeadline && !deadline.didTimeout, 'deadline');
+                if (deadlines.length < 1000) requestIdleCallback(again);
+            });
+            await wait(500);
+            check(deadlines.length >= 2 && deadlines.length < 60, deadlines.length + ' idle callbacks in 500 ms');
+            check(deadlines.every((left) => left >= 0 && left <= 50) && deadlines.some((left) => left > 0), 'idle time ' + deadlines);
+            let late;
+            requestIdleCallback((deadline) => late = deadline.didTimeout, { timeout: 100 });
+            const busy = new MessageChannel(), end = performance.now() + 400;
+            await new Promise((done) => {
+                busy.port1.onmessage = () => {
+                    for (const until = performance.now() + 5; performance.now() < until;);
+                    performance.now() < end ? busy.port2.postMessage(0) : done();
+                };
+                for (let i = 0; i < 3; i++) busy.port2.postMessage(0);
+            });
+            check(late !== undefined, 'the timeout was ignored');
+        })().then(() => document.title = 'passed', (error) => document.title = 'failed: ' + error)</script>"#;
+        let mut engine = super::create_backend(true);
+        engine.set_screen([1920, 1080], [10, 20, 800, 600]);
+        // The second tab is private: its page runs in the worker process.
+        for tab_id in [1, 2] {
+            engine.set_tab_private(tab_id, tab_id == 2);
+            engine.create_view(tab_id, page, 200, 100, true);
+            let start = Instant::now();
+            let mut passed = false;
+            while !passed {
+                assert!(start.elapsed() < Duration::from_secs(20), "the page of tab {tab_id} never finished");
+                engine.tick();
+                for event in engine.drain_events() {
+                    if let wooble_engine::EngineEvent::TitleChanged { title, .. } = event {
+                        passed |= title == "passed";
+                        assert!(!title.starts_with("failed"), "tab {tab_id}: {title}");
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    #[test]
+    #[ignore = "runs Servo"]
     fn script_animations_have_a_playback_clock() {
         use std::time::{Duration, Instant};
         if isolated_diagnostic("tests::script_animations_have_a_playback_clock") { return; }
@@ -1240,6 +1310,9 @@ mod tests {
             await appendSeconds(4, 8);
             await checkPicture(5.5);
             await checkPicture(8.5);
+            const quality = video.getVideoPlaybackQuality();
+            check(quality.totalVideoFrames > 20 && quality.droppedVideoFrames <= quality.totalVideoFrames && quality.creationTime > 0,
+                'frames ' + quality.totalVideoFrames + ' dropped ' + quality.droppedVideoFrames);
             source.endOfStream();
             for (let i = 0; !video.ended; i++) { check(i < 100, 'no end at ' + video.currentTime); await wait(100); }
             check(video.paused && video.currentTime === video.duration, 'ended at ' + video.currentTime);

@@ -20,6 +20,7 @@ impl PrivateWorkerProxy {
             next_find_id: 1,
             pending_activity: false,
             dark_mode: true,
+            screen: None,
             visible_ids: Vec::new(),
             script_context: None,
             repaint_waker,
@@ -211,6 +212,9 @@ impl PrivateWorkerProxy {
         self.send(WorkerCommand::SetDarkMode {
             dark: self.dark_mode,
         });
+        if let Some((size, window)) = self.screen {
+            self.send(WorkerCommand::SetScreen { size, window });
+        }
         if let Some((source, config_path)) = self.script_context.clone() {
             self.send(WorkerCommand::SetScriptContext {
                 source,
@@ -546,6 +550,12 @@ impl PrivateWorkerProxy {
 
     pub(crate) fn set_focused(&mut self, tab_id: u64, focused: bool) {
         self.send(WorkerCommand::SetFocused { tab_id, focused });
+    }
+
+    pub(crate) fn set_screen(&mut self, size: [i32; 2], window: [i32; 4]) {
+        if self.screen.replace((size, window)) != Some((size, window)) && self.process.is_some() {
+            self.send(WorkerCommand::SetScreen { size, window });
+        }
     }
 
     pub(crate) fn set_dark_mode(&mut self, dark: bool) {

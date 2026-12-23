@@ -6,7 +6,7 @@
 
 use std::borrow::ToOwned;
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::collections::hash_map::Entry;
 use std::default::Default;
 use std::ffi::c_void;
@@ -81,7 +81,7 @@ use selectors::attr::CaseSensitivity;
 use selectors::parser::is_css2_pseudo_element;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::{self, GenericCallback, GenericSender};
+use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 #[cfg(feature = "bluetooth")]
@@ -93,7 +93,7 @@ use servo_constellation_traits::{
     LoadData, LoadOrigin, ScreenshotReadinessResponse, ScriptToConstellationMessage,
     ScriptToConstellationSender, StructuredSerializedData, WindowSizeType,
 };
-use servo_geometry::DeviceIndependentIntRect;
+use servo_geometry::{DeviceIndependentIntRect, convert_rect_to_css_pixel};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
@@ -111,13 +111,16 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint};
 
 use crate::dom::StatelessWorkletThreadPool;
-use crate::dom::bindings::callback::RootedCallback;
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::History_Binding::HistoryMethods;
+use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{
+    IdleRequestCallback, IdleRequestOptions,
+};
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
     ImageBitmapOptions, ImageBitmapSource,
 };
@@ -167,6 +170,7 @@ use crate::dom::history::History;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::idledeadline::IdleDeadline;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
@@ -493,6 +497,12 @@ pub(crate) struct Window {
     /// <https://drafts.csswg.org/cssom-view/#dom-window-visualviewport>
     visual_viewport: MutNullableDom<VisualViewport>,
 
+    /// <https://w3c.github.io/requestidlecallback/#dfn-list-of-idle-request-callbacks>
+    idle_callbacks: DomRefCell<VecDeque<IdleCallback>>,
+
+    /// <https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier>
+    last_idle_callback: Cell<u32>,
+
     /// [`VisualViewport`] dimension changed and we need to process it on the next tick.
     has_changed_visual_viewport_dimension: Cell<bool>,
 
@@ -523,6 +533,19 @@ pub(crate) struct Window {
     /// <https://html.spec.whatwg.org/multipage/#close-watcher-manager>
     close_watcher_manager: CloseWatcherManager,
 }
+
+/// A callback that waits for idle time.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct IdleCallback {
+    handle: u32,
+    callback: TracedCallback<IdleRequestCallback>,
+    requested: Instant,
+    /// When to stop waiting for idle time.
+    timeout: Option<Instant>,
+}
+
+impl js::gc::Rootable for IdleCallback {}
 
 impl Window {
     pub(crate) fn script_thread(&self) -> Rc<ScriptThread> {
@@ -1969,6 +1992,34 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             }))
     }
 
+    /// <https://w3c.github.io/requestidlecallback/#the-requestidlecallback-method>
+    fn RequestIdleCallback(
+        &self,
+        callback: RootedCallback<IdleRequestCallback>,
+        options: &IdleRequestOptions,
+    ) -> u32 {
+        let handle = self.last_idle_callback.get().wrapping_add(1);
+        self.last_idle_callback.set(handle);
+        let requested = Instant::now();
+        self.idle_callbacks.borrow_mut().push_back(IdleCallback {
+            handle,
+            callback: callback.to_traced(),
+            requested,
+            timeout: options
+                .timeout
+                .filter(|timeout| *timeout > 0)
+                .map(|timeout| requested + Duration::from_millis(timeout.into())),
+        });
+        handle
+    }
+
+    /// <https://w3c.github.io/requestidlecallback/#the-cancelidlecallback-method>
+    fn CancelIdleCallback(&self, handle: u32) {
+        self.idle_callbacks
+            .borrow_mut()
+            .retain(|callback| callback.handle != handle);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-cancelanimationframe>
     fn CancelAnimationFrame(&self, ident: u32) -> ErrorResult {
         let doc = self.Document();
@@ -2745,12 +2796,42 @@ impl Window {
         self.viewport_details.get().hidpi_scale_factor
     }
 
+    pub(crate) fn has_idle_callbacks(&self) -> bool {
+        !self.idle_callbacks.borrow().is_empty()
+    }
+
+    /// Run the first callback that was requested before the idle period (its start and deadline),
+    /// or, without a period, the first one whose timeout has passed. Returns whether one ran.
+    ///
+    /// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
+    pub(crate) fn run_idle_callback(
+        &self,
+        cx: &mut JSContext,
+        period: Option<(Instant, Instant)>,
+    ) -> bool {
+        let now = Instant::now();
+        let position = self.idle_callbacks.borrow().iter().position(|callback| match period {
+            Some((start, _)) => callback.requested <= start,
+            None => callback.timeout.is_some_and(|timeout| timeout <= now),
+        });
+        let Some(position) = position else {
+            return false;
+        };
+        rooted!(&in(cx) let callback = self.idle_callbacks.borrow_mut().remove(position));
+        let deadline = IdleDeadline::new(cx, self, period.map(|(_, deadline)| deadline));
+        if let Some(ref callback) = *callback {
+            let _ = callback
+                .callback
+                .Call__(cx, &deadline, ExceptionHandling::Report);
+        }
+        true
+    }
+
     fn client_window(&self) -> DeviceIndependentIntRect {
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-
-        self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
-
-        receiver.recv().unwrap_or_default()
+        convert_rect_to_css_pixel(
+            crate::screen_geometry().window_rect,
+            Scale::new(self.device_pixel_ratio().get()),
+        )
     }
 
     /// Prepares to tick animations and then does a reflow which also advances the
@@ -2852,10 +2933,6 @@ impl Window {
         } else {
             None
         };
-
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
         let document_context = self.as_global_scope().web_font_context(cx.no_gc());
         let should_update_accessibility_tree = matches!(
@@ -4324,6 +4401,8 @@ impl Window {
             script_window_proxies: ScriptThread::window_proxies(),
             has_pending_screenshot_readiness_request: Default::default(),
             visual_viewport: Default::default(),
+            idle_callbacks: Default::default(),
+            last_idle_callback: Default::default(),
             weak_script_thread,
             has_changed_visual_viewport_dimension: Default::default(),
             pending_media_query_evaluation: Default::default(),

@@ -150,6 +150,7 @@ pub fn run_private_worker_loop(
                     engine.set_focused(tab_id, focused)
                 }
                 WorkerCommand::SetDarkMode { dark } => engine.set_dark_mode(dark),
+                WorkerCommand::SetScreen { size, window } => engine.set_screen(size, window),
                 WorkerCommand::SetJsEnabled { tab_id, enabled } => {
                     engine.set_js_enabled(tab_id, enabled)
                 }

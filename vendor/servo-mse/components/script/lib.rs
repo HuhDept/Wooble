@@ -84,6 +84,20 @@ pub(crate) fn embedder_allows_scripting(webview_id: servo_base::id::WebViewId) -
     !SCRIPTING_DISABLED.read().unwrap().contains(&webview_id)
 }
 
+/// The screen and the browser window, as the embedder last reported them. Pages used to ask the
+/// embedder on every read and stood still until its next tick, up to a frame per `screen.width`.
+// shortcut: process-wide, one browser window (Wooble's setup). Key it by WebView for more windows.
+static SCREEN_GEOMETRY: std::sync::RwLock<Option<embedder_traits::ScreenGeometry>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_screen_geometry(geometry: embedder_traits::ScreenGeometry) {
+    *SCREEN_GEOMETRY.write().unwrap() = Some(geometry);
+}
+
+pub(crate) fn screen_geometry() -> embedder_traits::ScreenGeometry {
+    SCREEN_GEOMETRY.read().unwrap().unwrap_or_default()
+}
+
 /// JavaScript contexts of the script threads. The flag lives as long as its thread.
 static SCRIPT_CONTEXTS: std::sync::Mutex<
     Vec<(std::sync::Weak<std::sync::atomic::AtomicBool>, js::rust::ThreadSafeJSContext)>,

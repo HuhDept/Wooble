@@ -136,6 +136,10 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+    /// How many decoded video frames arrived for display, and how many of them were dropped.
+    fn video_frames(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// Attach a Media Source Extensions source to the player.
     /// This method requires the player to be constructed with StreamType::MediaSource.
     fn attach_media_source(&self, _source: &dyn mse::MediaSource) -> Result<(), PlayerError> {

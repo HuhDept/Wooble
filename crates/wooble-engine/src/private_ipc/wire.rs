@@ -765,6 +765,10 @@ pub(super) enum WorkerCommand {
     SetDarkMode {
         dark: bool,
     },
+    SetScreen {
+        size: [i32; 2],
+        window: [i32; 4],
+    },
     SetJsEnabled {
         tab_id: u64,
         enabled: bool,

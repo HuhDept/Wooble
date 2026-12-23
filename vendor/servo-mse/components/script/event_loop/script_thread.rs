@@ -302,6 +302,10 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+
+    /// When the current or last idle period started and ends. Callbacks that pages request during
+    /// a period run in the next one, so a page that asks again every time cannot take all the time.
+    idle_period: Cell<Option<(Instant, Instant)>>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -1006,6 +1010,7 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    idle_period: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1409,6 +1414,61 @@ impl ScriptThread {
         }
     }
 
+    fn has_idle_callbacks(&self) -> bool {
+        self.documents.borrow().iter().any(|(_, document)| {
+            document.is_fully_active() && document.window().has_idle_callbacks()
+        })
+    }
+
+    /// Run one `requestIdleCallback` callback if the event loop has nothing else to do, or one
+    /// whose timeout has passed if it does. Returns whether one ran.
+    ///
+    /// <https://w3c.github.io/requestidlecallback/#start-an-idle-period-algorithm>
+    fn run_idle_callback(&self, cx: &mut JSContext, idle: bool) -> bool {
+        const LONGEST_DEADLINE: Duration = Duration::from_millis(50);
+        let windows: Vec<_> = self
+            .documents
+            .borrow()
+            .iter()
+            .filter(|(_, document)| {
+                document.is_fully_active() && document.window().has_idle_callbacks()
+            })
+            .map(|(_, document)| DomRoot::from_ref(document.window()))
+            .collect();
+        let period = idle.then(|| {
+            let now = Instant::now();
+            if let Some(period) = self.idle_period.get().filter(|(_, end)| now < *end) {
+                return period;
+            }
+            let length = if windows.iter().all(|window| window.throttled()) {
+                Duration::from_secs(1)
+            } else if self.scheduled_update_the_rendering.borrow().is_some() {
+                Duration::from_millis(10)
+            } else {
+                LONGEST_DEADLINE
+            };
+            self.idle_period.set(Some((now, now + length)));
+            // Wake up for the callbacks that are requested during this period.
+            self.schedule_timer(TimerEventRequest {
+                callback: Box::new(|| {}),
+                duration: length,
+            });
+            (now, now + length)
+        });
+        let period = period.map(|(start, end)| (start, end.min(start + LONGEST_DEADLINE)));
+        for window in windows {
+            let ran = {
+                let mut realm = enter_auto_realm(cx, &*window);
+                window.run_idle_callback(&mut realm.current_realm(), period)
+            };
+            if ran {
+                self.perform_a_microtask_checkpoint(cx);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
@@ -1420,11 +1480,22 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        let waiting = self
+            .has_idle_callbacks()
+            .then(|| self.receivers.try_recv(&self.task_queue, &fully_active));
+        let mut event = match waiting {
+            Some(waiting) if self.run_idle_callback(cx, waiting.is_none()) && waiting.is_none() => {
+                // The callback may have changed the page.
+                self.maybe_schedule_rendering_opportunity_after_ipc_message(cx.no_gc(), false);
+                return ControlFlow::Continue(());
+            },
+            Some(Some(event)) => event,
+            _ => self.receivers.recv(
+                &self.task_queue,
+                &self.timer_scheduler.borrow(),
+                &fully_active,
+            ),
+        };
 
         loop {
             debug!("Handling event: {event:?}");

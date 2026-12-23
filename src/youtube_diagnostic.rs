@@ -65,6 +65,7 @@ pub fn run(mode: Mode) {
     if let Some(mib) = std::env::var("WOOBLE_TEST_RAM_BUDGET").ok().and_then(|v| v.parse().ok()) {
         engine.set_ram_budget_mib(Some(mib));
     }
+    engine.set_screen([width as i32, height as i32], [0, 0, width as i32, height as i32]);
     engine.create_view(1, url, width, height, true);
     // WOOBLE_TEST_SCRIPT=path runs a page script after 16 seconds, e.g. to seek or change videos.
     let mut script = std::env::var("WOOBLE_TEST_SCRIPT")

@@ -69,6 +69,7 @@ pub(crate) struct PrivateWorkerProxy {
     next_find_id: u64,
     pending_activity: bool,
     dark_mode: bool,
+    screen: Option<([i32; 2], [i32; 4])>,
     visible_ids: Vec<u64>,
     script_context: Option<(String, Option<PathBuf>)>,
     repaint_waker: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,

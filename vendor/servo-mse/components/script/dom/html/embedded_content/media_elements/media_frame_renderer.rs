@@ -92,6 +92,8 @@ pub(crate) struct MediaFrameRenderer {
     current_frame_holder: Option<FrameHolder>,
     #[ignore_malloc_size_of = "Weak"]
     sent_frames: Vec<Weak<Vec<u8>>>,
+    /// How many frames of this player were left out because of `MAX_FRAMES_IN_MEMORY`.
+    skipped_frames: u64,
     /// Whether to keep the picture of a released player, until the next one is at its position.
     skips_new_frames: bool,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
@@ -117,6 +119,7 @@ impl MediaFrameRenderer {
             very_old_frame: None,
             current_frame_holder: None,
             sent_frames: Vec::new(),
+            skipped_frames: 0,
             skips_new_frames: false,
             poster_frame: None,
         }
@@ -139,6 +142,10 @@ impl MediaFrameRenderer {
                 .is_some_and(|frame| Some(frame.image_key) == self.presented_image_key)
     }
 
+    pub(crate) fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
+    }
+
     pub(crate) fn poster_frame(&self) -> Option<MediaFrame> {
         self.poster_frame
     }
@@ -154,6 +161,7 @@ impl MediaFrameRenderer {
         weak_video_renderer: Weak<Mutex<MediaFrameRenderer>>,
     ) {
         self.player_id = Some(player_id);
+        self.skipped_frames = 0;
         let glplayer_id = self.glplayer_id.clone();
         let callback = GenericCallback::new(move |message| {
             let message = message.unwrap();
@@ -282,6 +290,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
         if !frame.is_gl_texture() {
             self.sent_frames.retain(|sent| sent.strong_count() > 0);
             if self.sent_frames.len() >= MAX_FRAMES_IN_MEMORY {
+                self.skipped_frames += 1;
                 return;
             }
             self.sent_frames.push(Arc::downgrade(&frame.get_data()));

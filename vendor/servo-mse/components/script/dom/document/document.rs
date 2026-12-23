@@ -4270,7 +4270,7 @@ impl<'dom> LayoutDom<'dom, Document> {
         (*self.unsafe_get()).flush_shadow_root_stylesheets_if_necessary_for_layout(stylist, guard)
     }
 
-    pub(crate) fn elements_with_id(self, id: &Atom) -> &[LayoutDom<'dom, Element>] {
+    pub(crate) fn elements_with_id(self, id: &Atom) -> Result<&[LayoutDom<'dom, Element>], ()> {
         self.unsafe_get().id_map.get_all_for_layout(id)
     }
 

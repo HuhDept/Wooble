@@ -1166,6 +1166,13 @@ impl Player for GStreamerPlayer {
         Ok(())
     }
 
+    fn video_frames(&self) -> (u64, u64) {
+        self.inner.borrow().as_ref().map_or((0, 0), |inner| {
+            let sink = inner.lock().unwrap().video_sink.clone();
+            (sink.property("in"), sink.property("dropped"))
+        })
+    }
+
     fn render_use_gl(&self) -> bool {
         self.render.lock().unwrap().is_gl()
     }
@@ -1207,14 +1214,24 @@ impl Drop for GStreamerPlayer {
                 tx_ack,
             });
         let _ = rx_ack.recv();
-        // We dispose the GstPlay from this thread while we still have a
-        // reference, so that the GstPlay thread join happens here. Otherwise,
-        // if the last reference was held by a GstPlay message being posted, the
-        // GstPlay dispose would be done from its own thread and it would be
-        // freed while still in use. Besides, the seek_data can be blocked
-        // waiting for the script thread, which is this one, busy disposing the
-        // player. We release it first so that the join does not wait forever.
-        if let Some(inner) = self.inner.borrow_mut().take() {
+        let Some(inner) = self.inner.borrow_mut().take() else {
+            return;
+        };
+        // No late frame may reach the renderer: the next player uses the same one.
+        inner
+            .lock()
+            .unwrap()
+            .video_sink
+            .set_callbacks(gstreamer_app::AppSinkCallbacks::builder().build());
+        // We dispose the GstPlay while we still have a reference, so that the
+        // GstPlay thread join happens here. Otherwise, if the last reference
+        // was held by a GstPlay message being posted, the GstPlay dispose would
+        // be done from its own thread and it would be freed while still in use.
+        // The join takes about 200 ms, so the script thread, which is this one,
+        // leaves it to another. The seek_data can be blocked waiting for the
+        // script thread. We release it first so that the join does not wait
+        // forever.
+        let dispose = move || {
             let seek_lock = inner.lock().unwrap().seek_lock.take();
             let player = inner.lock().unwrap().player.clone();
             let (ack_sender, _ack_receiver) =
@@ -1247,6 +1264,9 @@ impl Drop for GStreamerPlayer {
                     "GStreamerPlayer drop: inner is not unique or player has other references"
                 );
             }
-        }
+        };
+        let _ = std::thread::Builder::new()
+            .name("DisposePlayer".to_owned())
+            .spawn(dispose);
     }
 }

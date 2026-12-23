@@ -335,6 +335,19 @@ impl WoobleApp {
         keybinds::dispatch_navigation(ctx, &mut self.core, self.script.as_ref());
     }
 
+    /// Pages read the screen size and the window position. A minimized window keeps the last ones.
+    fn report_screen(&mut self, ctx: &egui::Context) {
+        let scale = ctx.pixels_per_point();
+        let px = |points: f32| (points * scale).round() as i32;
+        let (screen, window) = ctx.input(|input| (input.viewport().monitor_size, input.viewport().outer_rect));
+        if let (Some(screen), Some(window)) = (screen, window) {
+            self.core.engine.set_screen(
+                [px(screen.x), px(screen.y)],
+                [px(window.min.x), px(window.min.y), px(window.width()), px(window.height())],
+            );
+        }
+    }
+
     fn sync_theme(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let current = &tabs::workspace_theme(&self.core, self.script.theme());
         if self.last_applied_theme.as_ref() != Some(current) {
@@ -388,6 +401,7 @@ impl eframe::App for WoobleApp {
             self.core
                 .sync_script_context(self.script.as_ref(), Some(&self.config_path));
         }
+        self.report_screen(ctx);
         self.core.tick(self.script.as_ref());
         if visible_tabs != (self.core.active_tab_id, self.core.split_tab_id) {
             ctx.request_repaint();

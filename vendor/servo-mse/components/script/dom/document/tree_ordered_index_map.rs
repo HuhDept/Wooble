@@ -109,11 +109,10 @@ impl IndexType {
 /// Only when needing to access the ordered representation of the elements with the identifier
 /// do we walk the DOM, collecting the various elements in order.
 ///
-/// There is one unfortunate penalty we have to pay due to Servo's rooting design: layout that
-/// might match elements by id *does* need elements in order. Before layout or running any
-/// query selectors, we need to resolve all unresolved entries in the map. In the end though,
-/// this is still just a single walk over the DOM. This is *only* run when a map entry becomes
-/// invalid due to to an element sharing an id being added or removed.
+/// Selector queries read the map without rooting, so they cannot resolve an entry on the way. A
+/// query on the document resolves all of them first, which is a single walk over the DOM. A query
+/// on another node does not: for an unresolved entry it walks its own subtree, which on pages
+/// with thousands of repeated ids is far smaller than the document.
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct TreeOrderedIndexMap {
@@ -257,16 +256,17 @@ impl TreeOrderedIndexMap {
     }
 
     /// Get all of the entries in the map, in DOM order that share a particular `key`. This
-    /// will not resolve any entries. It is an error to call this before an entry is resolved.
+    /// will not resolve any entries. It is an error for an entry that is not resolved.
     #[expect(unsafe_code)]
-    pub(crate) fn get_all_for_layout(&self, key: &Atom) -> &[LayoutDom<'_, Element>] {
+    pub(crate) fn get_all_for_layout(&self, key: &Atom) -> Result<&[LayoutDom<'_, Element>], ()> {
         // # Safety: `Dom<Element>` should have the exact same memory layout as
         // `LayoutDom<'_, Element>` so this should be safe.
         unsafe {
-            self.map
-                .borrow_for_layout()
-                .get(key)
-                .map_or(&[], |entry| LayoutDom::to_layout_slice(&entry.elements))
+            match self.map.borrow_for_layout().get(key) {
+                Some(entry) if entry.needs_resolution() => Err(()),
+                Some(entry) => Ok(LayoutDom::to_layout_slice(&entry.elements)),
+                None => Ok(&[]),
+            }
         }
     }
 

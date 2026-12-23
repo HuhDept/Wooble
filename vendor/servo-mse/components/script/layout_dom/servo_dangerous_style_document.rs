@@ -60,7 +60,7 @@ impl<'dom> ::style::dom::TDocument for ServoDangerousStyleDocument<'dom> {
     where
         Self: 'a,
     {
-        let elements_with_id = self.document.elements_with_id(&id.0);
+        let elements_with_id = self.document.elements_with_id(&id.0)?;
 
         // SAFETY: ServoDangerousStyleElement is known to have the same layout and alignment as
         // LayoutDom<Element>.

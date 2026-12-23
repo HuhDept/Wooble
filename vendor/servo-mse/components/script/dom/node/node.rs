@@ -1683,6 +1683,14 @@ impl Node {
         Ok(())
     }
 
+    /// Duplicate ids may have to be put in DOM order in the id map before a selector reads it. Only
+    /// selectors with an id do, and below the document they can walk their own subtree instead.
+    fn resolve_ids_for_query(&self, no_gc: &NoGC, document: &Document, selectors: &DOMString) {
+        if self.is::<Document>() && selectors.str().contains('#') {
+            document.id_map().resolve_all(no_gc, document.upcast());
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselector>
     #[allow(unsafe_code)]
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
@@ -1696,9 +1704,7 @@ impl Node {
         let document = self.owner_document();
         let document_url = document.url().get_arc();
 
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        document.id_map().resolve_all(no_gc, document.upcast());
+        self.resolve_ids_for_query(no_gc, &document, &selectors);
 
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
@@ -1725,9 +1731,7 @@ impl Node {
         let document = self.owner_document();
         let document_url = document.url().get_arc();
 
-        // If there are any duplicate ids, their targets may need to be updated in the id map before
-        // layout runs, so that the map can gather their elements in DOM order.
-        document.id_map().resolve_all(cx.no_gc(), document.upcast());
+        self.resolve_ids_for_query(cx.no_gc(), &document, &selectors);
 
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {

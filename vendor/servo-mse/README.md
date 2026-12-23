@@ -18,4 +18,8 @@ Three further changes are not related to media. `WebViewBuilder::scripting_enabl
 
 Pages get light default colors unless they ask for dark ones. Stylo picks system colors such as `CanvasText` by the preferred theme when no `color-scheme` is set, which gave unstyled text on a white background a light color in the dark theme. `<html>` now has a presentational hint with the schemes of `<meta name="color-scheme">`, or light without it; an explicit `color-scheme: normal` in the page still follows the theme.
 
+Four changes keep the page thread from standing still, which was most visible on YouTube. `screen.*`, `outerWidth` and `screenX` come from a process-wide value that Wooble sets with `servo::set_screen_geometry`; the original asks the window thread on every read and waits for its next tick. Repeated ids are no longer put in document order before every reflow and every selector query: only a query on the document that contains an id does so, and a query on another node walks its own subtree instead of the whole document (`tree_ordered_index_map.rs`). A closed player is disposed of on a thread of its own, because GStreamer takes about 200 ms to stop. `requestIdleCallback` runs page callbacks when the event loop has nothing else to do.
+
+`getVideoPlaybackQuality` counts the frames that reached the GStreamer sink. The dropped ones are those the sink dropped and those skipped while eight frames were in memory.
+
 Build and package from a Visual Studio developer shell with `scripts/package.ps1`. Refer to `docs/WINDOWS.md` for SDK requirements and the playback check.

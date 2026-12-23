@@ -3,10 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use embedder_traits::{EmbedderMsg, ScreenMetrics};
+use euclid::Scale;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel;
+use servo_geometry::{DeviceIndependentIntSize, convert_size_to_css_pixel};
+use webrender_api::units::DeviceIntSize;
 
 use crate::dom::bindings::codegen::Bindings::ScreenBinding::ScreenMethods;
 use crate::dom::bindings::num::Finite;
@@ -31,38 +32,30 @@ impl Screen {
         reflect_dom_object(cx, Box::new(Screen::new_inherited(window)), window)
     }
 
-    /// Retrives [`ScreenMetrics`] from the embedder.
-    fn screen_metrics(&self) -> ScreenMetrics {
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-
-        self.window.send_to_embedder(EmbedderMsg::GetScreenMetrics(
-            self.window.webview_id(),
-            sender,
-        ));
-
-        receiver.recv().unwrap_or_default()
+    fn css_size(&self, size: DeviceIntSize) -> DeviceIndependentIntSize {
+        convert_size_to_css_pixel(size, Scale::new(self.window.device_pixel_ratio().get()))
     }
 }
 
 impl ScreenMethods<crate::DomTypeHolder> for Screen {
     /// <https://drafts.csswg.org/cssom-view/#dom-screen-availwidth>
     fn AvailWidth(&self) -> Finite<f64> {
-        Finite::wrap(self.screen_metrics().available_size.width as f64)
+        Finite::wrap(self.css_size(crate::screen_geometry().available_size).width as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-screen-availheight>
     fn AvailHeight(&self) -> Finite<f64> {
-        Finite::wrap(self.screen_metrics().available_size.height as f64)
+        Finite::wrap(self.css_size(crate::screen_geometry().available_size).height as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-screen-width>
     fn Width(&self) -> Finite<f64> {
-        Finite::wrap(self.screen_metrics().screen_size.width as f64)
+        Finite::wrap(self.css_size(crate::screen_geometry().size).width as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-screen-height>
     fn Height(&self) -> Finite<f64> {
-        Finite::wrap(self.screen_metrics().screen_size.height as f64)
+        Finite::wrap(self.css_size(crate::screen_geometry().size).height as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-screen-colordepth>
