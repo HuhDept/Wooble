@@ -2454,6 +2454,7 @@ impl HTMLMediaElement {
         let result = self.player.borrow().as_ref().unwrap().lock().unwrap()
             .attach_media_source(source.backend());
         if result.is_err() {
+            self.media_source.set(None);
             self.resource_selection_algorithm_failure_steps(cx);
         }
     }
@@ -2620,7 +2621,10 @@ impl HTMLMediaElement {
             return (0, 0);
         };
         let (total, dropped) = player.lock().unwrap().video_frames();
-        (total, dropped + self.video_renderer.lock().unwrap().skipped_frames())
+        (
+            total,
+            dropped.saturating_add(self.video_renderer.lock().unwrap().skipped_frames()),
+        )
     }
 
     pub(crate) fn set_audio_track(&self, idx: usize, enabled: bool) {

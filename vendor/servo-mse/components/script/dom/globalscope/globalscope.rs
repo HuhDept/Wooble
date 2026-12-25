@@ -2084,6 +2084,29 @@ impl GlobalScope {
         unsafe { global_scope_from_global_static(global) }
     }
 
+    /// Fallibly returns the Rust global scope for a raw JS global object, returning `None`
+    /// for non-DOM globals (such as SpiderMonkey's self-hosting global) or uninitialized reflectors.
+    #[expect(unsafe_code)]
+    pub(crate) unsafe fn try_from_global(global: *mut JSObject) -> Option<DomRoot<Self>> {
+        if global.is_null() {
+            return None;
+        }
+        let clasp = unsafe { get_object_class(global) };
+        if clasp.is_null() ||
+            unsafe { ((*clasp).flags & (JSCLASS_IS_DOMJSCLASS | JSCLASS_IS_GLOBAL)) } !=
+                (JSCLASS_IS_DOMJSCLASS | JSCLASS_IS_GLOBAL)
+        {
+            return None;
+        }
+        let ptr = unsafe {
+            crate::dom::bindings::conversions::native_from_object_static::<Self>(global).ok()?
+        };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(unsafe { DomRoot::from_ref(&*ptr) })
+    }
+
     /// Return global scope asociated with current realm
     ///
     /// Eventually we could return Handle here as global is already rooted by realm.

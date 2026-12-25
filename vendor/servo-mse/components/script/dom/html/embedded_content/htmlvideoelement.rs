@@ -419,7 +419,13 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
         let window = self.owner_window();
         let now = window.as_global_scope().performance(cx).Now();
         let (total, dropped) = self.htmlmediaelement.video_frames();
-        VideoPlaybackQuality::new(cx, &window, now, dropped as u32, total as u32)
+        VideoPlaybackQuality::new(
+            cx,
+            &window,
+            now,
+            u32::try_from(dropped).unwrap_or(u32::MAX),
+            u32::try_from(total).unwrap_or(u32::MAX),
+        )
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-video-poster

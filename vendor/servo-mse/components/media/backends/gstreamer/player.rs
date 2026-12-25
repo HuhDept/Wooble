@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time;
 
 use byte_slice_cast::AsSliceOf;
@@ -142,7 +142,7 @@ struct PlayerInner {
     source: Option<PlayerSource>,
     #[cfg(feature = "mse")]
     #[ignore_malloc_size_of = "External Type"]
-    media_source: Option<crate::mse::GStreamerMediaSource>,
+    media_source: Option<(crate::mse::GStreamerMediaSource, u64)>,
     #[ignore_malloc_size_of = "External Type"]
     video_sink: gstreamer_app::AppSink,
     input_size: u64,
@@ -332,7 +332,7 @@ impl PlayerInner {
 
     pub fn buffered(&self) -> Vec<Range<f64>> {
         #[cfg(feature = "mse")]
-        if let Some(source) = &self.media_source {
+        if let Some((source, _)) = &self.media_source {
             return source.buffered();
         }
         let mut buffered_ranges = vec![];
@@ -442,8 +442,10 @@ impl PlayerInner {
         else {
             return Err(PlayerError::SetStreamFailed);
         };
-        source.attach(src);
-        self.media_source = Some(source.clone());
+        let generation = source
+            .attach(src)
+            .map_err(|()| PlayerError::SetStreamFailed)?;
+        self.media_source = Some((source.clone(), generation));
         Ok(())
     }
 }
@@ -909,16 +911,16 @@ impl GStreamerPlayer {
                         return Err(gstreamer::FlowError::Error);
                     };
 
-                    match weak_video_renderer.upgrade() {
-                        Some(video_renderer) => {
-                            video_renderer.lock().unwrap().render(frame);
-                        },
+                    let rendered = match weak_video_renderer.upgrade() {
+                        Some(video_renderer) => video_renderer.lock().unwrap().render(frame),
                         _ => {
                             return Err(gstreamer::FlowError::Flushing);
                         },
                     };
 
-                    let _ = notify!(observer, PlayerEvent::VideoFrameUpdated);
+                    if rendered {
+                        let _ = notify!(observer, PlayerEvent::VideoFrameUpdated);
+                    }
                     Ok(gstreamer::FlowSuccess::Ok)
                 }
             };
@@ -1169,7 +1171,10 @@ impl Player for GStreamerPlayer {
     fn video_frames(&self) -> (u64, u64) {
         self.inner.borrow().as_ref().map_or((0, 0), |inner| {
             let sink = inner.lock().unwrap().video_sink.clone();
-            (sink.property("in"), sink.property("dropped"))
+            (
+                try_u64_property(&sink, "in"),
+                try_u64_property(&sink, "dropped"),
+            )
         })
     }
 
@@ -1248,8 +1253,8 @@ impl Drop for GStreamerPlayer {
             }
             // The pipeline is gone, so nothing reads from the media source any more.
             #[cfg(feature = "mse")]
-            if let Some(source) = inner.lock().unwrap().media_source.take() {
-                source.detach();
+            if let Some((source, generation)) = inner.lock().unwrap().media_source.take() {
+                source.detach(generation);
             }
             // Let's ensure the safety we claim above.
             let unique = Arc::try_unwrap(inner).is_ok();
@@ -1265,8 +1270,42 @@ impl Drop for GStreamerPlayer {
                 );
             }
         };
-        let _ = std::thread::Builder::new()
+        enqueue_player_disposal(Box::new(dispose));
+    }
+}
+
+fn try_u64_property(obj: &impl ObjectExt, name: &str) -> u64 {
+    let Some(pspec) = obj.find_property(name) else {
+        return 0;
+    };
+    if !pspec.flags().contains(glib::ParamFlags::READABLE) {
+        return 0;
+    }
+    obj.property_value(name).get::<u64>().unwrap_or(0)
+}
+
+fn enqueue_player_disposal(dispose: Box<dyn FnOnce() + Send + 'static>) {
+    static DISPOSE_TX: OnceLock<Option<mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>>> =
+        OnceLock::new();
+    let tx = DISPOSE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+        match std::thread::Builder::new()
             .name("DisposePlayer".to_owned())
-            .spawn(dispose);
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            }) {
+            Ok(_) => Some(tx),
+            Err(_) => None,
+        }
+    });
+    match tx {
+        Some(tx) => {
+            if let Err(mpsc::SendError(task)) = tx.send(dispose) {
+                task();
+            }
+        },
+        None => dispose(),
     }
 }

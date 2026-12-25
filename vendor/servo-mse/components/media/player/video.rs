@@ -73,5 +73,5 @@ impl VideoFrame {
 }
 
 pub trait VideoFrameRenderer: Send + MallocSizeOf + 'static {
-    fn render(&mut self, frame: VideoFrame);
+    fn render(&mut self, frame: VideoFrame) -> bool;
 }

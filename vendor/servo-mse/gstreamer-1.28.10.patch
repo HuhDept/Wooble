@@ -31,13 +31,15 @@
    self->tracks = new_tracks_array ();
 --- a/gstmediasource.c
 +++ b/gstmediasource.c
-@@ -755,7 +755,8 @@
+@@ -755,7 +755,10 @@
      }
      gst_object_unref (buf);
    }
 -  if (current == max) {
-+  /* the media only sets a duration that the page has not set */
-+  if (GST_CLOCK_TIME_IS_VALID (current) || current == max) {
++  /* only let the media grow a duration that the page has already set */
++  if (current == max ||
++      (GST_CLOCK_TIME_IS_VALID (current) &&
++          (!GST_CLOCK_TIME_IS_VALID (max) || max <= current))) {
      return;
    }
    GST_DEBUG_OBJECT (self, "updating %" GST_TIMEP_FORMAT "=>%" GST_TIMEP_FORMAT,
@@ -122,7 +124,7 @@
            GST_MSE_SRC_READY_STATE_HAVE_METADATA));
 --- a/gstsourcebuffer.c
 +++ b/gstsourcebuffer.c
-@@ -119,6 +119,11 @@
+@@ -119,6 +119,10 @@
    GstSourceBuffer *parent;
    GHashTable *processed_samples;
    gboolean push_failed;
@@ -130,19 +132,18 @@
 +  GstClockTime position;
 +  gboolean has_position;
 +  gboolean has_pushed;
-+  gboolean at_gap;
  } TrackFeedAccumulator;
  
  typedef struct
-@@ -161,6 +166,7 @@
+@@ -161,6 +165,7 @@
  
    GMutex tracks_lock;
    GstClockTime seek_time;
-+  gboolean has_seeked;
++  gint has_seeked;
    gboolean processed_init_segment;
    GHashTable *track_buffers;
    GHashTable *track_feeds;
-@@ -383,6 +389,7 @@
+@@ -383,6 +388,7 @@
  
    if (!is_removed_unlocked (self)) {
      GstMediaSource *parent = get_media_source (self);
@@ -150,7 +151,7 @@
      gst_media_source_remove_source_buffer (parent, self, NULL);
      gst_object_unref (parent);
    }
-@@ -759,6 +766,7 @@
+@@ -759,6 +765,7 @@
  static void
  clear_track_feed (TrackFeedTask * feed)
  {
@@ -158,7 +159,7 @@
    gst_object_unref (feed->task);
    g_rec_mutex_clear (&feed->lock);
    gst_object_unref (feed->track);
-@@ -770,8 +778,8 @@
+@@ -770,8 +777,8 @@
  stop_track_feed (TrackFeedTask * feed)
  {
    g_return_if_fail (feed != NULL);
@@ -168,7 +169,7 @@
    gst_task_join (feed->task);
  }
  
-@@ -1781,6 +1789,8 @@
+@@ -1781,6 +1788,8 @@
    GST_OBJECT_UNLOCK (self);
  }
  
@@ -177,19 +178,22 @@
  static gboolean
  track_feed_fold (const GValue * item, TrackFeedAccumulator * acc,
      TrackFeedTask * feed)
-@@ -1796,6 +1806,19 @@
+@@ -1796,6 +1805,22 @@
      return FALSE;
    }
  
 +  /* Only samples that continue what was pushed can be decoded. Wait for data at
 +   * a gap instead of jumping over it, and leave out what was already played. */
-+  if (acc->has_position && group->samples != NULL &&
++  if (acc->has_position && GST_CLOCK_TIME_IS_VALID (acc->position) &&
++      group->samples != NULL &&
 +      !g_hash_table_contains (acc->processed_samples, group->samples->data)) {
-+    if (acc->has_pushed && group->end <= acc->position) {
++    if (acc->has_pushed && GST_CLOCK_TIME_IS_VALID (group->end) &&
++        group->end <= acc->position) {
 +      return TRUE;
 +    }
-+    if (group->start > acc->position + MAX_FEED_GAP) {
-+      acc->at_gap = TRUE;
++    if (GST_CLOCK_TIME_IS_VALID (group->start) &&
++        group->start > acc->position &&
++        group->start - acc->position > MAX_FEED_GAP) {
 +      return FALSE;
 +    }
 +  }
@@ -197,42 +201,30 @@
    for (GList * it = group->samples; it != NULL; it = g_list_next (it)) {
      GstSample *sample = GST_SAMPLE (it->data);
      if (!g_hash_table_add (acc->processed_samples, gst_sample_ref (sample))) {
-@@ -1809,6 +1832,9 @@
+@@ -1809,6 +1834,12 @@
        return FALSE;
      }
    }
-+  acc->position = acc->has_pushed ? MAX (acc->position, group->end) :
-+      group->end;
-+  acc->has_position = acc->has_pushed = TRUE;
++  if (GST_CLOCK_TIME_IS_VALID (group->end)) {
++    acc->position = (acc->has_pushed && GST_CLOCK_TIME_IS_VALID (acc->position))
++        ? MAX (acc->position, group->end) : group->end;
++    acc->has_position = TRUE;
++  }
++  acc->has_pushed = TRUE;
  
    return TRUE;
  }
-@@ -1843,12 +1869,15 @@
+@@ -1843,6 +1874,9 @@
      .processed_samples = g_hash_table_new_full (g_direct_hash, g_direct_equal,
          (GDestroyNotify) gst_sample_unref, NULL),
      .push_failed = FALSE,
 +    .position = time,
-+    .has_position = self->has_seeked,
++    .has_position = g_atomic_int_get (&self->has_seeked) &&
++        GST_CLOCK_TIME_IS_VALID (time),
    };
    GValue start_dts_value = G_VALUE_INIT;
    g_value_init (&start_dts_value, G_TYPE_UINT64);
-   g_value_set_uint64 (&start_dts_value, time);
-   while (TRUE) {
-     gboolean eos = gst_media_source_track_buffer_is_eos (buffer);
-+    acc.at_gap = FALSE;
-     GstIterator *it = gst_media_source_track_buffer_iter_samples (buffer);
-     it = gst_iterator_filter (it, (GCompareFunc) clip_to_seek_time_dts,
-         &start_dts_value);
-@@ -1861,7 +1890,7 @@
-       break;
-     }
- 
--    if (eos) {
-+    if (eos && !acc.at_gap) {
-       GST_DEBUG_OBJECT (self, "%s: enqueued all %u samples", track_id,
-           g_hash_table_size (acc.processed_samples));
-       gst_media_source_track_push_eos (track);
-@@ -1879,7 +1908,8 @@
+@@ -1879,7 +1913,8 @@
      GST_TRACE_OBJECT (self, "%s: resume after %u samples",
          track_id, g_hash_table_size (acc.processed_samples));
      gint64 deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
@@ -242,11 +234,11 @@
    }
    g_clear_pointer (&acc.processed_samples, g_hash_table_unref);
    g_value_unset (&start_dts_value);
-@@ -2220,6 +2250,7 @@
+@@ -2220,6 +2255,7 @@
  
    TRACKS_LOCK (self);
    self->seek_time = time;
-+  self->has_seeked = TRUE;
++  g_atomic_int_set (&self->has_seeked, TRUE);
    g_hash_table_foreach (self->track_buffers,
        (GHFunc) seek_track_buffer_unlocked, self);
    TRACKS_UNLOCK (self);

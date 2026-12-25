@@ -465,7 +465,7 @@ impl IntersectionObserver {
                         // Media without a box never intersects, but pages use it as a source
                         // for canvases. In a frame of another site the viewport is unknown.
                         let near = entry.IsIntersecting() ||
-                            media.upcast::<Node>().border_box(cx).is_none() ||
+                            media.upcast::<Node>().border_box_without_reflow().is_none() ||
                             media.owner_window().top_level_document_if_local().is_none();
                         media.set_near_viewport(cx, near);
                         continue;

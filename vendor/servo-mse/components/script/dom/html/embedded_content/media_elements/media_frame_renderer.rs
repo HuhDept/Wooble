@@ -280,18 +280,18 @@ impl Drop for MediaFrameRenderer {
 }
 
 impl VideoFrameRenderer for MediaFrameRenderer {
-    fn render(&mut self, frame: VideoFrame) {
+    fn render(&mut self, frame: VideoFrame) -> bool {
         if self.player_id.is_none() ||
             self.skips_new_frames ||
             (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
         {
-            return;
+            return false;
         }
         if !frame.is_gl_texture() {
             self.sent_frames.retain(|sent| sent.strong_count() > 0);
             if self.sent_frames.len() >= MAX_FRAMES_IN_MEMORY {
                 self.skipped_frames += 1;
-                return;
+                return false;
             }
             self.sent_frames.push(Arc::downgrade(&frame.get_data()));
         }
@@ -342,7 +342,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                 let Some(new_image_key) =
                     self.paint_api.generate_image_key_blocking(self.webview_id)
                 else {
-                    return;
+                    return false;
                 };
 
                 /* update current_frame */
@@ -390,7 +390,7 @@ impl VideoFrameRenderer for MediaFrameRenderer {
             None => {
                 let Some(image_key) = self.paint_api.generate_image_key_blocking(self.webview_id)
                 else {
-                    return;
+                    return false;
                 };
 
                 self.current_frame = Some(MediaFrame {
@@ -433,5 +433,6 @@ impl VideoFrameRenderer for MediaFrameRenderer {
         }
         self.paint_api
             .update_images(self.webview_id.into(), updates);
+        true
     }
 }
