@@ -58,26 +58,37 @@ class Server(http.server.ThreadingHTTPServer):
 
 def main():
     executable, runs, flags = os.path.abspath(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+    if runs <= 0:
+        raise SystemExit("runs must be >= 1")
     server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     times = {"chain": [], "parallel": []}
-    for _ in range(runs):
-        home = tempfile.mkdtemp(prefix="wooble-bench")
-        browser = subprocess.Popen(
-            [executable, *flags, f"http://127.0.0.1:{server.server_port}/"],
-            cwd=home,
-            env={**os.environ, "LOCALAPPDATA": home},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            for name, value in results.get(timeout=25).items():
-                times[name].append(value)
-        finally:
-            browser.kill()
-            browser.wait()
-            time.sleep(0.5)
-            shutil.rmtree(home, ignore_errors=True)
+    try:
+        for _ in range(runs):
+            while True:
+                try:
+                    results.get_nowait()
+                except queue.Empty:
+                    break
+            home = tempfile.mkdtemp(prefix="wooble-bench")
+            browser = subprocess.Popen(
+                [executable, *flags, f"http://127.0.0.1:{server.server_port}/"],
+                cwd=home,
+                env={**os.environ, "LOCALAPPDATA": home},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                for name, value in results.get(timeout=25).items():
+                    times[name].append(value)
+            finally:
+                browser.kill()
+                browser.wait()
+                time.sleep(0.5)
+                shutil.rmtree(home, ignore_errors=True)
+    finally:
+        server.shutdown()
+        server.server_close()
     for name, count in (("chain", CHAIN), ("parallel", PARALLEL)):
         median = statistics.median(times[name])
         print(f"{name}: {median:.0f} ms for {count} requests, {median / count:.2f} ms each; runs {[round(t) for t in times[name]]}")

@@ -7,11 +7,12 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/wooble.manifest");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
-        || std::env::var_os("CARGO_FEATURE_SERVO_BACKEND").is_none()
     {
         return;
     }
-    if std::env::var_os("CARGO_FEATURE_MEDIA_GSTREAMER").is_some() {
+    if std::env::var_os("CARGO_FEATURE_SERVO_BACKEND").is_some()
+        && std::env::var_os("CARGO_FEATURE_MEDIA_GSTREAMER").is_some()
+    {
         // Load these with the first video or sound. GIO alone reads the whole list of installed
         // programs from the registry when it is loaded.
         println!("cargo:rustc-link-arg-bin=wooble=delayimp.lib");

@@ -2,11 +2,19 @@ param(
     [string]$MediaSdk = $env:WOOBLE_GSTREAMER_SDK,
     [string]$Executable,
     [string]$Velopack,
-    [string]$Destination = "dist/Wooble-v0.0.4-beta-win64.zip"
+    [string]$Destination
 )
 
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+if (-not $Destination) {
+    $cargoToml = Get-Content -LiteralPath (Join-Path $repo "Cargo.toml") -Raw
+    if ($cargoToml -match '(?ms)\[workspace\.package\][^\[]*?^\s*version\s*=\s*"([^"]+)"') {
+        $Destination = "dist/Wooble-v$($Matches[1])-win64.zip"
+    } else {
+        throw "Could not read [workspace.package].version from Cargo.toml"
+    }
+}
 $arguments = @((Join-Path $PSScriptRoot "package-windows.py"))
 Push-Location -LiteralPath $repo
 try {

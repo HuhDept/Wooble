@@ -38,7 +38,7 @@ def process_tree(pid):
     try:
         root = psutil.Process(pid)
         return [root, *root.children(recursive=True)]
-    except psutil.NoSuchProcess:
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
         return []
 
 
@@ -48,7 +48,7 @@ def cpu_times(processes):
         try:
             times = process.cpu_times()
             samples[process.pid] = times.user + times.system
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     return samples
 
@@ -70,12 +70,18 @@ def gpu_time(pids):
         engines = json.loads(output) if output else []
     except (subprocess.SubprocessError, ValueError):
         return None
+    if engines is None:
+        return 0
     if isinstance(engines, dict):
         engines = [engines]
     return sum(
-        engine["UtilizationPercentage"]
+        util
         for engine in engines
-        if (match := re.match(r"pid_(\d+)_", engine["Name"])) and int(match[1]) in pids
+        if isinstance(engine, dict)
+        and isinstance(name := engine.get("Name"), str)
+        and (util := engine.get("UtilizationPercentage")) is not None
+        and (match := re.match(r"pid_(\d+)_", name))
+        and int(match[1]) in pids
     )
 
 
@@ -116,12 +122,23 @@ def stop(process):
     for entry in reversed(tree[1:]):
         try:
             entry.terminate()
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     if process.poll() is None:
         process.terminate()
-    process.wait(timeout=30)
-    psutil.wait_procs(tree[1:], timeout=5)
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+    _, alive = psutil.wait_procs(tree[1:], timeout=5)
+    for entry in alive:
+        try:
+            entry.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    if process.stdout is not None:
+        process.stdout.close()
 
 
 def wooble(executable, count, heavy=False):
@@ -136,7 +153,7 @@ def wooble(executable, count, heavy=False):
     lines = queue.Queue()
     threading.Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True).start()
     try:
-        line = lines.get(timeout=25).split()
+        line = lines.get(timeout=30).split()
         if len(line) != 3 or line[0] != "READY" or int(line[2]) != count:
             raise RuntimeError(f"Unexpected Wooble benchmark output: {line!r}")
         startup = round((time.monotonic() - start) * 1000)
@@ -155,7 +172,7 @@ def wooble_windowed(executable):
     lines = queue.Queue()
     threading.Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True).start()
     try:
-        line = lines.get(timeout=25).split()
+        line = lines.get(timeout=30).split()
         if len(line) != 2 or line[0] != "WINDOW_READY":
             raise RuntimeError(f"Unexpected Wooble windowed output: {line!r}")
         wall_ms = round((time.monotonic() - start) * 1000)

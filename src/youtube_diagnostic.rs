@@ -92,10 +92,16 @@ pub fn run(mode: Mode) {
     let mut probes = (3..timeout)
         .step_by(if packaged_check { 2 } else { 5 })
         .peekable();
+    let action_at = if packaged_check {
+        16
+    } else {
+        timeout.saturating_sub(4).clamp(4, 16)
+    };
     let mut clicked = false;
     let profile_memory = std::env::var_os("WOOBLE_TEST_MEMORY_PROFILE").is_some();
     let mut memory_monitor = wooble_core::ram::RamMonitor::new();
-    let mut next_memory_probe = 10;
+    let mut next_memory_probe = 10u64;
+    let mut memory_report_requested = false;
     while start.elapsed() < Duration::from_secs(timeout) {
         let tick = Instant::now();
         engine.tick();
@@ -113,15 +119,27 @@ pub fn run(mode: Mode) {
             last_generation = Some(generation);
         }
         let _ = engine.drain_events();
-        if profile_memory && start.elapsed().as_secs() >= next_memory_probe {
-            println!("MEMORY {}s RSS {:.1} MiB report {:?}", start.elapsed().as_secs(), memory_monitor.process_ram_mb(), engine.memory_report());
+        let elapsed_secs = start.elapsed().as_secs();
+        if profile_memory
+            && !memory_report_requested
+            && elapsed_secs >= next_memory_probe.saturating_sub(1)
+        {
             engine.request_memory_report();
+            memory_report_requested = true;
+        }
+        if profile_memory && elapsed_secs >= next_memory_probe {
+            println!(
+                "MEMORY {elapsed_secs}s RSS {:.1} MiB report {:?}",
+                memory_monitor.process_ram_mb(),
+                engine.memory_report()
+            );
             if std::env::var_os("WOOBLE_TEST_MEMORY_PRESSURE").is_some() {
                 engine.trigger_memory_pressure();
             }
+            memory_report_requested = false;
             next_memory_probe += 10;
         }
-        if !video && !search && local_media.is_none() && !clicked && start.elapsed().as_secs() >= 16
+        if !video && !search && local_media.is_none() && !clicked && elapsed_secs >= action_at
         {
             use wooble_engine::{EngineInput, EngineModifiers, EngineMouseButton};
             let (x, y) = (36.0, 28.0);
@@ -149,12 +167,12 @@ pub fn run(mode: Mode) {
             clicked = true;
         }
         if probes
-            .next_if(|t| start.elapsed().as_secs() >= *t)
+            .next_if(|t| elapsed_secs >= *t)
             .is_some()
         {
             engine.probe_page(1);
         }
-        if start.elapsed().as_secs() >= 16
+        if elapsed_secs >= action_at
             && let Some(source) = script.take()
         {
             let current = engine.view_info(1).map_or_else(|| url.to_string(), |view| view.url.clone());
@@ -162,13 +180,15 @@ pub fn run(mode: Mode) {
         }
         std::thread::sleep(Duration::from_millis(12));
     }
+    let rows = engine.diagnostics(1);
+    println!("{}", rows.join("\n"));
     if let Some(path) = std::env::var_os("WOOBLE_TEST_FRAME") {
-        let frame = engine.frame_buffer(1).unwrap();
+        let frame = engine
+            .frame_buffer(1)
+            .expect("no rendered frame buffer available");
         println!("Frame {}x{}", frame.width, frame.height);
         std::fs::write(path, &frame.rgba).unwrap();
     }
-    let rows = engine.diagnostics(1);
-    println!("{}", rows.join("\n"));
     println!(
         "Renderer {:?}, frames {}, time inside tick() {busy:?}",
         engine.view_info(1).map(|v| v.renderer),
@@ -206,17 +226,20 @@ pub fn run(mode: Mode) {
         } else {
             1.0
         };
-        if packaged_check {
+        let check_rows = if packaged_check {
             assert!(
                 rows.iter()
                     .any(|row| row.contains("[Probe] YouTube title: Me at the zoo")),
                 "the requested YouTube video did not load"
             );
-            assert!(
-                rows.iter().any(|row| row.contains("[Probe] Seek: done")),
-                "seeking in the YouTube video never finished"
-            );
-        }
+            let seek_idx = rows
+                .iter()
+                .position(|row| row.contains("[Probe] Seek: done"))
+                .expect("seeking in the YouTube video never finished");
+            &rows[seek_idx + 1..]
+        } else {
+            &rows[..]
+        };
         let decoded_frame = |row: &str| {
             row.split_once("[Probe] Playback: time=")
                 .and_then(|(_, values)| values.split_once(' '))
@@ -238,7 +261,7 @@ pub fn run(mode: Mode) {
                 })
         };
         assert!(
-            rows.iter().any(|row| decoded_frame(row)),
+            check_rows.iter().any(|row| decoded_frame(row)),
             "video never decoded and reached {minimum_time} seconds"
         );
     }
