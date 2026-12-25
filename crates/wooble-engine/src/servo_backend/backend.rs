@@ -728,12 +728,14 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn respond_to_page_dialog(&mut self, id: u64, response: PageDialogResponse) {
-        if self
-            .private_worker
-            .page_dialog()
-            .is_some_and(|dialog| dialog.id == id)
-        {
-            self.private_worker.respond_to_page_dialog(id, response);
+        if crate::private_ipc::is_private_control_id(id) {
+            if self
+                .private_worker
+                .page_dialog()
+                .is_some_and(|dialog| dialog.id == id)
+            {
+                self.private_worker.respond_to_page_dialog(id, response);
+            }
             return;
         }
         let dialog = {
@@ -771,12 +773,14 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn respond_to_page_select(&mut self, id: u64, selection: Option<Vec<usize>>) {
-        if self
-            .private_worker
-            .page_select()
-            .is_some_and(|select| select.id == id)
-        {
-            self.private_worker.respond_to_page_select(id, selection);
+        if crate::private_ipc::is_private_control_id(id) {
+            if self
+                .private_worker
+                .page_select()
+                .is_some_and(|select| select.id == id)
+            {
+                self.private_worker.respond_to_page_select(id, selection);
+            }
             return;
         }
         let mut state = self.shared.borrow_mut();
@@ -803,12 +807,14 @@ impl WebEngineBackend for ServoEngine {
     }
 
     fn respond_to_file_picker(&mut self, id: u64, paths: Option<Vec<PathBuf>>) {
-        if self
-            .private_worker
-            .page_file_picker()
-            .is_some_and(|picker| picker.id == id)
-        {
-            self.private_worker.respond_to_file_picker(id, paths);
+        if crate::private_ipc::is_private_control_id(id) {
+            if self
+                .private_worker
+                .page_file_picker()
+                .is_some_and(|picker| picker.id == id)
+            {
+                self.private_worker.respond_to_file_picker(id, paths);
+            }
             return;
         }
         let mut state = self.shared.borrow_mut();
@@ -891,6 +897,7 @@ impl WebEngineBackend for ServoEngine {
 
     fn set_ram_budget_mib(&mut self, budget_mib: Option<u64>) {
         self.ram_budget_mib = budget_mib;
+        self.private_worker.set_ram_budget_mib(budget_mib);
     }
 
     fn auxiliary_pids(&self) -> Vec<u32> {
@@ -1180,6 +1187,7 @@ impl WebEngineBackend for ServoEngine {
         } else if let Some(dir) = &self.profile_dir {
             lifecycle::erase_marked_profile(dir)?;
         }
+        self.private_worker.clear_site_data();
         Ok(())
     }
 
