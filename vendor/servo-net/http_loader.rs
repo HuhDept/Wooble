@@ -96,7 +96,9 @@ use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::FetchParams;
 use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
-use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
+use crate::fetch::methods::{
+    CancellationListener, Data, DoneChannel, FetchContext, Target, fetch, main_fetch,
+};
 use crate::hsts::HstsList;
 use crate::http_cache::{
     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
@@ -543,11 +545,85 @@ fn repeatable_request(url: &ServoUrl, headers: &HeaderMap) -> Option<HyperReques
     Some(request)
 }
 
+fn strong_etag(headers: &HeaderMap) -> Option<&[u8]> {
+    let mut values = headers.get_all(header::ETAG).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let bytes = value.as_bytes().trim_ascii();
+    if bytes.is_empty() || bytes.starts_with(b"W/") || bytes.starts_with(b"w/") {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn normalized_content_encodings(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .map(|token| token.trim_ascii())
+        .filter(|token| !token.is_empty())
+        .map(|token| String::from_utf8_lossy(token).to_ascii_lowercase())
+        .collect()
+}
+
 /// Whether both responses carry the same version of a file.
 fn is_same_version(old: &HeaderMap, new: &HeaderMap) -> bool {
-    [header::ETAG, header::LAST_MODIFIED]
+    if normalized_content_encodings(old) != normalized_content_encodings(new) {
+        return false;
+    }
+    if old.contains_key(header::ETAG) || new.contains_key(header::ETAG) {
+        let Some(old_etag) = strong_etag(old) else {
+            return false;
+        };
+        if strong_etag(new) != Some(old_etag) {
+            return false;
+        }
+        if let (Some(old_len), Some(new_len)) = (
+            old.get(header::CONTENT_LENGTH),
+            new.get(header::CONTENT_LENGTH),
+        ) && old_len != new_len
+        {
+            return false;
+        }
+        return true;
+    }
+    let Some(old_last_modified) = old.get(header::LAST_MODIFIED) else {
+        return false;
+    };
+    if old_last_modified.as_bytes().trim_ascii().is_empty() ||
+        new.get(header::LAST_MODIFIED) != Some(old_last_modified)
+    {
+        return false;
+    }
+    old.get_all(header::CONTENT_LENGTH)
         .iter()
-        .any(|name| old.contains_key(name) && old.get(name) == new.get(name))
+        .eq(new.get_all(header::CONTENT_LENGTH).iter())
+}
+
+fn has_known_end(version: http::Version, headers: &HeaderMap) -> bool {
+    version == http::Version::HTTP_2 ||
+        headers.contains_key(http::header::CONTENT_LENGTH) ||
+        headers.get_all(TRANSFER_ENCODING).iter().any(|value| {
+            value
+                .as_bytes()
+                .split(|&b| b == b',')
+                .any(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+        })
+}
+
+fn is_retryable_request_error(error: &hyper_util::client::legacy::Error) -> bool {
+    if error.is_connect() {
+        return false;
+    }
+    let Some(hyper_error) = std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<hyper::Error>())
+    else {
+        return false;
+    };
+    !hyper_error.is_parse() && !hyper_error.is_user()
 }
 
 /// The decoded body of a response. When the connection dies halfway, `repeat` requests the file
@@ -556,41 +632,82 @@ fn resumable_body(
     body: Decoder,
     repeat: Option<(ServoClient, HyperRequest<BoxedBody>, HeaderMap)>,
     is_secure_scheme: bool,
+    cancellation_listener: StdArc<CancellationListener>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
     stream::unfold(
         (body, repeat, 0, 0),
-        move |(mut body, mut repeat, mut delivered, mut skip)| async move {
-            loop {
-                let error: std::io::Error = match body.next().await {
-                    Some(Ok(chunk)) => {
-                        let skipped = chunk.len().min(skip);
-                        skip -= skipped;
-                        if skipped == chunk.len() {
+        move |(mut body, mut repeat, mut delivered, mut skip)| {
+            let cancellation_listener = cancellation_listener.clone();
+            async move {
+                loop {
+                    if cancellation_listener.cancelled() {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "Fetch aborted",
+                            )),
+                            (body, None, delivered, skip),
+                        ));
+                    }
+                    let error: std::io::Error = match body.next().await {
+                        Some(Ok(chunk)) => {
+                            if cancellation_listener.cancelled() {
+                                return Some((
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        "Fetch aborted",
+                                    )),
+                                    (body, None, delivered, skip),
+                                ));
+                            }
+                            let skipped = chunk.len().min(skip);
+                            skip -= skipped;
+                            if skipped == chunk.len() {
+                                continue;
+                            }
+                            let chunk = chunk.slice(skipped..);
+                            delivered += chunk.len();
+                            return Some((Ok(chunk), (body, repeat, delivered, skip)));
+                        },
+                        Some(Err(error)) => error,
+                        None if skip > 0 => std::io::ErrorKind::UnexpectedEof.into(),
+                        None => return None,
+                    };
+                    if cancellation_listener.cancelled() {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "Fetch aborted",
+                            )),
+                            (body, None, delivered, skip),
+                        ));
+                    }
+                    if error.kind() != std::io::ErrorKind::InvalidData &&
+                        let Some((client, request, headers)) = repeat.take()
+                    {
+                        warn!("resuming {} after {delivered} bytes: {error:?}", request.uri());
+                        if let Ok(response) = client.request(request).await &&
+                            !cancellation_listener.cancelled() &&
+                            response.status() == StatusCode::OK &&
+                            is_same_version(&headers, response.headers())
+                        {
+                            body = Decoder::detect(response.map(|body| body.boxed()), is_secure_scheme)
+                                .into_body();
+                            skip = delivered;
                             continue;
                         }
-                        let chunk = chunk.slice(skipped..);
-                        delivered += chunk.len();
-                        return Some((Ok(chunk), (body, repeat, delivered, skip)));
-                    },
-                    Some(Err(error)) => error,
-                    None if skip > 0 => std::io::ErrorKind::UnexpectedEof.into(),
-                    None => return None,
-                };
-                if error.kind() != std::io::ErrorKind::InvalidData &&
-                    let Some((client, request, headers)) = repeat.take()
-                {
-                    warn!("resuming {} after {delivered} bytes: {error:?}", request.uri());
-                    if let Ok(response) = client.request(request).await &&
-                        response.status() == StatusCode::OK &&
-                        is_same_version(&headers, response.headers())
-                    {
-                        body = Decoder::detect(response.map(|body| body.boxed()), is_secure_scheme)
-                            .into_body();
-                        skip = delivered;
-                        continue;
+                        if cancellation_listener.cancelled() {
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "Fetch aborted",
+                                )),
+                                (body, None, delivered, skip),
+                            ));
+                        }
                     }
+                    return Some((Err(error), (body, None, delivered, skip)));
                 }
-                return Some((Err(error), (body, None, delivered, skip)));
             }
         },
     )
@@ -748,11 +865,14 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::RequestStart);
 
+    let cancellation_listener = context.cancellation_listener.clone();
     let client_future = client
         .request(request)
-        .or_else(async |error| match repeat {
+        .or_else(async move |error| match repeat {
             // Wooble: the connection died before it answered, so try a new one.
-            Some(request) if !error.is_connect() => {
+            Some(request)
+                if !cancellation_listener.cancelled() && is_retryable_request_error(&error) =>
+            {
                 warn!("repeating {}: {error:?}", request.uri());
                 client.request(request).await
             },
@@ -2512,19 +2632,22 @@ async fn http_network_fetch(
             )
         });
     // Other responses end when the connection closes, and many servers do not close it cleanly.
-    let has_known_end = response_stream.version() == http::Version::HTTP_2 ||
-        response_stream
-            .headers()
-            .contains_key(http::header::CONTENT_LENGTH);
+    let has_known_end = has_known_end(response_stream.version(), response_stream.headers());
     let aborted = response.aborted.clone();
     let main_document_of = request
         .target_webview_id
         .filter(|_| is_repeatable && request.destination == Destination::Document);
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
+    let resumable_cancellation = cancellation_listener.clone();
 
     spawn_task(
-        resumable_body(response_stream.into_body(), repeat, url.is_secure_scheme())
+        resumable_body(
+            response_stream.into_body(),
+            repeat,
+            url.is_secure_scheme(),
+            resumable_cancellation,
+        )
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
@@ -2583,7 +2706,14 @@ async fn http_network_fetch(
                     let mut body = response_body2.lock();
 
                     *body = ResponseBody::Done(vec![]);
-                } else if has_known_end && error.kind() != std::io::ErrorKind::Interrupted {
+                } else if error.kind() == std::io::ErrorKind::Interrupted {
+                    let mut body = response_body2.lock();
+                    if matches!(*body, ResponseBody::Receiving(_)) {
+                        aborted.store(true, Ordering::Release);
+                        *body = ResponseBody::Done(vec![]);
+                        let _ = done_sender3.send(Data::Cancelled);
+                    }
+                } else if has_known_end {
                     // Wooble: never run or cache the first half of a file as if it was complete.
                     warn!("{url2} broke off: {error:?}");
                     aborted.store(true, Ordering::Release);
@@ -3181,5 +3311,136 @@ fn set_requests_referrer_policy_on_redirect(request: &mut Request, response: &Re
     // Step 2: If policy is not the empty string, then set request’s referrer policy to policy.
     if referrer_policy != ReferrerPolicy::EmptyString {
         request.referrer_policy = referrer_policy;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn is_same_version_requires_strong_etag() {
+        let strong = headers(&[("etag", "\"abc\"")]);
+        assert!(is_same_version(&strong, &strong));
+
+        let weak_upper = headers(&[("etag", "W/\"abc\""), ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")]);
+        assert!(!is_same_version(&weak_upper, &weak_upper));
+
+        let weak_lower = headers(&[("etag", "w/\"abc\"")]);
+        assert!(!is_same_version(&weak_lower, &weak_lower));
+
+        let empty_etag = headers(&[("etag", "")]);
+        assert!(!is_same_version(&empty_etag, &empty_etag));
+    }
+
+    #[test]
+    fn is_same_version_rejects_changed_etag_even_when_last_modified_matches() {
+        let old = headers(&[
+            ("etag", "\"v1\""),
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+        ]);
+        let new = headers(&[
+            ("etag", "\"v2\""),
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+        ]);
+        assert!(!is_same_version(&old, &new));
+
+        let missing_new_etag = headers(&[("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT")]);
+        assert!(!is_same_version(&old, &missing_new_etag));
+        assert!(!is_same_version(&missing_new_etag, &old));
+    }
+
+    #[test]
+    fn is_same_version_falls_back_to_last_modified_and_checks_length_and_encoding() {
+        let old = headers(&[
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+            ("content-length", "128"),
+            ("content-encoding", "gzip"),
+        ]);
+        let same = headers(&[
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+            ("content-length", "128"),
+            ("content-encoding", "GZIP"),
+        ]);
+        assert!(is_same_version(&old, &same));
+
+        let different_length = headers(&[
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+            ("content-length", "256"),
+            ("content-encoding", "gzip"),
+        ]);
+        assert!(!is_same_version(&old, &different_length));
+
+        let different_encoding = headers(&[
+            ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+            ("content-length", "128"),
+            ("content-encoding", "br"),
+        ]);
+        assert!(!is_same_version(&old, &different_encoding));
+
+        let strong_gzip = headers(&[("etag", "\"v1\""), ("content-encoding", "gzip")]);
+        let strong_plain = headers(&[("etag", "\"v1\"")]);
+        assert!(!is_same_version(&strong_gzip, &strong_plain));
+    }
+
+    #[test]
+    fn has_known_end_detects_http2_content_length_and_chunked() {
+        assert!(has_known_end(http::Version::HTTP_2, &HeaderMap::new()));
+        assert!(has_known_end(
+            http::Version::HTTP_11,
+            &headers(&[("content-length", "10")]),
+        ));
+        assert!(has_known_end(
+            http::Version::HTTP_11,
+            &headers(&[("transfer-encoding", "chunked")]),
+        ));
+        assert!(has_known_end(
+            http::Version::HTTP_11,
+            &headers(&[("transfer-encoding", "gzip, CHUNKED")]),
+        ));
+        assert!(has_known_end(
+            http::Version::HTTP_11,
+            &headers(&[("transfer-encoding", "gzip"), ("transfer-encoding", "chunked")]),
+        ));
+        assert!(!has_known_end(
+            http::Version::HTTP_11,
+            &headers(&[("transfer-encoding", "gzip")]),
+        ));
+        assert!(!has_known_end(http::Version::HTTP_11, &HeaderMap::new()));
+    }
+
+    #[test]
+    fn resumable_body_bails_immediately_when_cancelled() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cancellation = StdArc::new(CancellationListener::default());
+        cancellation.cancel();
+
+        let body = Decoder::detect(
+            HyperResponse::new(
+                Full::new(Bytes::from_static(b"hello"))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            ),
+            true,
+        )
+        .into_body();
+
+        let first = rt.block_on(async {
+            let mut stream = Box::pin(resumable_body(body, None, true, cancellation));
+            stream.next().await
+        });
+        let err = first.expect("expected error item").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     }
 }

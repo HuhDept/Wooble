@@ -7,11 +7,12 @@
 use std::borrow::ToOwned;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cookie::Cookie;
 use embedder_traits::GenericEmbedderProxy;
@@ -29,7 +30,7 @@ use net_traits::{
     ResourceFetchTiming, ResourceThreads, ResourceTimingType, WebSocketDomAction,
     WebSocketNetworkEvent,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, ReportsChan,
@@ -41,6 +42,7 @@ use rustc_hash::FxHashMap;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
     GenericSender,
@@ -193,19 +195,89 @@ struct ResourceChannelManager {
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
-    persister: Arc<Mutex<StatePersister>>,
+    persister: Arc<SharedStatePersister>,
 }
 
 const PERSIST_INTERVAL: Duration = Duration::from_secs(30);
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct SharedStatePersister {
+    state: Mutex<StatePersister>,
+    wake: Condvar,
+}
 
 /// Writes cookies, HTTP auth and HSTS state to disk, skipping files that did not change.
 #[derive(Default)]
 struct StatePersister {
-    written: FxHashMap<&'static str, Vec<u8>>,
+    written: FxHashMap<&'static str, [u8; 32]>,
     finished: bool,
 }
 
+fn is_transient_rename_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32) during AV/indexer scans.
+        matches!(error.raw_os_error(), Some(5 | 32))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut delay = Duration::from_millis(10);
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 4 && is_transient_rename_error(&error) => {
+                thread::sleep(delay);
+                delay *= 2;
+            },
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+fn write_atomic(config_dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = config_dir.join(format!("{name}.{}.{counter}.tmp", std::process::id()));
+    let target = config_dir.join(name);
+    let result = (|| -> io::Result<()> {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(data)?;
+            file.sync_all()?;
+        }
+        rename_with_retry(&temporary, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
 impl StatePersister {
+    fn seed(&mut self, http_state: &HttpState) {
+        self.record_hash("auth_cache.json", serde_json::to_vec(&*http_state.auth_cache.read()));
+        self.record_hash("cookie_jar.json", serde_json::to_vec(&*http_state.cookie_jar.read()));
+        self.record_hash("hsts_list.json", serde_json::to_vec(&*http_state.hsts_list.read()));
+    }
+
+    fn record_hash(&mut self, name: &'static str, data: serde_json::Result<Vec<u8>>) {
+        if let Ok(data) = data {
+            self.written.insert(name, Sha256::digest(&data).into());
+        }
+    }
+
     fn save(&mut self, http_state: &HttpState, config_dir: &Path) {
         // Serialize first, so that no lock is held during disk access.
         let auth_cache = serde_json::to_vec(&*http_state.auth_cache.read());
@@ -218,14 +290,13 @@ impl StatePersister {
 
     fn write(&mut self, config_dir: &Path, name: &'static str, data: serde_json::Result<Vec<u8>>) {
         let result = data.map_err(io::Error::from).and_then(|data| {
-            if self.written.get(name) == Some(&data) {
+            let hash: [u8; 32] = Sha256::digest(&data).into();
+            if self.written.get(name) == Some(&hash) {
                 return Ok(());
             }
-            // Rename, so that a crash halfway never leaves a truncated file behind.
-            let temporary = config_dir.join(format!("{name}.tmp"));
-            std::fs::write(&temporary, &data)?;
-            std::fs::rename(&temporary, config_dir.join(name))?;
-            self.written.insert(name, data);
+            // Flush and rename, so that a crash halfway never leaves a truncated file behind.
+            write_atomic(config_dir, name, &data)?;
+            self.written.insert(name, hash);
             Ok(())
         });
         if let Err(error) = result {
@@ -235,23 +306,31 @@ impl StatePersister {
 }
 
 fn persist_periodically(
-    persister: Arc<Mutex<StatePersister>>,
+    persister: Arc<SharedStatePersister>,
     http_state: Weak<HttpState>,
     config_dir: PathBuf,
 ) {
     let result = thread::Builder::new()
         .name("NetStatePersister".to_owned())
         .spawn(move || {
-            loop {
-                thread::sleep(PERSIST_INTERVAL);
+            let mut state = persister.state.lock();
+            while !state.finished {
+                let deadline = Instant::now() + PERSIST_INTERVAL;
+                loop {
+                    if state.finished {
+                        return;
+                    }
+                    if persister.wake.wait_until(&mut state, deadline).timed_out() {
+                        break;
+                    }
+                }
+                if state.finished {
+                    return;
+                }
                 let Some(http_state) = http_state.upgrade() else {
                     return;
                 };
-                let mut persister = persister.lock();
-                if persister.finished {
-                    return;
-                }
-                persister.save(&http_state, &config_dir);
+                state.save(&http_state, &config_dir);
             }
         });
     if let Err(error) = result {
@@ -333,6 +412,7 @@ impl ResourceChannelManager {
         );
 
         if let Some(config_dir) = &self.config_dir {
+            self.persister.state.lock().seed(&public_http_state);
             persist_periodically(
                 self.persister.clone(),
                 Arc::downgrade(&public_http_state),
@@ -400,7 +480,12 @@ impl ResourceChannelManager {
                                 assert_eq!(id, public_id);
                                 &public_http_state
                             };
-                            if !self.process_msg(msg, group, Arc::clone(&protocols)) {
+                            if !self.process_msg(
+                                msg,
+                                group,
+                                &public_http_state,
+                                Arc::clone(&protocols),
+                            ) {
                                 return;
                             }
                         }
@@ -408,6 +493,8 @@ impl ResourceChannelManager {
                 }
             }
         }
+        self.persister.state.lock().finished = true;
+        self.persister.wake.notify_all();
         log::info!("Resource thread terminated");
     }
 
@@ -465,6 +552,7 @@ impl ResourceChannelManager {
         &mut self,
         msg: CoreResourceMsg,
         http_state: &Arc<HttpState>,
+        public_http_state: &Arc<HttpState>,
         protocols: Arc<ProtocolRegistry>,
     ) -> bool {
         match msg {
@@ -725,10 +813,13 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::Exit(sender) => {
                 if let Some(ref config_dir) = self.config_dir {
-                    let mut persister = self.persister.lock();
-                    persister.save(http_state, config_dir);
+                    let mut persister = self.persister.state.lock();
+                    persister.save(public_http_state, config_dir);
                     persister.finished = true;
+                } else {
+                    self.persister.state.lock().finished = true;
                 }
+                self.persister.wake.notify_all();
                 self.resource_manager.exit();
 
                 let _ = sender.send(());
@@ -1034,5 +1125,70 @@ impl CoreResourceManager {
                 },
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_persister_writes_atomically_and_skips_unchanged_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut persister = StatePersister::default();
+
+        persister.write(dir.path(), "cookie_jar.json", Ok(b"{\"v\":1}".to_vec()));
+        let target = dir.path().join("cookie_jar.json");
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}");
+
+        // Ensure no leftover .tmp files remain after a successful write.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Overwrite target externally; writing identical data again should be skipped by hash.
+        std::fs::write(&target, b"sentinel").unwrap();
+        persister.write(dir.path(), "cookie_jar.json", Ok(b"{\"v\":1}".to_vec()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
+
+        // Writing changed data updates the file on disk.
+        persister.write(dir.path(), "cookie_jar.json", Ok(b"{\"v\":2}".to_vec()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":2}");
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_file_on_rename_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create a directory at the target path so renaming a regular file over it fails.
+        std::fs::create_dir(dir.path().join("auth_cache.json")).unwrap();
+
+        let err = write_atomic(dir.path(), "auth_cache.json", b"secret");
+        assert!(err.is_err());
+
+        let leftover_tmp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp);
+    }
+
+    #[test]
+    fn state_persister_wakes_immediately_when_finished() {
+        let persister = Arc::new(SharedStatePersister::default());
+        let bg = persister.clone();
+        let handle = thread::spawn(move || {
+            let mut state = bg.state.lock();
+            while !state.finished {
+                let _ = bg.wake.wait_for(&mut state, Duration::from_secs(30));
+            }
+        });
+
+        let start = Instant::now();
+        persister.state.lock().finished = true;
+        persister.wake.notify_all();
+        handle.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
