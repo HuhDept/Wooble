@@ -14,6 +14,23 @@ impl Login {
     fn entropy(&self) -> Vec<u8> {
         format!("wooble\0{}\0{}", self.origin, self.username).into_bytes()
     }
+
+    fn has_nul(&self) -> bool {
+        self.origin.contains('\0') || self.username.contains('\0')
+    }
+}
+
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, writable reference to a `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn wipe_string(text: String) {
+    let mut bytes = text.into_bytes();
+    wipe_bytes(&mut bytes);
 }
 
 pub(crate) const TABLES: &str = "
@@ -35,6 +52,9 @@ pub(crate) fn list(db: &Connection) -> rusqlite::Result<Logins> {
 }
 
 pub(crate) fn save(db: &Connection, login: &Login, password: &str) -> Result<(), String> {
+    if login.has_nul() {
+        return Err("Login origin and username cannot contain NUL bytes".into());
+    }
     let secret = protection::protect(password.as_bytes(), &login.entropy()).ok_or("Windows did not encrypt the password")?;
     let sql = "INSERT INTO logins (origin, username, secret) VALUES (?1, ?2, ?3)
                ON CONFLICT(origin, username) DO UPDATE SET secret = excluded.secret";
@@ -42,9 +62,30 @@ pub(crate) fn save(db: &Connection, login: &Login, password: &str) -> Result<(),
 }
 
 pub(crate) fn password(db: &Connection, login: &Login) -> Option<String> {
+    if login.has_nul() {
+        return None;
+    }
     let sql = "SELECT secret FROM logins WHERE origin = ?1 AND username = ?2";
-    let secret: Vec<u8> = db.query_row(sql, params![login.origin, login.username], |row| row.get(0)).optional().ok()??;
-    String::from_utf8(protection::unprotect(&secret, &login.entropy())?).ok()
+    let secret: Vec<u8> = match db
+        .query_row(sql, params![login.origin, login.username], |row| row.get(0))
+        .optional()
+    {
+        Ok(Some(secret)) => secret,
+        Ok(None) => return None,
+        Err(error) => {
+            eprintln!("Wooble could not read a saved password: {error}");
+            return None;
+        }
+    };
+    let plain = protection::unprotect(&secret, &login.entropy())?;
+    match String::from_utf8(plain) {
+        Ok(password) => Some(password),
+        Err(error) => {
+            let mut bytes = error.into_bytes();
+            wipe_bytes(&mut bytes);
+            None
+        }
+    }
 }
 
 pub(crate) fn delete(db: &Connection, login: &Login) -> rusqlite::Result<usize> {
@@ -61,11 +102,29 @@ pub(crate) fn set_never(db: &Connection, origin: &str, never: bool) -> rusqlite:
 mod protection {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{Ordering, compiler_fence};
 
     #[repr(C)]
-    struct Blob {
-        len: u32,
-        data: *mut u8,
+    pub(super) struct Blob {
+        pub(super) len: u32,
+        pub(super) data: *mut u8,
+    }
+
+    struct OutputGuard(Blob);
+
+    impl Drop for OutputGuard {
+        fn drop(&mut self) {
+            if !self.0.data.is_null() {
+                // SAFETY: `self.0` owns `self.0.len` bytes allocated by Windows DPAPI (`LocalAlloc`).
+                unsafe {
+                    for at in 0..self.0.len as usize {
+                        self.0.data.add(at).write_volatile(0);
+                    }
+                    compiler_fence(Ordering::SeqCst);
+                    LocalFree(self.0.data.cast());
+                }
+            }
+        }
     }
 
     /// Fail instead of showing a window.
@@ -88,21 +147,28 @@ mod protection {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
-    fn blob(bytes: &[u8]) -> Option<Blob> {
-        Some(Blob { len: bytes.len().try_into().ok()?, data: bytes.as_ptr().cast_mut() })
+    pub(super) fn blob(bytes: &[u8]) -> Option<Blob> {
+        let len = bytes.len().try_into().ok()?;
+        let data = if bytes.is_empty() {
+            null_mut()
+        } else {
+            bytes.as_ptr().cast_mut()
+        };
+        Some(Blob { len, data })
     }
 
     /// Copy the answer of Windows, wipe the original and free it.
     ///
     /// # Safety
-    /// `output` must come from a successful call of one of the functions above.
-    unsafe fn take(output: Blob) -> Vec<u8> {
-        unsafe {
-            let copy = std::slice::from_raw_parts(output.data, output.len as usize).to_vec();
-            (0..output.len as usize).for_each(|at| output.data.add(at).write_volatile(0));
-            LocalFree(output.data.cast());
-            copy
+    /// `output` must come from a successful call of one of the functions above,
+    /// or have `data.is_null()`.
+    pub(super) unsafe fn take(output: Blob) -> Vec<u8> {
+        let guard = OutputGuard(output);
+        if guard.0.data.is_null() || guard.0.len == 0 {
+            return Vec::new();
         }
+        // SAFETY: `guard.0.data` is non-null and valid for `guard.0.len` bytes until `guard` drops.
+        unsafe { std::slice::from_raw_parts(guard.0.data, guard.0.len as usize).to_vec() }
     }
 
     pub fn protect(data: &[u8], entropy: &[u8]) -> Option<Vec<u8>> {
@@ -169,5 +235,70 @@ mod tests {
         assert_eq!(storage.login_password(other).recv().unwrap(), None);
         storage.delete_login(ours.clone());
         assert_eq!(storage.login_password(ours).recv().unwrap(), None);
+    }
+
+    #[test]
+    fn dpapi_handles_null_and_empty_blobs_and_rejects_nul_in_login() {
+        // SAFETY: null data pointer is explicitly handled by `take`.
+        let empty_null = unsafe {
+            protection::take(protection::Blob {
+                len: 0,
+                data: std::ptr::null_mut(),
+            })
+        };
+        assert!(empty_null.is_empty());
+
+        // SAFETY: null data pointer with non-zero len must still not dereference.
+        let nonzero_null = unsafe {
+            protection::take(protection::Blob {
+                len: 16,
+                data: std::ptr::null_mut(),
+            })
+        };
+        assert!(nonzero_null.is_empty());
+
+        let empty_blob = protection::blob(b"").unwrap();
+        assert_eq!(empty_blob.len, 0);
+        assert!(empty_blob.data.is_null());
+
+        // Passing empty input uses a null pointer (never a dangling pointer); DPAPI rejects it cleanly.
+        assert!(protection::protect(b"", b"entropy").is_none());
+        let protected = protection::protect(b"ok", b"entropy").unwrap();
+        assert_eq!(protection::unprotect(&protected, b"entropy").as_deref(), Some(b"ok".as_slice()));
+
+        let mut buf = b"secret-password".to_vec();
+        wipe_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.sqlite3");
+        let (storage, _) = crate::Storage::open(&path).unwrap();
+
+        let bad_origin = Login {
+            origin: "https://a.test\0user".into(),
+            username: String::new(),
+        };
+        let bad_user = Login {
+            origin: "https://a.test".into(),
+            username: "me\0bad".into(),
+        };
+        assert!(storage.save_login(bad_origin.clone(), "pw".into()).recv().unwrap().is_err());
+        assert!(storage.save_login(bad_user.clone(), "pw".into()).recv().unwrap().is_err());
+        assert_eq!(storage.login_password(bad_origin).recv().unwrap(), None);
+        assert_eq!(storage.login_password(bad_user).recv().unwrap(), None);
+
+        // Deleting a saved login checkpoints and truncates the WAL immediately.
+        let valid = Login {
+            origin: "https://wal-erase.test".into(),
+            username: "alice".into(),
+        };
+        storage.save_login(valid.clone(), "top-secret".into()).recv().unwrap().unwrap();
+        storage.delete_login(valid.clone());
+        assert_eq!(storage.login_password(valid).recv().unwrap(), None);
+        let wal = std::fs::read(format!("{}-wal", path.display())).unwrap_or_default();
+        assert!(
+            !wal.windows(b"wal-erase.test".len()).any(|w| w == b"wal-erase.test"),
+            "deleted login origin lingered in WAL"
+        );
     }
 }

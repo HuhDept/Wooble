@@ -9,7 +9,7 @@ pub use browser_import::{
 };
 pub use logins::Login;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -17,6 +17,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SESSION_DEBOUNCE: Duration = Duration::from_millis(500);
+const MAX_SESSION_DEBOUNCE: Duration = Duration::from_millis(2500);
+const MAX_LIKE_QUERY_CHARS: usize = 256;
+const WAL_CHECKPOINT_RETRIES: usize = 5;
+const WAL_CHECKPOINT_RETRY_DELAY: Duration = Duration::from_millis(25);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,8 +192,9 @@ impl Storage {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)?;
+            create_profile_dir(parent)?;
         }
+        prepare_database_file(path)?;
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch(
@@ -200,22 +205,16 @@ impl Storage {
              PRAGMA secure_delete = ON;
              PRAGMA foreign_keys = ON;",
         )?;
+        restrict_database_permissions(path)?;
         migrate(&mut db)?;
-        let session = load_session(&db)?;
-        let sites = db
-            .prepare("SELECT host, js_enabled, zoom_percent, keep_alive FROM site_prefs")?
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    SitePrefs {
-                        js_enabled: row.get(1)?,
-                        zoom_percent: row.get(2)?,
-                        keep_alive: row.get(3)?,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let (logins, never_logins) = logins::list(&db)?;
+        let (session, sites, logins, never_logins) = {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let session = load_session(&tx)?;
+            let sites = load_site_prefs(&tx)?;
+            let (logins, never_logins) = logins::list(&tx)?;
+            tx.commit()?;
+            (session, sites, logins, never_logins)
+        };
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("wooble-storage".into())
@@ -375,8 +374,78 @@ impl Drop for Storage {
     }
 }
 
+fn create_profile_dir(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+    }
+}
+
+fn prepare_database_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn restrict_database_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(path, perms.clone())?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                let _ = std::fs::set_permissions(&sidecar_path, perms.clone());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn load_site_prefs(db: &Connection) -> rusqlite::Result<HashMap<String, SitePrefs>> {
+    db.prepare("SELECT host, js_enabled, zoom_percent, keep_alive FROM site_prefs")?
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                SitePrefs {
+                    js_enabled: row.get(1)?,
+                    zoom_percent: row.get(2)?,
+                    keep_alive: row.get(3)?,
+                },
+            ))
+        })?
+        .collect()
+}
+
 fn migrate(db: &mut Connection) -> Result<()> {
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?;
     match version {
         0 => tx.execute_batch(
@@ -513,15 +582,14 @@ fn load_session(db: &Connection) -> rusqlite::Result<Option<Session>> {
         .query_map([], |row| {
             let url: String = row.get(2)?;
             let raw_history: String = row.get(8)?;
-            let history: Vec<String> = if raw_history.is_empty() {
-                vec![url.clone()]
-            } else {
-                raw_history
-                    .lines()
-                    .filter(|line| !line.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect()
-            };
+            let mut history: Vec<String> = raw_history
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if history.is_empty() {
+                history.push(url.clone());
+            }
             let raw_index: usize = row.get(9)?;
             let history_index = raw_index.min(history.len().saturating_sub(1));
             Ok(SessionTab {
@@ -547,23 +615,82 @@ fn load_session(db: &Connection) -> rusqlite::Result<Option<Session>> {
     }))
 }
 
+struct PendingSession {
+    session: Session,
+    first_pending: Instant,
+    deadline: Instant,
+}
+
+fn next_session_deadline(now: Instant, first_pending: Instant) -> Instant {
+    (now + SESSION_DEBOUNCE).min(first_pending + MAX_SESSION_DEBOUNCE)
+}
+
+fn checkpoint_wal(db: &Connection, truncate: bool) {
+    let pragma = if truncate {
+        "PRAGMA wal_checkpoint(TRUNCATE)"
+    } else {
+        "PRAGMA wal_checkpoint(PASSIVE)"
+    };
+    let attempts = if truncate { WAL_CHECKPOINT_RETRIES } else { 1 };
+    for attempt in 0..attempts {
+        match db.query_row(pragma, [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((0, _, _)) => return,
+            Ok((busy, log, checkpointed)) => {
+                if attempt + 1 < attempts {
+                    thread::sleep(WAL_CHECKPOINT_RETRY_DELAY);
+                } else if truncate {
+                    eprintln!(
+                        "Wooble WAL truncate checkpoint stayed busy (busy={busy}, log={log}, checkpointed={checkpointed})"
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("Wooble could not checkpoint its database: {error}");
+                return;
+            }
+        }
+    }
+}
+
+fn reclaim_pages(db: &Connection) {
+    if let Err(error) = db.execute_batch("PRAGMA incremental_vacuum(64);") {
+        eprintln!("Wooble could not reclaim database pages: {error}");
+    }
+}
+
 fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
-    let mut pending: Option<(Session, Instant)> = None;
+    let mut pending: Option<PendingSession> = None;
     loop {
         let command = match &pending {
-            Some((_, deadline)) => {
-                receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            Some(state) => {
+                receiver.recv_timeout(state.deadline.saturating_duration_since(Instant::now()))
             }
             None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let disconnected = matches!(command, Err(RecvTimeoutError::Disconnected));
         match command {
-            Ok(Command::Save(session)) => pending = Some((session, Instant::now() + SESSION_DEBOUNCE)),
+            Ok(Command::Save(session)) => {
+                let now = Instant::now();
+                let first_pending = pending.as_ref().map_or(now, |state| state.first_pending);
+                let deadline = next_session_deadline(now, first_pending);
+                pending = Some(PendingSession {
+                    session,
+                    first_pending,
+                    deadline,
+                });
+            }
             Ok(Command::Visit { url, title }) => {
                 if let Err(error) = db.execute(
                     "INSERT INTO history (url, title, visit_count, last_visited) VALUES(?1, ?2, 1, unixepoch())
                      ON CONFLICT(url) DO UPDATE SET title = excluded.title,
-                     visit_count = visit_count + 1, last_visited = excluded.last_visited",
+                     visit_count = CASE WHEN visit_count < 9000000000000000000 THEN visit_count + 1 ELSE visit_count END,
+                     last_visited = excluded.last_visited",
                     params![url, title],
                 ) {
                     eprintln!("Wooble could not record a visit: {error}");
@@ -623,17 +750,24 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
             Ok(Command::DeleteHistory { url }) => {
                 if let Err(error) = db.execute("DELETE FROM history WHERE url = ?1", [url]) {
                     eprintln!("Wooble could not delete history entry: {error}");
+                } else {
+                    reclaim_pages(&db);
+                    checkpoint_wal(&db, false);
                 }
             }
             Ok(Command::ClearHistory) => {
-                // VACUUM and the checkpoint remove the old copies of the rows from the files.
+                // Cancel any debounced session write so pre-clear tab history is not flushed back.
+                pending = None;
+                // VACUUM and the truncate checkpoint remove the old copies of the rows from the files.
                 if let Err(error) = db.execute_batch(
                     "DELETE FROM history;
                      INSERT INTO history_fts(history_fts) VALUES('delete-all');
-                     VACUUM;
-                     PRAGMA wal_checkpoint(TRUNCATE);",
+                     UPDATE session_tabs SET history_entries = '', history_index = 0;
+                     VACUUM;",
                 ) {
                     eprintln!("Wooble could not clear history: {error}");
+                } else {
+                    checkpoint_wal(&db, true);
                 }
             }
             Ok(Command::ListBookmarks { query, reply }) => {
@@ -646,10 +780,15 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
             Ok(Command::DeleteBookmark { url }) => {
                 if let Err(error) = db.execute("DELETE FROM bookmarks WHERE url = ?1", [url]) {
                     eprintln!("Wooble could not delete bookmark: {error}");
+                } else {
+                    reclaim_pages(&db);
+                    checkpoint_wal(&db, false);
                 }
             }
             Ok(Command::SaveLogin { login, password, reply }) => {
-                let _ = reply.send(logins::save(&db, &login, &password));
+                let outcome = logins::save(&db, &login, &password);
+                logins::wipe_string(password);
+                let _ = reply.send(outcome);
             }
             Ok(Command::LoginPassword { login, reply }) => {
                 let _ = reply.send(logins::password(&db, &login));
@@ -657,6 +796,9 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
             Ok(Command::DeleteLogin(login)) => {
                 if let Err(error) = logins::delete(&db, &login) {
                     eprintln!("Wooble could not delete a saved password: {error}");
+                } else {
+                    reclaim_pages(&db);
+                    checkpoint_wal(&db, true);
                 }
             }
             Ok(Command::NeverSaveLogins { origin, never }) => {
@@ -680,10 +822,10 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
             }
             Err(_) => {}
         }
-        if let Some((_, deadline)) = &pending
-            && (Instant::now() >= *deadline || disconnected)
-            && let Some((session, _)) = pending.take()
-            && let Err(error) = write_session(&mut db, &session)
+        if let Some(state) = &pending
+            && (Instant::now() >= state.deadline || disconnected)
+            && let Some(state) = pending.take()
+            && let Err(error) = write_session(&mut db, &state.session)
         {
             eprintln!("Wooble could not save its session: {error}");
         }
@@ -691,9 +833,21 @@ fn write_sessions(mut db: Connection, receiver: Receiver<Command>) {
             break;
         }
     }
-    if let Err(error) = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
-        eprintln!("Wooble could not checkpoint its database: {error}");
+    reclaim_pages(&db);
+    checkpoint_wal(&db, true);
+}
+
+fn escape_like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len().min(MAX_LIKE_QUERY_CHARS) + 2);
+    pattern.push('%');
+    for ch in query.chars().take(MAX_LIKE_QUERY_CHARS) {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
     }
+    pattern.push('%');
+    pattern
 }
 
 fn fts_terms(query: &str) -> String {
@@ -733,12 +887,12 @@ fn list_history_records(
     }
     let terms = fts_terms(trimmed);
     if terms.is_empty() {
-        let like = format!("%{trimmed}%");
+        let like = escape_like_pattern(trimmed);
         return db
             .prepare_cached(
                 "SELECT url, title, visit_count, last_visited
                  FROM history
-                 WHERE url LIKE ?1 OR title LIKE ?1
+                 WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
                  ORDER BY last_visited DESC, id DESC
                  LIMIT ?2",
             )?
@@ -792,12 +946,13 @@ fn list_bookmark_records(db: &Connection, query: &str) -> rusqlite::Result<Vec<B
     }
     let terms = fts_terms(trimmed);
     if terms.is_empty() {
-        let like = format!("%{trimmed}%");
+        let like = escape_like_pattern(trimmed);
         return db
             .prepare_cached(
                 "SELECT url, title, folder, tags
                  FROM bookmarks
-                 WHERE url LIKE ?1 OR title LIKE ?1 OR folder LIKE ?1 OR tags LIKE ?1
+                 WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
+                    OR folder LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\'
                  ORDER BY folder COLLATE NOCASE ASC, id DESC
                  LIMIT 500",
             )?
@@ -830,6 +985,7 @@ fn list_bookmark_records(db: &Connection, query: &str) -> rusqlite::Result<Vec<B
 }
 
 fn search_history(db: &Connection, query: &str) -> rusqlite::Result<Vec<HistoryEntry>> {
+    let query = query.trim();
     if query.is_empty() {
         return db
             .prepare_cached("SELECT url, title FROM bookmarks ORDER BY id DESC LIMIT 12")?
@@ -860,7 +1016,7 @@ fn search_history(db: &Connection, query: &str) -> rusqlite::Result<Vec<HistoryE
              SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH ?1 ORDER BY rowid DESC LIMIT 64
          ), matching_history AS (
              SELECT h.id, h.url, h.title,
-                 h.visit_count * 1.0 / (1 + (unixepoch() - h.last_visited) / 86400.0) AS score
+                 h.visit_count * 1.0 / (1.0 + MAX(0, unixepoch() - h.last_visited) / 86400.0) AS score
              FROM history_fts f JOIN history h ON h.id = f.rowid
              WHERE history_fts MATCH ?1 ORDER BY score DESC LIMIT 128
          )
@@ -918,7 +1074,7 @@ fn bookmark(
 }
 
 fn write_session(db: &mut Connection, session: &Session) -> rusqlite::Result<()> {
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch("DELETE FROM session_state; DELETE FROM workspaces;")?;
     for workspace in &session.workspaces {
         tx.execute(
@@ -1193,5 +1349,167 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
         assert_eq!(after_bm_del.len(), 2);
+    }
+
+    #[test]
+    fn clear_history_wipes_session_tab_history_and_cancels_pending_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("profile.sqlite3");
+
+        let make_session = |history: Vec<String>| Session {
+            active_workspace: 0,
+            primary: Some(1),
+            split: None,
+            workspaces: vec![SessionWorkspace {
+                id: 0,
+                name: "Main".into(),
+                badge: "1".into(),
+            }],
+            tabs: vec![SessionTab {
+                id: 1,
+                workspace_id: 0,
+                url: "https://current.test/".into(),
+                title: "Current".into(),
+                pinned: false,
+                js_enabled: true,
+                zoom_percent: 100,
+                scroll_y: 0,
+                history,
+                history_index: 1,
+            }],
+        };
+
+        // 1. Persist a session with committed back-history.
+        {
+            let (storage, _) = Storage::open(&database).unwrap();
+            storage.save_session(make_session(vec![
+                "https://committed-secret.test/".into(),
+                "https://current.test/".into(),
+            ]));
+        }
+
+        // 2. Queue a new debounced Save with pending back-history, then immediately ClearHistory.
+        {
+            let (storage, _) = Storage::open(&database).unwrap();
+            storage.save_session(make_session(vec![
+                "https://pending-secret.test/".into(),
+                "https://current.test/".into(),
+            ]));
+            storage.clear_history();
+            let _ = storage.list_history(String::new(), 10).recv().unwrap();
+        }
+
+        // Verify neither committed nor pending secret URLs remain in session or files.
+        let (_, profile) = Storage::open(&database).unwrap();
+        let restored = profile.session.unwrap();
+        assert_eq!(restored.tabs[0].history, vec!["https://current.test/"]);
+        assert_eq!(restored.tabs[0].history_index, 0);
+
+        for suffix in ["", "-wal"] {
+            let bytes = std::fs::read(format!("{}{suffix}", database.display())).unwrap_or_default();
+            assert!(
+                !bytes.windows(b"committed-secret.test".len()).any(|w| w == b"committed-secret.test"),
+                "committed secret left in {suffix:?}"
+            );
+            assert!(
+                !bytes.windows(b"pending-secret.test".len()).any(|w| w == b"pending-secret.test"),
+                "pending secret left in {suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn like_escapes_wildcards_future_timestamps_rank_and_whitespace_and_newline_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("profile.sqlite3");
+        {
+            let (storage, _) = Storage::open(&database).unwrap();
+            storage.record_visit("https://plain.test/a".into(), "Plain page".into());
+            storage.record_visit("https://percent.test/100%25".into(), "Discount 50%".into());
+            storage.record_visit("https://under.test/foo_bar".into(), "Snake_case".into());
+            let _ = storage
+                .bookmark("https://bm-plain.test/".into(), "Bookmark Plain".into(), true)
+                .recv()
+                .unwrap();
+            let _ = storage
+                .bookmark("https://bm-wild.test/a_b%c".into(), "50% off_sale".into(), true)
+                .recv()
+                .unwrap();
+
+            // Literal `%` and `_` should not act as SQL LIKE wildcards.
+            let pct_hist = storage.list_history("%".into(), 50).recv().unwrap();
+            assert_eq!(pct_hist.len(), 1);
+            assert_eq!(pct_hist[0].url, "https://percent.test/100%25");
+
+            let under_hist = storage.list_history("_".into(), 50).recv().unwrap();
+            assert_eq!(under_hist.len(), 1);
+            assert_eq!(under_hist[0].url, "https://under.test/foo_bar");
+
+            let pct_bm = storage.list_bookmarks("%".into()).recv().unwrap();
+            assert_eq!(pct_bm.len(), 1);
+            assert_eq!(pct_bm[0].url, "https://bm-wild.test/a_b%c");
+
+            let under_bm = storage.list_bookmarks("_".into()).recv().unwrap();
+            assert_eq!(under_bm.len(), 1);
+            assert_eq!(under_bm[0].url, "https://bm-wild.test/a_b%c");
+
+            // Overly long punctuation query must not fail with SQLITE "LIKE pattern too complex".
+            let long_punct = "%_\\".repeat(500);
+            assert!(storage.list_history(long_punct.clone(), 50).recv().unwrap().is_empty());
+            assert!(storage.list_bookmarks(long_punct).recv().unwrap().is_empty());
+
+            // Whitespace-only search_history must match empty query fast path (bookmarks only).
+            let empty_res = storage.search_history(String::new()).recv().unwrap();
+            let space_res = storage.search_history("   \t ".into()).recv().unwrap();
+            assert_eq!(empty_res.len(), space_res.len());
+            assert!(space_res.iter().all(|entry| entry.bookmarked));
+        }
+
+        // Future timestamps (including exactly +1 day where unixepoch()-last_visited == -86400)
+        // must not divide by zero or produce NULL/negative scores.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        {
+            let db = Connection::open(&database).unwrap();
+            db.execute(
+                "INSERT INTO history (url, title, visit_count, last_visited)
+                 VALUES ('https://future-exact.test/', 'FutureToken exact', 10, ?1),
+                        ('https://future-far.test/', 'FutureToken far', 20, ?2),
+                        ('https://past.test/', 'FutureToken past', 5, ?3)",
+                params![now + 86_400, now + 864_000, now - 86_400],
+            )
+            .unwrap();
+            // Also seed a newline-only history_entries row in session_tabs.
+            db.execute_batch(
+                "INSERT INTO workspaces (id, name, badge) VALUES (0, 'Main', '1');
+                 INSERT INTO session_tabs (id, workspace_id, position, url, title, pinned, js_enabled, zoom_percent, scroll_y, history_entries, history_index)
+                 VALUES (1, 0, 0, 'https://fallback.test/', 'Fallback', 0, 1, 100, 0, '\n\r\n', 5);
+                 INSERT INTO session_state (id, active_workspace, primary_tab, split_tab) VALUES (1, 0, 1, NULL);",
+            )
+            .unwrap();
+        }
+
+        let (storage, profile) = Storage::open(&database).unwrap();
+        let tab = &profile.session.unwrap().tabs[0];
+        assert_eq!(tab.history, vec!["https://fallback.test/"]);
+        assert_eq!(tab.history_index, 0);
+
+        let ranked = storage.search_history("FutureToken".into()).recv().unwrap();
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].url, "https://future-far.test/");
+        assert_eq!(ranked[1].url, "https://future-exact.test/");
+        assert_eq!(ranked[2].url, "https://past.test/");
+    }
+
+    #[test]
+    fn session_debounce_caps_starvation_at_max_debounce() {
+        let start = Instant::now();
+        assert_eq!(next_session_deadline(start, start), start + SESSION_DEBOUNCE);
+        let late = start + MAX_SESSION_DEBOUNCE - Duration::from_millis(100);
+        assert_eq!(next_session_deadline(late, start), start + MAX_SESSION_DEBOUNCE);
+        let overdue = start + MAX_SESSION_DEBOUNCE + Duration::from_secs(1);
+        assert_eq!(next_session_deadline(overdue, start), start + MAX_SESSION_DEBOUNCE);
     }
 }
