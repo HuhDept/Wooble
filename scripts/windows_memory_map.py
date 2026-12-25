@@ -11,11 +11,21 @@ import sys
 k = c.WinDLL('kernel32', use_last_error=True)
 p = c.WinDLL('psapi', use_last_error=True)
 
+IS_64BIT = c.sizeof(c.c_void_p) == 8
+ERROR_INVALID_PARAMETER = 87
+
 class MBI(c.Structure):
-    _fields_ = [('base', c.c_void_p), ('allocation_base', c.c_void_p),
-                ('allocation_protect', w.DWORD), ('partition', w.WORD),
-                ('region_size', c.c_size_t), ('state', w.DWORD),
-                ('protect', w.DWORD), ('kind', w.DWORD)]
+    _fields_ = (
+        [('base', c.c_void_p), ('allocation_base', c.c_void_p),
+         ('allocation_protect', w.DWORD), ('partition', w.WORD),
+         ('region_size', c.c_size_t), ('state', w.DWORD),
+         ('protect', w.DWORD), ('kind', w.DWORD)]
+        if IS_64BIT else
+        [('base', c.c_void_p), ('allocation_base', c.c_void_p),
+         ('allocation_protect', w.DWORD),
+         ('region_size', c.c_size_t), ('state', w.DWORD),
+         ('protect', w.DWORD), ('kind', w.DWORD)]
+    )
 
 class WSE(c.Structure):
     _fields_ = [('address', c.c_void_p), ('attributes', c.c_size_t)]
@@ -40,6 +50,9 @@ try:
     while True:
         mbi = MBI()
         if not k.VirtualQueryEx(handle, address, c.byref(mbi), c.sizeof(mbi)):
+            err = c.get_last_error()
+            if err != ERROR_INVALID_PARAMETER:
+                raise c.WinError(err)
             break
         base = mbi.base or 0
         end = base + mbi.region_size

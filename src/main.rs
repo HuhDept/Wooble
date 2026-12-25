@@ -22,13 +22,46 @@ mod youtube_diagnostic;
 #[cfg(all(windows, feature = "servo-backend"))]
 surfman::declare_surfman!();
 
-/// `wooble.wbl` can run scripts on every site, so the working folder does not count: opening a page
-/// from Downloads would load a config that some site has put there. It only counts when Wooble itself
-/// lies inside that folder, as `target/debug` does in the repository.
+/// Normalize a directory path for equality checks (case-insensitive on Windows).
+fn normalized_path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if cfg!(windows) {
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    } else {
+        stripped.trim_end_matches('/').to_string()
+    }
+}
+
+fn is_dev_checkout(exe: &Path, cwd: &Path) -> bool {
+    let Some(exe_dir) = exe.parent() else {
+        return false;
+    };
+    if !cwd.join("Cargo.toml").is_file() {
+        return false;
+    }
+    let exe_key = normalized_path_key(exe_dir);
+    let target = cwd.join("target");
+    exe_key == normalized_path_key(&target.join("debug"))
+        || exe_key == normalized_path_key(&target.join("release"))
+}
+
+/// `wooble.wbl` can run scripts on every site, so arbitrary working folders (including ancestor
+/// folders like `%USERPROFILE%`, `%LOCALAPPDATA%`, or `Downloads`) do not count. Only a Wooble
+/// dev checkout where `exe` lives directly under `cwd/target/{debug,release}` and `cwd/Cargo.toml`
+/// exists may supply `cwd/wooble.wbl`.
 fn config_path(exe: &Path, cwd: &Path) -> PathBuf {
     let beside_exe = exe.with_file_name("wooble.wbl");
     let in_cwd = cwd.join("wooble.wbl");
-    if !beside_exe.exists() && exe.starts_with(cwd) && in_cwd.exists() { in_cwd } else { beside_exe }
+    if !beside_exe.exists() && is_dev_checkout(exe, cwd) && in_cwd.is_file() {
+        in_cwd
+    } else {
+        beside_exe
+    }
 }
 
 fn resolve_config_path() -> std::io::Result<PathBuf> {
@@ -38,8 +71,15 @@ fn resolve_config_path() -> std::io::Result<PathBuf> {
 fn load_runtime(config_path: &std::path::Path) -> WoobleRuntime {
     let source = match std::fs::read_to_string(config_path) {
         Ok(text) => text,
-        Err(_) => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let _ = std::fs::write(config_path, DEFAULT_SCRIPT);
+            DEFAULT_SCRIPT.to_string()
+        }
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to read {} ({err}); falling back to built-in default script without overwriting the file.",
+                config_path.display()
+            );
             DEFAULT_SCRIPT.to_string()
         }
     };
@@ -55,6 +95,94 @@ fn load_runtime(config_path: &std::path::Path) -> WoobleRuntime {
             WoobleRuntime::compile_at(DEFAULT_SCRIPT, config_path)
                 .expect("built-in default Wooble script must compile")
         }
+    }
+}
+
+struct CliArgs {
+    #[cfg(windows)]
+    needs_console: bool,
+    register_default_browser: bool,
+    #[cfg(feature = "servo-backend")]
+    verify_youtube: bool,
+    #[cfg(feature = "servo-backend")]
+    verify_youtube_search: bool,
+    #[cfg(feature = "servo-backend")]
+    private_engine: bool,
+    #[cfg(feature = "servo-backend")]
+    benchmark_fixture: Option<String>,
+    #[cfg(feature = "servo-backend")]
+    benchmark_heavy: Option<String>,
+    benchmark_window: bool,
+    private: bool,
+    portable: bool,
+    urls: Vec<String>,
+}
+
+impl CliArgs {
+    fn from_os_args<I>(args: I) -> Self
+    where
+        I: IntoIterator<Item = std::ffi::OsString>,
+    {
+        let lossy: Vec<String> = args
+            .into_iter()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        Self::parse(&lossy)
+    }
+
+    fn parse<S: AsRef<str>>(args: &[S]) -> Self {
+        let mut parsed = Self {
+            #[cfg(windows)]
+            needs_console: false,
+            register_default_browser: false,
+            #[cfg(feature = "servo-backend")]
+            verify_youtube: false,
+            #[cfg(feature = "servo-backend")]
+            verify_youtube_search: false,
+            #[cfg(feature = "servo-backend")]
+            private_engine: false,
+            #[cfg(feature = "servo-backend")]
+            benchmark_fixture: None,
+            #[cfg(feature = "servo-backend")]
+            benchmark_heavy: None,
+            benchmark_window: false,
+            private: false,
+            portable: false,
+            urls: single_instance::parse_cli_urls(args.iter().map(AsRef::as_ref)),
+        };
+
+        for raw in args {
+            let arg = raw.as_ref();
+            if arg == "--" {
+                break;
+            }
+            #[cfg(windows)]
+            if arg == "--register-default-browser" || arg.starts_with("--verify-") {
+                parsed.needs_console = true;
+            }
+            match arg {
+                "--register-default-browser" => parsed.register_default_browser = true,
+                #[cfg(feature = "servo-backend")]
+                "--verify-youtube" => parsed.verify_youtube = true,
+                #[cfg(feature = "servo-backend")]
+                "--verify-youtube-search" => parsed.verify_youtube_search = true,
+                #[cfg(feature = "servo-backend")]
+                "--private-engine" => parsed.private_engine = true,
+                "--benchmark-window" => parsed.benchmark_window = true,
+                "--private" => parsed.private = true,
+                "--portable" => parsed.portable = true,
+                _ => {
+                    #[cfg(feature = "servo-backend")]
+                    if let Some(value) = arg.strip_prefix("--benchmark-fixture=") {
+                        parsed.benchmark_fixture = Some(value.to_string());
+                    } else if let Some(value) = arg.strip_prefix("--benchmark-heavy=") {
+                        parsed.benchmark_heavy = Some(value.to_string());
+                    }
+                }
+            }
+        }
+        parsed
     }
 }
 
@@ -75,6 +203,9 @@ fn log_panics(path: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         let version = env!("CARGO_PKG_VERSION");
         let trace = std::backtrace::Backtrace::force_capture();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let _ = std::fs::write(&path, format!("Wooble {version}\n{info}\n{trace}\n"));
         print(info);
     }));
@@ -90,14 +221,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // never applied at the start: that would kill a Wooble that is already open.
     velopack::VelopackApp::build().set_auto_apply_on_startup(false).run();
 
+    let cli = CliArgs::from_os_args(std::env::args_os());
+
     #[cfg(windows)]
-    if std::env::args_os().any(|argument| {
-        argument == "--register-default-browser" || argument.to_string_lossy().starts_with("--verify-")
-    }) {
+    if cli.needs_console {
         attach_parent_console();
     }
 
-    if std::env::args_os().any(|argument| argument == "--register-default-browser") {
+    if cli.register_default_browser {
         wooble_core::default_browser::register_current_exe()
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
         println!("Registered Wooble Browser in Windows HKCU default browser handlers.");
@@ -105,37 +236,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(feature = "servo-backend")]
-    if std::env::args_os().any(|argument| argument == "--verify-youtube") {
+    if cli.verify_youtube {
         youtube_diagnostic::run(youtube_diagnostic::Mode::Playback);
         return Ok(());
     }
     #[cfg(feature = "servo-backend")]
-    if std::env::args_os().any(|argument| argument == "--verify-youtube-search") {
+    if cli.verify_youtube_search {
         youtube_diagnostic::run(youtube_diagnostic::Mode::Search);
         return Ok(());
     }
 
     #[cfg(feature = "servo-backend")]
-    if std::env::args_os().any(|argument| argument == "--private-engine") {
+    if cli.private_engine {
         let mut engine = create_backend(true);
         let apply_filters = |rt: &mut WoobleRuntime,
                              config_path: Option<&std::path::Path>,
                              backend: &mut dyn wooble_engine::WebEngineBackend| {
-            let filters_dir = config_path
+            let portable_profile = config_path
                 .and_then(|p| p.parent())
-                .map(|dir| dir.join("WoobleProfile").join("filters"))
-                .filter(|dir| dir.is_dir())
-                .unwrap_or_else(wooble_core::filters::default_filters_dir);
+                .map(|dir| dir.join("WoobleProfile"));
+            let filters_dir = match portable_profile {
+                Some(profile_root) if profile_root.is_dir() => profile_root.join("filters"),
+                _ => wooble_core::filters::default_filters_dir(),
+            };
             let managed = wooble_core::filters::installed_filter_files(&filters_dir);
             if !managed.is_empty() {
                 rt.load_managed_blocklists(&managed);
             }
+            backend.set_ram_budget_mib(rt.memory_policy().ram_budget_mib);
             backend.set_request_filter(rt.snapshot_request_filter());
             backend.set_tab_open_filter(rt.snapshot_tab_open_filter());
             backend.set_cosmetic_filter(rt.snapshot_cosmetic_filter());
         };
-        let mut default_rt = WoobleRuntime::default_runtime();
-        apply_filters(&mut default_rt, None, engine.as_mut());
+        // Avoid reading blocklists from disk before `WorkerMessage::Ready` so the worker meets
+        // the parent's startup handshake deadline; `SetScriptContext` applies full filters next.
+        let default_rt = WoobleRuntime::default_runtime();
+        engine.set_ram_budget_mib(default_rt.memory_policy().ram_budget_mib);
+        engine.set_request_filter(default_rt.snapshot_request_filter());
+        engine.set_tab_open_filter(default_rt.snapshot_tab_open_filter());
+        engine.set_cosmetic_filter(default_rt.snapshot_cosmetic_filter());
         wooble_engine::private_ipc::run_private_worker_loop(
             engine.as_mut(),
             |source, config_path, backend| {
@@ -152,22 +291,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(feature = "servo-backend")]
-    if let Some(count) = std::env::args()
-        .find_map(|argument| argument.strip_prefix("--benchmark-fixture=").map(str::parse))
-    {
-        return benchmark::run(count?);
+    if let Some(raw_count) = cli.benchmark_fixture {
+        return benchmark::run(raw_count.parse()?);
     }
 
     #[cfg(feature = "servo-backend")]
-    if let Some(count) = std::env::args()
-        .find_map(|argument| argument.strip_prefix("--benchmark-heavy=").map(str::parse))
-    {
-        return benchmark::run_heavy(count?);
+    if let Some(raw_count) = cli.benchmark_heavy {
+        return benchmark::run_heavy(raw_count.parse()?);
     }
 
-    let benchmark_window = std::env::args_os().any(|argument| argument == "--benchmark-window");
-    let private = benchmark_window || std::env::args_os().any(|argument| argument == "--private");
-    let portable = !benchmark_window && std::env::args_os().any(|argument| argument == "--portable");
+    let benchmark_window = cli.benchmark_window;
+    let private = benchmark_window || cli.private;
+    let portable = !benchmark_window && cli.portable;
     if !private {
         let log = if portable {
             update::home_exe(&std::env::current_exe()?).with_file_name("WoobleProfile").join("crash.log")
@@ -176,7 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         log_panics(log);
     }
-    let cli_urls = single_instance::parse_cli_urls(std::env::args().skip(1));
+    let cli_urls = cli.urls;
     let (config_path, profile, servo_profile_dir, single_instance_key) = if private {
         (resolve_config_path()?, BrowserProfile::Private, None, None)
     } else if portable {
@@ -204,7 +339,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Single-instance handoff: forward CLI URLs (or focus signal) to an existing Wooble process
     // sharing this profile and exit immediately instead of spawning a duplicate engine.
-    let (_single_instance_guard, launch_ipc) = if let Some(ref key) = single_instance_key {
+    let (single_instance_guard, launch_ipc) = if let Some(ref key) = single_instance_key {
         let Some((guard, rx, wake_slot)) = single_instance::start_or_forward(key, &cli_urls) else {
             return Ok(());
         };
@@ -229,7 +364,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let runtime = if private {
         let source = std::fs::read_to_string(&config_path).unwrap_or_else(|_| DEFAULT_SCRIPT.into());
-        WoobleRuntime::compile_at(&source, &config_path).unwrap_or_default()
+        WoobleRuntime::compile_at(&source, &config_path).unwrap_or_else(|_| {
+            WoobleRuntime::compile_at(DEFAULT_SCRIPT, &config_path)
+                .expect("built-in default Wooble script must compile")
+        })
     } else {
         load_runtime(&config_path)
     };
@@ -247,6 +385,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         benchmark_window.then_some(process_start),
         launch_ipc,
     )?;
+    // Release the single-instance pipe before running the updater so URLs launched while shutting
+    // down start a fresh instance instead of being queued into a dying process.
+    drop(single_instance_guard);
     if !private {
         update::apply_on_exit();
     }
@@ -258,7 +399,9 @@ mod tests {
     use wooble_core::{BrowserCore, TabState};
     use wooble_engine::StubEngine;
     use wooble_lang::WoobleRuntime;
-    use wooble_types::{ScriptEngine, tr};
+    use wooble_types::ScriptEngine;
+    #[cfg(all(windows, feature = "servo-backend"))]
+    use wooble_types::tr;
     use wooble_ui::presets::PRESETS;
 
     // Servo initializes global options once per process.
@@ -2224,17 +2367,85 @@ mod tests {
     #[test]
     fn a_config_from_an_unrelated_working_folder_is_ignored() {
         let root = std::env::temp_dir().join(format!("wooble-config-{}", std::process::id()));
-        let (program, downloads) = (root.join("repo/target"), root.join("downloads"));
-        for dir in [&program, &downloads] {
+        let _ = std::fs::remove_dir_all(&root);
+        let debug_dir = root.join("repo/target/debug");
+        let release_dir = root.join("repo/target/release");
+        let installed_dir = root.join("users/alice/AppData/Local/WoobleApp");
+        let downloads = root.join("users/alice/Downloads");
+        for dir in [&debug_dir, &release_dir, &installed_dir, &downloads] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let exe = program.join("wooble.exe");
-        for dir in [&root.join("repo"), &downloads] {
+        let debug_exe = debug_dir.join("wooble.exe");
+        let release_exe = release_dir.join("wooble.exe");
+        let installed_exe = installed_dir.join("wooble.exe");
+
+        // Place untrusted wooble.wbl in Downloads, ancestor user folder, and repo without Cargo.toml.
+        for dir in [&root.join("repo"), &root.join("users/alice"), &downloads] {
             std::fs::write(dir.join("wooble.wbl"), "").unwrap();
         }
-        assert_eq!(super::config_path(&exe, &downloads), program.join("wooble.wbl"));
-        assert_eq!(super::config_path(&exe, &root.join("repo")), root.join("repo/wooble.wbl"));
-        std::fs::remove_dir_all(root).unwrap();
+
+        // Unrelated folder and ancestor directories must never supply wooble.wbl.
+        assert_eq!(super::config_path(&debug_exe, &downloads), debug_dir.join("wooble.wbl"));
+        assert_eq!(
+            super::config_path(&installed_exe, &root.join("users/alice")),
+            installed_dir.join("wooble.wbl")
+        );
+        // Even repo/target/debug must not use cwd/wooble.wbl without Cargo.toml.
+        assert_eq!(super::config_path(&debug_exe, &root.join("repo")), debug_dir.join("wooble.wbl"));
+
+        // With Cargo.toml present, dev checkout target/{debug,release} loads repo/wooble.wbl.
+        std::fs::write(root.join("repo/Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(super::config_path(&debug_exe, &root.join("repo")), root.join("repo/wooble.wbl"));
+        assert_eq!(super::config_path(&release_exe, &root.join("repo")), root.join("repo/wooble.wbl"));
+
+        #[cfg(windows)]
+        {
+            let upper_repo = std::path::PathBuf::from(
+                root.join("REPO").to_string_lossy().into_owned(),
+            );
+            assert_eq!(super::config_path(&debug_exe, &upper_repo), upper_repo.join("wooble.wbl"));
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_runtime_preserves_existing_non_utf8_config_and_writes_missing_config() {
+        let root = std::env::temp_dir().join(format!("wooble-runtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("missing.wbl");
+        let _ = super::load_runtime(&missing);
+        assert!(missing.is_file(), "missing config should be created with defaults");
+
+        let non_utf8 = root.join("cp1251.wbl");
+        let raw_bytes = vec![0xFF, 0xFE, 0xC0, 0xC1, b'\n'];
+        std::fs::write(&non_utf8, &raw_bytes).unwrap();
+        let _ = super::load_runtime(&non_utf8);
+        assert_eq!(
+            std::fs::read(&non_utf8).unwrap(),
+            raw_bytes,
+            "load_runtime must never overwrite an existing unreadable/non-UTF-8 config"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cli_args_honors_double_dash_and_skips_argv0() {
+        let parsed = super::CliArgs::from_os_args([
+            std::ffi::OsString::from("--private"), // argv[0] must be ignored
+            std::ffi::OsString::from("--portable"),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from("--private"),
+            std::ffi::OsString::from("--register-default-browser"),
+            std::ffi::OsString::from("https://example.com/"),
+        ]);
+        assert!(parsed.portable);
+        assert!(!parsed.private);
+        assert!(!parsed.register_default_browser);
+        assert_eq!(parsed.urls, vec!["https://example.com/"]);
     }
 
     #[test]

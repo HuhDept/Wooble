@@ -15,4 +15,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --lib -p wooble-types -p wooble-lang -p wooble-storage -p wooble-core -p wooble-ui
+      - name: Test library crates (en)
+        env:
+          WOOBLE_LANG: en
+        run: cargo test --locked --lib -p wooble-types -p wooble-lang -p wooble-storage -p wooble-core -p wooble-engine -p wooble-ui
+      - name: Test binary without Servo (en)
+        env:
+          WOOBLE_LANG: en
+        run: cargo test --locked -p wooble --bins --no-default-features
+      - name: Test library crates (ru)
+        env:
+          WOOBLE_LANG: ru
+        run: cargo test --locked --lib -p wooble-types -p wooble-lang -p wooble-storage -p wooble-core -p wooble-engine -p wooble-ui
+      - name: Test binary without Servo (ru)
+        env:
+          WOOBLE_LANG: ru
+        run: cargo test --locked -p wooble --bins --no-default-features

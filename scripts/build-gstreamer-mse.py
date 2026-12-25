@@ -1,18 +1,23 @@
+import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
-import os
 
-target = Path("target").resolve()
+ROOT = Path(__file__).resolve().parents[1]
+target = ROOT / "target"
 sdk = Path(sys.argv[1]).resolve(strict=True)
 libs = target / "gst-plugins-bad-1.28.10" / "gst-libs"
 source = libs / "gst" / "mse"
 build = target / "mse-native"
-build.mkdir(exist_ok=True)
+build.mkdir(parents=True, exist_ok=True)
 generator = sdk / "bin" / "glib-mkenums"
 for private in (False, True):
     stem = "mse-enumtypes-private" if private else "mse-enumtypes"
-    headers = sorted(h.name for h in source.glob("*.h") if ("-private" in h.stem) == private and not h.name.startswith("mse"))
+    headers = sorted(
+        h.name for h in source.glob("*.h") if ("-private" in h.stem) == private and not h.name.startswith("mse")
+    )
     for extension, template in {
         "h": """/*** BEGIN file-header ***/
 #pragma once
@@ -50,26 +55,75 @@ GType @enum_name@_get_type (void) {
 """,
     }.items():
         template_file = build / f"{stem}.{extension}.template"
-        template_file.write_text(template.replace("STEM", stem).replace("DECORATOR", "GST_MSE_PRIVATE" if private else "GST_MSE_API"))
-        (source / f"{stem}.{extension}").write_bytes(subprocess.check_output(
-            [sys.executable, str(generator), "--template", str(template_file), *headers], cwd=source
-        ))
+        template_file.write_text(
+            template.replace("STEM", stem).replace("DECORATOR", "GST_MSE_PRIVATE" if private else "GST_MSE_API"),
+            encoding="utf-8",
+        )
+        (source / f"{stem}.{extension}").write_bytes(
+            subprocess.check_output(
+                [sys.executable, str(generator), "--template", str(template_file), *headers],
+                cwd=source,
+            )
+        )
+
+
+def msvc_environment(vcvars: Path) -> dict[str, str]:
+    """Capture vcvars64.bat environment once under UTF-8 so compiler invocations need no shell."""
+    if not vcvars.is_file():
+        raise SystemExit(f"vcvars64.bat not found at {vcvars}")
+    dump = (
+        f'chcp 65001 >nul && call "{vcvars}" >nul && '
+        f'"{sys.executable}" -c "import json, os; print(json.dumps(dict(os.environ)))"'
+    )
+    output = subprocess.check_output(["cmd.exe", "/d", "/s", "/c", dump], encoding="utf-8")
+    for line in reversed(output.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{"):
+            return json.loads(stripped)
+    raise SystemExit("Failed to capture Visual Studio x64 build environment")
+
 
 vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
 installation = subprocess.check_output(
-    [str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-     "-property", "installationPath"],
+    [
+        str(vswhere),
+        "-latest",
+        "-products",
+        "*",
+        "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-property",
+        "installationPath",
+    ],
     text=True,
 ).strip()
 if not installation:
     raise SystemExit("Visual Studio C++ x64 Build Tools are required")
+
 vs = Path(installation) / "VC/Auxiliary/Build/vcvars64.bat"
-includes = [libs, sdk / "include" / "gstreamer-1.0", sdk / "include" / "glib-2.0", sdk / "lib" / "glib-2.0" / "include", sdk / "include"]
-args = ["cl", "/nologo", "/LD", "/MD", "/O2", "/std:c11", "/DBUILDING_GST_MSE", "/DGST_USE_UNSTABLE_API"]
-args += [f'/I"{p}"' for p in includes]
-args += [f'"{p}"' for p in sorted(source.glob("*.c"))]
-args += ["/link", f'/LIBPATH:"{sdk / "lib"}"', f'/OUT:"{target / "gstmse-1.0-0.dll"}"']
-args += [f"{lib}.lib" for lib in ("gstreamer-1.0", "gstbase-1.0", "gstapp-1.0", "gobject-2.0", "glib-2.0")]
-cmdfile = build / "build.cmd"
-cmdfile.write_text(f'@call "{vs}"\n@if errorlevel 1 exit /b %errorlevel%\n' + " ".join(args) + "\n")
-subprocess.run(["cmd.exe", "/d", "/c", str(cmdfile)], cwd=build, check=True)
+env = msvc_environment(vs)
+cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path")) or "cl.exe"
+includes = [
+    libs,
+    sdk / "include" / "gstreamer-1.0",
+    sdk / "include" / "glib-2.0",
+    sdk / "lib" / "glib-2.0" / "include",
+    sdk / "include",
+]
+args = [
+    cl_exe,
+    "/nologo",
+    "/LD",
+    "/MD",
+    "/O2",
+    "/std:c11",
+    "/DBUILDING_GST_MSE",
+    "/DGST_USE_UNSTABLE_API",
+    *(f"/I{p}" for p in includes),
+    *(str(p) for p in sorted(source.glob("*.c"))),
+    "/link",
+    f"/LIBPATH:{sdk / 'lib'}",
+    f"/OUT:{target / 'gstmse-1.0-0.dll'}",
+    *(f"{lib}.lib" for lib in ("gstreamer-1.0", "gstbase-1.0", "gstapp-1.0", "gobject-2.0", "glib-2.0")),
+]
+subprocess.run(args, cwd=build, env=env, check=True)
