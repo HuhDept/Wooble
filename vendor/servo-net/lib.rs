@@ -48,7 +48,10 @@ static BROKEN_DOCUMENTS: std::sync::Mutex<Vec<servo_base::id::WebViewId>> =
     std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn document_broke_off(webview_id: servo_base::id::WebViewId) {
-    BROKEN_DOCUMENTS.lock().unwrap().push(webview_id);
+    let mut broken = BROKEN_DOCUMENTS.lock().unwrap();
+    if !broken.contains(&webview_id) {
+        broken.push(webview_id);
+    }
 }
 
 /// Whether the connection died in the middle of the page this WebView was loading.
@@ -93,4 +96,29 @@ pub mod test {
     pub use crate::decoder::{BodyStreamError, DECODER_BUFFER_SIZE, map_decode_error};
     pub use crate::hosts::parse_hostsfile;
     pub use crate::http_loader::HttpState;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_documents_deduplicates_webview_ids() {
+        let id = servo_base::id::TEST_WEBVIEW_ID;
+        let _ = take_broken_document(id);
+
+        document_broke_off(id);
+        document_broke_off(id);
+        document_broke_off(id);
+
+        let occurrences = BROKEN_DOCUMENTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&stored| stored == id)
+            .count();
+        assert_eq!(occurrences, 1);
+        assert!(take_broken_document(id));
+        assert!(!take_broken_document(id));
+    }
 }

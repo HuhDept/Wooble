@@ -9,7 +9,7 @@
 
 use std::ops::Bound;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use headers::{
@@ -156,6 +156,13 @@ pub struct CachedResource {
 impl CachedResource {
     pub(crate) fn is_done(&self) -> bool {
         self.body.lock().is_done()
+    }
+
+    pub(crate) fn body_len(&self) -> usize {
+        match &*self.body.lock() {
+            ResponseBody::Done(body) | ResponseBody::Receiving(body) => body.len(),
+            ResponseBody::Empty => 0,
+        }
     }
 
     /// Whether this [`CachedResource`] can be used to answer the given `Request`. This
@@ -312,6 +319,7 @@ pub struct HttpCache {
     /// cached responses.
     entries: QuickCache,
     disk_cache: Option<std::sync::Arc<DiskCache>>,
+    clear_epoch: StdArc<AtomicU64>,
 }
 
 impl std::fmt::Debug for HttpCache {
@@ -339,7 +347,8 @@ impl HttpCache {
         let size = pref!(network_http_cache_size)
             .try_into()
             .expect("http_cache_size needs to fit into u64");
-        let (disk_cache, lifecycle) = DiskCache::new(assignment);
+        let clear_epoch = StdArc::new(AtomicU64::new(0));
+        let (disk_cache, lifecycle) = DiskCache::new(assignment, clear_epoch.clone());
         let memory_cache = Cache::with(
             size,
             size as u64,
@@ -351,6 +360,7 @@ impl HttpCache {
         Self {
             entries: memory_cache,
             disk_cache,
+            clear_epoch,
         }
     }
 
@@ -362,7 +372,14 @@ impl HttpCache {
 
     /// Removes finished elements from the memory cache and stores them in the disk cache, if any.
     pub async fn drain_to_disk(&self) {
-        Self::store_all(self.disk_cache.clone(), self.take_idle_until(0)).await;
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        Self::store_all(
+            self.disk_cache.clone(),
+            self.clear_epoch.clone(),
+            epoch,
+            self.take_idle_until(0),
+        )
+        .await;
     }
 
     /// Removes entries that no fetch is using until at most `target` bytes of them are left.
@@ -391,11 +408,16 @@ impl HttpCache {
 
     async fn store_all(
         disk_cache: Option<StdArc<DiskCache>>,
+        clear_epoch: StdArc<AtomicU64>,
+        epoch: u64,
         entries: Vec<(CacheKey, CacheEntry)>,
     ) {
         if let Some(disk_cache) = disk_cache {
             for (key, entry) in entries {
-                disk_cache.store(key, entry).await;
+                if clear_epoch.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                disk_cache.store(key, entry, Some(epoch)).await;
             }
         }
     }
@@ -408,8 +430,14 @@ impl HttpCache {
             .filter_map(|(_, entry)| idle_entry_bytes(&entry))
             .sum();
         if total > MAX_MEMORY_BYTES {
+            let epoch = self.clear_epoch.load(Ordering::Acquire);
             let entries = self.take_idle_until(MAX_MEMORY_BYTES / 2);
-            tokio::spawn(Self::store_all(self.disk_cache.clone(), entries));
+            tokio::spawn(Self::store_all(
+                self.disk_cache.clone(),
+                self.clear_epoch.clone(),
+                epoch,
+                entries,
+            ));
         }
     }
 }
@@ -419,11 +447,15 @@ impl HttpCache {
 /// Responsible for moving data to the disk.
 pub struct MemoryCacheLifecycle {
     pub(crate) disk_cache: Option<StdArc<DiskCache>>,
+    pub(crate) clear_epoch: StdArc<AtomicU64>,
 }
 
 impl MemoryCacheLifecycle {
-    pub(crate) fn empty() -> MemoryCacheLifecycle {
-        MemoryCacheLifecycle { disk_cache: None }
+    pub(crate) fn empty(clear_epoch: StdArc<AtomicU64>) -> MemoryCacheLifecycle {
+        MemoryCacheLifecycle {
+            disk_cache: None,
+            clear_epoch,
+        }
     }
 }
 
@@ -445,7 +477,8 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
         info!("Evicting {key:?} from memory cache");
         if let Some(disk_cache_data) = &self.disk_cache {
             let disk_cache_data = disk_cache_data.clone();
-            tokio::spawn(async move { disk_cache_data.store(key, value).await });
+            let epoch = self.clear_epoch.load(Ordering::Acquire);
+            tokio::spawn(async move { disk_cache_data.store(key, value, Some(epoch)).await });
         }
     }
 }
@@ -1149,6 +1182,7 @@ impl HttpCache {
 
     /// Clear the contents of this cache.
     pub(crate) fn clear(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.entries.clear();
         if let Some(disk_cache) = &self.disk_cache {
             disk_cache.clear();
@@ -1334,4 +1368,30 @@ impl<'a> CachedResourcesOrGuard<'a> {
             CachedResourcesOrGuard::Guard(_) => None,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_cache_entry(url: &str, body: Vec<u8>) -> CacheEntry {
+    let url = ServoUrl::parse(url).unwrap();
+    let resource = CachedResource {
+        request_headers: Serde(HeaderMap::new()),
+        body: Arc::new(ParkingLotMutex::new(ResponseBody::Done(body))),
+        aborted: Arc::new(AtomicBool::new(false)),
+        awaiting_body: Arc::new(ParkingLotMutex::new(vec![])),
+        metadata: CachedMetadata {
+            headers: Arc::new(ParkingLotRwLock::new(Serde(HeaderMap::new()))),
+            final_url: url.clone(),
+            content_type: None,
+            charset: None,
+            status: HttpStatus::default(),
+        },
+        location_url: None,
+        status: HttpStatus::default(),
+        url_list: vec![url],
+        expires: ApproxDuration::from_secs(60),
+        stale_while_revalidate: ApproxDuration::zero(),
+        revalidating: StdArc::new(AtomicBool::new(false)),
+        last_validated: SystemTime::now(),
+    };
+    std::sync::Arc::new(TokioRwLock::new(vec![resource]))
 }
