@@ -25,19 +25,50 @@ pub fn parse_tokens(tokens: Vec<Token>) -> Result<Program, Vec<LangDiagnostic>> 
     }
 }
 
+/// Maximum nesting depth for expressions, groups, lists, and blocks so malicious input
+/// cannot overflow the native call stack.
+const MAX_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
     errors: Vec<LangDiagnostic>,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
+    fn new(mut tokens: Vec<Token>) -> Self {
+        if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
+            let (span, end) = tokens
+                .last()
+                .map_or((Span::new(1, 1), 0), |t| (t.span, t.range.end));
+            tokens.push(Token {
+                kind: TokenKind::Eof,
+                span,
+                range: end..end,
+            });
+        }
         Self {
             tokens,
             pos: 0,
+            depth: 0,
             errors: Vec::new(),
         }
+    }
+
+    fn with_depth<T>(
+        &mut self,
+        span: Span,
+        f: impl FnOnce(&mut Self) -> Result<T, ()>,
+    ) -> Result<T, ()> {
+        if self.depth >= MAX_DEPTH {
+            self.error(span, "nesting depth limit exceeded");
+            return Err(());
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
     }
 
     fn current(&self) -> &Token {
@@ -512,49 +543,55 @@ impl Parser {
 
     /// `{ <statements> }`
     fn parse_body(&mut self) -> Result<Vec<Stmt>, ()> {
-        self.expect(&TokenKind::LBrace)?;
-        let mut body = Vec::new();
-        while !self.at_eof() && !matches!(self.current().kind, TokenKind::RBrace) {
-            if self.is_top_level_start() {
-                break;
-            }
-            let start_pos = self.pos;
-            match self.parse_stmt() {
-                Ok(stmt) => {
-                    body.push(stmt);
-                    if matches!(self.current().kind, TokenKind::Comma) {
-                        self.bump();
+        let span = self.span();
+        self.with_depth(span, |this| {
+            this.expect(&TokenKind::LBrace)?;
+            let mut body = Vec::new();
+            while !this.at_eof() && !matches!(this.current().kind, TokenKind::RBrace) {
+                if this.is_top_level_start() {
+                    break;
+                }
+                let start_pos = this.pos;
+                match this.parse_stmt() {
+                    Ok(stmt) => {
+                        body.push(stmt);
+                        if matches!(this.current().kind, TokenKind::Comma) {
+                            this.bump();
+                        }
+                    }
+                    Err(()) => {
+                        if this.pos == start_pos && !this.at_eof() {
+                            this.bump();
+                        }
+                        this.sync_hook_stmt();
                     }
                 }
-                Err(()) => {
-                    if self.pos == start_pos && !self.at_eof() {
-                        self.bump();
-                    }
-                    self.sync_hook_stmt();
-                }
             }
-        }
-        self.expect(&TokenKind::RBrace)?;
-        Ok(body)
+            this.expect(&TokenKind::RBrace)?;
+            Ok(body)
+        })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ()> {
         if !self.at_word("if") {
             return self.parse_action_call().map(Stmt::Call);
         }
-        self.bump();
-        let condition = self.parse_expr()?;
-        let then = self.parse_body()?;
-        let mut otherwise = Vec::new();
-        if self.at_word("else") {
-            self.bump();
-            if self.at_word("if") {
-                otherwise.push(self.parse_stmt()?);
-            } else {
-                otherwise = self.parse_body()?;
+        let span = self.span();
+        self.with_depth(span, |this| {
+            this.bump();
+            let condition = this.parse_expr()?;
+            let then = this.parse_body()?;
+            let mut otherwise = Vec::new();
+            if this.at_word("else") {
+                this.bump();
+                if this.at_word("if") {
+                    otherwise.push(this.parse_stmt()?);
+                } else {
+                    otherwise = this.parse_body()?;
+                }
             }
-        }
-        Ok(Stmt::If { condition, then, otherwise })
+            Ok(Stmt::If { condition, then, otherwise })
+        })
     }
 
     fn parse_action_call(&mut self) -> Result<ActionCall, ()> {
@@ -580,16 +617,19 @@ impl Parser {
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<Expr>, ()> {
-        let mut args = Vec::new();
-        while !self.at_eof() && !matches!(self.current().kind, TokenKind::RParen) {
-            args.push(self.parse_expr()?);
-            if matches!(self.current().kind, TokenKind::Comma) {
-                self.bump();
-            } else {
-                break;
+        let span = self.span();
+        self.with_depth(span, |this| {
+            let mut args = Vec::new();
+            while !this.at_eof() && !matches!(this.current().kind, TokenKind::RParen) {
+                args.push(this.parse_expr()?);
+                if matches!(this.current().kind, TokenKind::Comma) {
+                    this.bump();
+                } else {
+                    break;
+                }
             }
-        }
-        Ok(args)
+            Ok(args)
+        })
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ()> {
@@ -633,13 +673,15 @@ impl Parser {
     fn parse_not(&mut self) -> Result<Expr, ()> {
         if matches!(self.current().kind, TokenKind::Not) {
             let span = self.bump().span;
-            let inner = self.parse_not()?;
-            return Ok(Expr {
-                kind: ExprKind::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(inner),
-                },
-                span,
+            return self.with_depth(span, |this| {
+                let inner = this.parse_not()?;
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(inner),
+                    },
+                    span,
+                })
             });
         }
         self.parse_comparison()
@@ -687,13 +729,15 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, ()> {
         if matches!(self.current().kind, TokenKind::Bang) {
             let span = self.bump().span;
-            let inner = self.parse_unary()?;
-            return Ok(Expr {
-                kind: ExprKind::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(inner),
-                },
-                span,
+            return self.with_depth(span, |this| {
+                let inner = this.parse_unary()?;
+                Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(inner),
+                    },
+                    span,
+                })
             });
         }
         self.parse_postfix()
@@ -801,27 +845,31 @@ impl Parser {
                 })
             }
             TokenKind::LBracket => {
-                self.bump();
-                let mut elements = Vec::new();
-                while !self.at_eof() && !matches!(self.current().kind, TokenKind::RBracket) {
-                    elements.push(self.parse_expr()?);
-                    if matches!(self.current().kind, TokenKind::Comma) {
-                        self.bump();
-                    } else {
-                        break;
+                self.with_depth(span, |this| {
+                    this.bump();
+                    let mut elements = Vec::new();
+                    while !this.at_eof() && !matches!(this.current().kind, TokenKind::RBracket) {
+                        elements.push(this.parse_expr()?);
+                        if matches!(this.current().kind, TokenKind::Comma) {
+                            this.bump();
+                        } else {
+                            break;
+                        }
                     }
-                }
-                self.expect(&TokenKind::RBracket)?;
-                Ok(Expr {
-                    kind: ExprKind::List(elements),
-                    span,
+                    this.expect(&TokenKind::RBracket)?;
+                    Ok(Expr {
+                        kind: ExprKind::List(elements),
+                        span,
+                    })
                 })
             }
             TokenKind::LParen => {
-                self.bump();
-                let inner = self.parse_expr()?;
-                self.expect(&TokenKind::RParen)?;
-                Ok(inner)
+                self.with_depth(span, |this| {
+                    this.bump();
+                    let inner = this.parse_expr()?;
+                    this.expect(&TokenKind::RParen)?;
+                    Ok(inner)
+                })
             }
             other => {
                 let desc = other.describe();

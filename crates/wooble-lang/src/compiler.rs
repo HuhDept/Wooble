@@ -13,7 +13,29 @@ use crate::ast::{
     MemoryBlock, Program, SearchDecl, SiteBlock, Stmt, ThemeBlock, UnaryOp, WorkspaceDecl,
 };
 use crate::lexer::Span;
+use crate::parse_redirect_url;
 use crate::vm::{Chunk, Const, MAX_TEXT, OpCode, PropId};
+
+/// Maximum recursion depth for expression and statement compilation.
+const MAX_DEPTH: usize = 64;
+
+/// Maximum elements allowed in a single compile-time list literal.
+const MAX_LIST_LEN: usize = 4096;
+
+/// Maximum nesting depth of compile-time lists.
+const MAX_LIST_DEPTH: usize = 16;
+
+/// Maximum nodes constructed in a single constant evaluation.
+const MAX_CONST_NODES: usize = 16_384;
+
+/// Maximum approximate heap bytes constructed in a single constant evaluation.
+const MAX_CONST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum total constant nodes stored across `let` bindings in a program.
+const MAX_TOTAL_CONST_NODES: usize = 65_536;
+
+/// Maximum total approximate heap bytes stored across `let` bindings in a program.
+const MAX_TOTAL_CONST_BYTES: usize = 8 * 1024 * 1024;
 
 /// A single compiled event hook ready for VM execution.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +117,7 @@ impl ConstVal {
     fn as_text(&self) -> Option<String> {
         match self {
             Self::Str(text) => Some(text.clone()),
+            Self::Int(i) => Some(i.to_string()),
             other => other.as_f64().map(|number| number.to_string()),
         }
     }
@@ -105,6 +128,128 @@ impl ConstVal {
             Self::Float(f) | Self::Duration(f) => Some(*f),
             _ => None,
         }
+    }
+
+    /// Return `(node_count, approx_bytes, list_depth)` for budget accounting.
+    fn metrics(&self) -> (usize, usize, usize) {
+        match self {
+            Self::Str(s) => (1, s.len().saturating_add(24), 0),
+            Self::List(items) => {
+                let mut nodes = 1usize;
+                let mut bytes = 24usize;
+                let mut max_child_depth = 0usize;
+                for item in items {
+                    let (n, b, d) = item.metrics();
+                    nodes = nodes.saturating_add(n);
+                    bytes = bytes.saturating_add(b);
+                    if d > max_child_depth {
+                        max_child_depth = d;
+                    }
+                }
+                (nodes, bytes, max_child_depth + 1)
+            }
+            _ => (1, 16, 0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ConstEntry {
+    val: ConstVal,
+    nodes: usize,
+    bytes: usize,
+    list_depth: usize,
+}
+
+impl ConstEntry {
+    fn from_val(val: ConstVal) -> Self {
+        let (nodes, bytes, list_depth) = val.metrics();
+        Self {
+            val,
+            nodes,
+            bytes,
+            list_depth,
+        }
+    }
+}
+
+/// Hashable key for O(1) constant-pool deduplication per compiled hook chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Str(String),
+    Int(i64),
+    FloatBits(u64),
+    Bool(bool),
+    Color(u8, u8, u8, u8),
+    List(Vec<String>),
+}
+
+impl ConstKey {
+    fn from_const(c: &Const) -> Self {
+        match c {
+            Const::Str(s) => Self::Str(s.clone()),
+            Const::Int(i) => Self::Int(*i),
+            Const::Float(f) => Self::FloatBits(if *f == 0.0 { 0 } else { f.to_bits() }),
+            Const::Bool(b) => Self::Bool(*b),
+            Const::Color(col) => Self::Color(col.r, col.g, col.b, col.a),
+            Const::List(items) => Self::List(items.clone()),
+        }
+    }
+}
+
+/// Explicitly set fields of a `theme ... dark/light` block, evaluated in declaration order
+/// and later overlaid onto the final plain `theme`.
+#[derive(Debug, Default)]
+struct ThemePatch {
+    name: Option<String>,
+    bg: Option<Color>,
+    surface: Option<Color>,
+    fg: Option<Color>,
+    muted: Option<Color>,
+    accent: Option<Color>,
+    border: Option<Color>,
+    radius: Option<f32>,
+    font_size: Option<f32>,
+    tabs: Option<TabLayout>,
+    topbar: Option<TopbarStyle>,
+}
+
+impl ThemePatch {
+    fn apply_onto(&self, mut base: ThemeConfig) -> ThemeConfig {
+        if let Some(ref name) = self.name {
+            base.name = name.clone();
+        }
+        if let Some(bg) = self.bg {
+            base.bg = bg;
+        }
+        if let Some(surface) = self.surface {
+            base.surface = surface;
+        }
+        if let Some(fg) = self.fg {
+            base.fg = fg;
+        }
+        if let Some(muted) = self.muted {
+            base.muted = muted;
+        }
+        if let Some(accent) = self.accent {
+            base.accent = accent;
+        }
+        if let Some(border) = self.border {
+            base.border = border;
+        }
+        if let Some(radius) = self.radius {
+            base.radius = radius;
+        }
+        if let Some(font_size) = self.font_size {
+            base.font_size = font_size;
+        }
+        if let Some(ref tabs) = self.tabs {
+            base.tabs = tabs.clone();
+        }
+        if let Some(topbar) = self.topbar {
+            base.topbar = topbar;
+        }
+        base
     }
 }
 
@@ -134,10 +279,17 @@ pub fn compile_program(program: &Program) -> Result<CompiledProgram, Vec<LangDia
 }
 
 struct Compiler {
-    consts: HashMap<String, ConstVal>,
+    consts: HashMap<String, ConstEntry>,
+    total_const_nodes: usize,
+    total_const_bytes: usize,
+    eval_nodes: usize,
+    eval_bytes: usize,
+    depth: usize,
+    chunk_const_index: HashMap<ConstKey, u16>,
     theme: ThemeConfig,
     light_theme: Option<ThemeConfig>,
     dark_theme: Option<ThemeConfig>,
+    system_theme_patches: Vec<(bool, ThemePatch)>,
     workspaces: Vec<WorkspaceConfig>,
     memory: MemoryPolicy,
     status_bar: StatusBarConfig,
@@ -157,9 +309,16 @@ impl Compiler {
     fn new() -> Self {
         Self {
             consts: HashMap::new(),
+            total_const_nodes: 0,
+            total_const_bytes: 0,
+            eval_nodes: 0,
+            eval_bytes: 0,
+            depth: 0,
+            chunk_const_index: HashMap::new(),
             theme: ThemeConfig::default(),
             light_theme: None,
             dark_theme: None,
+            system_theme_patches: Vec::new(),
             workspaces: Vec::new(),
             memory: MemoryPolicy::default(),
             status_bar: StatusBarConfig::default(),
@@ -175,6 +334,31 @@ impl Compiler {
         }
     }
 
+    fn with_depth<T>(
+        &mut self,
+        span: Span,
+        f: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        if self.depth >= MAX_DEPTH {
+            self.error(span, "nesting depth limit exceeded");
+            return None;
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn charge_eval_budget(&mut self, nodes: usize, bytes: usize, span: Span) -> bool {
+        self.eval_nodes = self.eval_nodes.saturating_add(nodes);
+        self.eval_bytes = self.eval_bytes.saturating_add(bytes);
+        if self.eval_nodes > MAX_CONST_NODES || self.eval_bytes > MAX_CONST_BYTES {
+            self.error(span, "constant expression exceeds size limit");
+            return false;
+        }
+        true
+    }
+
     fn error(&mut self, span: Span, message: impl Into<String>) {
         self.errors.push(LangDiagnostic {
             line: span.line,
@@ -188,10 +372,16 @@ impl Compiler {
             match item {
                 Item::Let(decl) => self.compile_let(decl),
                 Item::Theme(block) if block.dark.is_none() => {
-                    self.theme = self.compile_theme(block, ThemeConfig::default());
+                    let patch = self.compile_theme_patch(block);
+                    self.theme = patch.apply_onto(ThemeConfig::default());
                 }
-                // Below: it adds to the plain theme, which may come after it.
-                Item::Theme(_) => {}
+                // Evaluate constants in declaration order; apply onto the final plain theme below.
+                Item::Theme(block) => {
+                    if let Some(dark) = block.dark {
+                        let patch = self.compile_theme_patch(block);
+                        self.system_theme_patches.push((dark, patch));
+                    }
+                }
                 Item::Workspace(decl) => self.compile_workspace(decl),
                 Item::Memory(block) => self.compile_memory(block),
                 Item::StatusBar(block) => self.compile_status_bar(block),
@@ -213,13 +403,9 @@ impl Compiler {
                 }
             }
         }
-        for item in &program.items {
-            if let Item::Theme(block) = item
-                && let Some(dark) = block.dark
-            {
-                let theme = self.compile_theme(block, self.theme.clone());
-                *(if dark { &mut self.dark_theme } else { &mut self.light_theme }) = Some(theme);
-            }
+        for (dark, patch) in std::mem::take(&mut self.system_theme_patches) {
+            let theme = patch.apply_onto(self.theme.clone());
+            *(if dark { &mut self.dark_theme } else { &mut self.light_theme }) = Some(theme);
         }
         // At the end, because a later `memory` block replaces the whole policy.
         self.memory.keep_alive.append(&mut self.awake);
@@ -370,41 +556,111 @@ impl Compiler {
     }
 
     fn compile_let(&mut self, decl: &LetDecl) {
-        if let Some(val) = self.eval_const(&decl.value) {
-            self.consts.insert(decl.name.clone(), val);
+        let Some(val) = self.eval_const(&decl.value) else {
+            return;
+        };
+        let entry = ConstEntry::from_val(val);
+        if entry.list_depth > MAX_LIST_DEPTH {
+            self.error(decl.value.span, "constant list nesting is too deep");
+            return;
         }
+        let (prev_nodes, prev_bytes) = self
+            .consts
+            .get(&decl.name)
+            .map_or((0, 0), |old| (old.nodes, old.bytes));
+        let next_nodes = self
+            .total_const_nodes
+            .saturating_sub(prev_nodes)
+            .saturating_add(entry.nodes);
+        let next_bytes = self
+            .total_const_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(entry.bytes);
+        if next_nodes > MAX_TOTAL_CONST_NODES || next_bytes > MAX_TOTAL_CONST_BYTES {
+            self.error(decl.span, "constant definitions exceed memory limit");
+            return;
+        }
+        self.total_const_nodes = next_nodes;
+        self.total_const_bytes = next_bytes;
+        self.consts.insert(decl.name.clone(), entry);
     }
 
     fn eval_const(&mut self, expr: &Expr) -> Option<ConstVal> {
-        match &expr.kind {
-            ExprKind::Int(v) => Some(ConstVal::Int(*v)),
-            ExprKind::Float(v) => Some(ConstVal::Float(*v)),
-            ExprKind::Duration(v) => Some(ConstVal::Duration(*v)),
-            ExprKind::MemoryMiB(v) => Some(ConstVal::MemoryMiB(*v)),
-            ExprKind::Str(s) => Some(ConstVal::Str(s.clone())),
-            ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
-            ExprKind::Color(c) => Some(ConstVal::Color(*c)),
-            ExprKind::Ident(name) => match self.consts.get(name) {
-                Some(v) => Some(v.clone()),
-                None => {
-                    self.error(expr.span, format!("undefined constant `{name}`"));
-                    None
+        self.eval_nodes = 0;
+        self.eval_bytes = 0;
+        self.eval_const_inner(expr, 0)
+    }
+
+    fn eval_const_inner(&mut self, expr: &Expr, list_depth: usize) -> Option<ConstVal> {
+        self.with_depth(expr.span, |this| match &expr.kind {
+            ExprKind::Int(v) => {
+                this.charge_eval_budget(1, 16, expr.span).then_some(ConstVal::Int(*v))
+            }
+            ExprKind::Float(v) => {
+                this.charge_eval_budget(1, 16, expr.span).then_some(ConstVal::Float(*v))
+            }
+            ExprKind::Duration(v) => {
+                this.charge_eval_budget(1, 16, expr.span).then_some(ConstVal::Duration(*v))
+            }
+            ExprKind::MemoryMiB(v) => {
+                this.charge_eval_budget(1, 16, expr.span).then_some(ConstVal::MemoryMiB(*v))
+            }
+            ExprKind::Str(s) => this
+                .charge_eval_budget(1, s.len().saturating_add(24), expr.span)
+                .then(|| ConstVal::Str(s.clone())),
+            ExprKind::Bool(b) => {
+                this.charge_eval_budget(1, 16, expr.span).then_some(ConstVal::Bool(*b))
+            }
+            ExprKind::Color(c) => {
+                this.charge_eval_budget(1, 16, expr.span).then_some(ConstVal::Color(*c))
+            }
+            ExprKind::Ident(name) => {
+                let Some((nodes, bytes, entry_list_depth)) = this
+                    .consts
+                    .get(name)
+                    .map(|e| (e.nodes, e.bytes, e.list_depth))
+                else {
+                    this.error(expr.span, format!("undefined constant `{name}`"));
+                    return None;
+                };
+                if list_depth.saturating_add(entry_list_depth) > MAX_LIST_DEPTH {
+                    this.error(expr.span, "constant list nesting is too deep");
+                    return None;
                 }
-            },
+                if !this.charge_eval_budget(nodes, bytes, expr.span) {
+                    return None;
+                }
+                this.consts.get(name).map(|e| e.val.clone())
+            }
             ExprKind::List(items) => {
+                let next_list_depth = list_depth + 1;
+                if next_list_depth > MAX_LIST_DEPTH {
+                    this.error(expr.span, "constant list nesting is too deep");
+                    return None;
+                }
+                if items.len() > MAX_LIST_LEN {
+                    this.error(
+                        expr.span,
+                        format!("list literal exceeds maximum length of {MAX_LIST_LEN}"),
+                    );
+                    return None;
+                }
+                if !this.charge_eval_budget(1, 24, expr.span) {
+                    return None;
+                }
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_const(item)?);
+                    out.push(this.eval_const_inner(item, next_list_depth)?);
                 }
                 Some(ConstVal::List(out))
             }
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
-            } => match self.eval_const(inner)? {
+            } => match this.eval_const_inner(inner, list_depth)? {
                 ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
                 other => {
-                    self.error(
+                    this.error(
                         expr.span,
                         format!("logical negation expects boolean, found {}", other.type_name()),
                     );
@@ -412,20 +668,20 @@ impl Compiler {
                 }
             },
             ExprKind::Binary { left, op, right } => {
-                let l = self.eval_const(left)?;
-                let r = self.eval_const(right)?;
+                let l = this.eval_const_inner(left, list_depth)?;
+                let r = this.eval_const_inner(right, list_depth)?;
                 match op {
                     BinaryOp::And => match (l, r) {
                         (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
                         _ => {
-                            self.error(expr.span, "`and` expects boolean operands");
+                            this.error(expr.span, "`and` expects boolean operands");
                             None
                         }
                     },
                     BinaryOp::Or => match (l, r) {
                         (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
                         _ => {
-                            self.error(expr.span, "`or` expects boolean operands");
+                            this.error(expr.span, "`or` expects boolean operands");
                             None
                         }
                     },
@@ -436,19 +692,29 @@ impl Compiler {
                             _ => None,
                         };
                         match joined {
-                            Some(text) if text.len() <= MAX_TEXT => Some(ConstVal::Str(text)),
+                            Some(text) if text.len() <= MAX_TEXT => this
+                                .charge_eval_budget(1, text.len().saturating_add(24), expr.span)
+                                .then_some(ConstVal::Str(text)),
                             Some(_) => {
-                                self.error(expr.span, "text is too long");
+                                this.error(expr.span, "text is too long");
                                 None
                             }
                             None => {
-                                self.error(expr.span, format!("`+` joins text, found {} and {}", l.type_name(), r.type_name()));
+                                this.error(
+                                    expr.span,
+                                    format!(
+                                        "`+` joins text, found {} and {}",
+                                        l.type_name(),
+                                        r.type_name()
+                                    ),
+                                );
                                 None
                             }
                         }
                     }
                     BinaryOp::Eq | BinaryOp::Ne => {
                         let eq = match (&l, &r) {
+                            (ConstVal::Int(a), ConstVal::Int(b)) => a == b,
                             (ConstVal::Str(a), ConstVal::Str(b)) => a == b,
                             (ConstVal::Bool(a), ConstVal::Bool(b)) => a == b,
                             (ConstVal::Color(a), ConstVal::Color(b)) => a == b,
@@ -456,7 +722,7 @@ impl Compiler {
                                 a.as_f64() == b.as_f64()
                             }
                             _ => {
-                                self.error(
+                                this.error(
                                     expr.span,
                                     format!(
                                         "cannot compare {} with {}",
@@ -475,12 +741,13 @@ impl Compiler {
                     }
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                         let cmp = match (&l, &r) {
+                            (ConstVal::Int(a), ConstVal::Int(b)) => Some(a.cmp(b)),
                             (ConstVal::Str(a), ConstVal::Str(b)) => Some(a.cmp(b)),
                             (a, b) if a.as_f64().is_some() && b.as_f64().is_some() => {
                                 a.as_f64()?.partial_cmp(&b.as_f64()?)
                             }
                             _ => {
-                                self.error(
+                                this.error(
                                     expr.span,
                                     format!(
                                         "cannot order {} with {}",
@@ -509,12 +776,40 @@ impl Compiler {
                 }
             }
             ExprKind::Member { .. } | ExprKind::MethodCall { .. } => {
-                self.error(
+                this.error(
                     expr.span,
                     "property access and method calls are not allowed in compile-time constant expressions",
                 );
                 None
             }
+        })
+    }
+
+    /// Best-effort pure evaluation of constant string expressions (without recording diagnostics)
+    /// for compile-time validation of constant `redirect(...)` arguments.
+    fn try_eval_const_str_pure(&self, expr: &Expr, depth: usize) -> Option<String> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Str(s) => Some(s.clone()),
+            ExprKind::Ident(name) => match self.consts.get(name).map(|e| &e.val) {
+                Some(ConstVal::Str(s)) => Some(s.clone()),
+                _ => None,
+            },
+            ExprKind::Binary {
+                left,
+                op: BinaryOp::Add,
+                right,
+            } => {
+                let l = self.try_eval_const_str_pure(left, depth + 1)?;
+                let r = self.try_eval_const_str_pure(right, depth + 1)?;
+                if l.len().saturating_add(r.len()) > MAX_TEXT {
+                    return None;
+                }
+                Some(format!("{l}{r}"))
+            }
+            _ => None,
         }
     }
 
@@ -549,8 +844,24 @@ impl Compiler {
 
     fn eval_const_f32(&mut self, expr: &Expr, field: &str) -> Option<f32> {
         match self.eval_const(expr)? {
-            ConstVal::Int(i) => Some(i as f32),
-            ConstVal::Float(f) => Some(f as f32),
+            ConstVal::Int(i) => {
+                let v = i as f32;
+                if v.is_finite() {
+                    Some(v)
+                } else {
+                    self.error(expr.span, format!("`{field}` must be a finite number"));
+                    None
+                }
+            }
+            ConstVal::Float(f) => {
+                let v = f as f32;
+                if v.is_finite() {
+                    Some(v)
+                } else {
+                    self.error(expr.span, format!("`{field}` must be a finite number"));
+                    None
+                }
+            }
             other => {
                 self.error(
                     expr.span,
@@ -576,9 +887,9 @@ impl Compiler {
 
     fn eval_const_duration_secs(&mut self, expr: &Expr, field: &str) -> Option<f64> {
         match self.eval_const(expr)? {
-            ConstVal::Duration(secs) => Some(secs),
+            ConstVal::Duration(secs) if secs.is_finite() && secs >= 0.0 => Some(secs),
             ConstVal::Int(i) if i >= 0 => Some(i as f64),
-            ConstVal::Float(f) if f >= 0.0 => Some(f),
+            ConstVal::Float(f) if f.is_finite() && f >= 0.0 => Some(f),
             other => {
                 self.error(
                     expr.span,
@@ -592,10 +903,11 @@ impl Compiler {
         }
     }
 
-    /// `theme` has the values of the fields that the block leaves out.
-    fn compile_theme(&mut self, block: &ThemeBlock, mut theme: ThemeConfig) -> ThemeConfig {
+    /// Evaluate the fields explicitly set in `block` into a [`ThemePatch`].
+    fn compile_theme_patch(&mut self, block: &ThemeBlock) -> ThemePatch {
+        let mut patch = ThemePatch::default();
         if let Some(name) = self.eval_const_str(&block.name, "theme name") {
-            theme.name = name;
+            patch.name = Some(name);
         }
 
         for field in &block.fields {
@@ -610,12 +922,12 @@ impl Compiler {
                     };
                     if let Some(color) = self.eval_const_color(expr, &field.key) {
                         match field.key.as_str() {
-                            "bg" => theme.bg = color,
-                            "surface" => theme.surface = color,
-                            "fg" => theme.fg = color,
-                            "muted" => theme.muted = color,
-                            "accent" => theme.accent = color,
-                            "border" => theme.border = color,
+                            "bg" => patch.bg = Some(color),
+                            "surface" => patch.surface = Some(color),
+                            "fg" => patch.fg = Some(color),
+                            "muted" => patch.muted = Some(color),
+                            "accent" => patch.accent = Some(color),
+                            "border" => patch.border = Some(color),
                             _ => unreachable!(),
                         }
                     }
@@ -629,7 +941,7 @@ impl Compiler {
                         if val < 0.0 {
                             self.error(expr.span, "`theme.radius` cannot be negative");
                         } else {
-                            theme.radius = val;
+                            patch.radius = Some(val);
                         }
                     }
                 }
@@ -642,7 +954,7 @@ impl Compiler {
                         if val <= 0.0 {
                             self.error(expr.span, "`theme.font_size` must be greater than 0");
                         } else {
-                            theme.font_size = val;
+                            patch.font_size = Some(val);
                         }
                     }
                 }
@@ -684,13 +996,13 @@ impl Compiler {
                                     }
                                 }
                             }
-                            theme.tabs = TabLayout::Vertical { width, autohide };
+                            patch.tabs = Some(TabLayout::Vertical { width, autohide });
                         }
                         "horizontal" if args.is_empty() => {
-                            theme.tabs = TabLayout::Horizontal;
+                            patch.tabs = Some(TabLayout::Horizontal);
                         }
                         "folders" if args.is_empty() => {
-                            theme.tabs = TabLayout::Folders;
+                            patch.tabs = Some(TabLayout::Folders);
                         }
                         other => {
                             self.error(
@@ -710,13 +1022,13 @@ impl Compiler {
                         };
                         if let Some(s) = layout_name {
                             match s.as_str() {
-                                "horizontal" => theme.tabs = TabLayout::Horizontal,
-                                "folders" => theme.tabs = TabLayout::Folders,
+                                "horizontal" => patch.tabs = Some(TabLayout::Horizontal),
+                                "folders" => patch.tabs = Some(TabLayout::Folders),
                                 "vertical" => {
-                                    theme.tabs = TabLayout::Vertical {
+                                    patch.tabs = Some(TabLayout::Vertical {
                                         width: 224.0,
                                         autohide: false,
-                                    }
+                                    })
                                 }
                                 other => self.error(
                                     expr.span,
@@ -744,9 +1056,9 @@ impl Compiler {
                     };
                     if let Some(s) = style_str {
                         match s.as_str() {
-                            "normal" => theme.topbar = TopbarStyle::Normal,
-                            "compact" => theme.topbar = TopbarStyle::Compact,
-                            "hidden" => theme.topbar = TopbarStyle::Hidden,
+                            "normal" => patch.topbar = Some(TopbarStyle::Normal),
+                            "compact" => patch.topbar = Some(TopbarStyle::Compact),
+                            "hidden" => patch.topbar = Some(TopbarStyle::Hidden),
                             other => self.error(
                                 expr.span,
                                 format!(
@@ -765,7 +1077,7 @@ impl Compiler {
             }
         }
 
-        theme
+        patch
     }
 
     fn compile_memory(&mut self, block: &MemoryBlock) {
@@ -897,6 +1209,13 @@ impl Compiler {
                 "set_js" => self.eval_const_bool(arg, &label).map(Action::SetJs),
                 _ => {
                     let text = self.eval_const_str(arg, &format!("`{label}`"))?;
+                    if full_name == "tabs.open" && !is_allowed_open_url(&text) {
+                        self.error(
+                            arg.span,
+                            "`tabs.open()` URL must use `http://`, `https://`, `wooble://`, `about:blank`, or a domain name",
+                        );
+                        return None;
+                    }
                     Some(match full_name.as_str() {
                         "notify" => Action::Notify(text),
                         "tabs.open" => Action::OpenUrl(text),
@@ -951,6 +1270,7 @@ impl Compiler {
 
     fn compile_hook(&mut self, hook: &HookDecl) {
         let mut chunk = Chunk::new();
+        self.chunk_const_index.clear();
         let mut skip_jumps: Vec<usize> = Vec::new();
 
         let hook_kind = match &hook.event {
@@ -1011,19 +1331,29 @@ impl Compiler {
     }
 
     fn compile_body(&mut self, chunk: &mut Chunk, body: &[Stmt], hook_kind: HookKind) {
-        for stmt in body {
-            match stmt {
-                Stmt::Call(call) => self.compile_hook_stmt(chunk, call, hook_kind),
-                Stmt::If { condition, then, otherwise } => {
-                    let to_else = self.compile_condition(chunk, condition, "if", hook_kind);
-                    self.compile_body(chunk, then, hook_kind);
-                    let to_end = (!otherwise.is_empty()).then(|| chunk.emit_jump(OpCode::Jump));
-                    self.patch_jump(chunk, to_else, condition.span);
-                    self.compile_body(chunk, otherwise, hook_kind);
-                    self.patch_jump(chunk, to_end, condition.span);
+        let span = body
+            .first()
+            .map(|stmt| match stmt {
+                Stmt::Call(call) => call.span,
+                Stmt::If { condition, .. } => condition.span,
+            })
+            .unwrap_or(Span::new(1, 1));
+        self.with_depth(span, |this| {
+            for stmt in body {
+                match stmt {
+                    Stmt::Call(call) => this.compile_hook_stmt(chunk, call, hook_kind),
+                    Stmt::If { condition, then, otherwise } => {
+                        let to_else = this.compile_condition(chunk, condition, "if", hook_kind);
+                        this.compile_body(chunk, then, hook_kind);
+                        let to_end = (!otherwise.is_empty()).then(|| chunk.emit_jump(OpCode::Jump));
+                        this.patch_jump(chunk, to_else, condition.span);
+                        this.compile_body(chunk, otherwise, hook_kind);
+                        this.patch_jump(chunk, to_end, condition.span);
+                    }
                 }
             }
-        }
+            Some(())
+        });
     }
 
     /// Point `jump` at the next instruction.
@@ -1084,6 +1414,13 @@ impl Compiler {
                         self.error(
                             stmt.args[0].span,
                             format!("`redirect()` expects a string argument, found {}", ty.name()),
+                        );
+                    } else if let Some(const_url) = self.try_eval_const_str_pure(&stmt.args[0], 0)
+                        && !is_allowed_compile_time_redirect(&const_url)
+                    {
+                        self.error(
+                            stmt.args[0].span,
+                            "`redirect()` URL must use `http://` or `https://`",
                         );
                     } else {
                         chunk.emit_op(OpCode::EmitRedirect);
@@ -1235,13 +1572,20 @@ impl Compiler {
     }
 
     fn add_const(&mut self, chunk: &mut Chunk, c: Const, span: Span) -> Option<u16> {
-        match chunk.add_const(c) {
-            Ok(idx) => Some(idx),
-            Err(msg) => {
-                self.error(span, msg);
-                None
-            }
+        let key = ConstKey::from_const(&c);
+        if let Some(&idx) = self.chunk_const_index.get(&key) {
+            return Some(idx);
         }
+        let idx = match u16::try_from(chunk.consts.len()) {
+            Ok(idx) => idx,
+            Err(_) => {
+                self.error(span, "constant pool exceeds 65535 entries");
+                return None;
+            }
+        };
+        chunk.consts.push(c);
+        self.chunk_const_index.insert(key, idx);
+        Some(idx)
     }
 
     fn emit_const_val(&mut self, chunk: &mut Chunk, val: &ConstVal, span: Span) -> Option<ExprType> {
@@ -1290,6 +1634,15 @@ impl Compiler {
     }
 
     fn compile_expr(
+        &mut self,
+        chunk: &mut Chunk,
+        expr: &Expr,
+        hook_kind: HookKind,
+    ) -> Option<ExprType> {
+        self.with_depth(expr.span, |this| this.compile_expr_inner(chunk, expr, hook_kind))
+    }
+
+    fn compile_expr_inner(
         &mut self,
         chunk: &mut Chunk,
         expr: &Expr,
@@ -1387,7 +1740,7 @@ impl Compiler {
                     None
                 }
                 _ => {
-                    if let Some(val) = self.consts.get(name).cloned() {
+                    if let Some(val) = self.consts.get(name).map(|e| e.val.clone()) {
                         self.emit_const_val(chunk, &val, expr.span)
                     } else {
                         self.error(expr.span, format!("unknown identifier `{name}`"));
@@ -1489,7 +1842,9 @@ impl Compiler {
                         }
                         let is_list = match &args[0].kind {
                             ExprKind::List(_) => true,
-                            ExprKind::Ident(name) => matches!(self.consts.get(name), Some(ConstVal::List(_))),
+                            ExprKind::Ident(name) => {
+                                matches!(self.consts.get(name).map(|e| &e.val), Some(ConstVal::List(_)))
+                            }
                             _ => false,
                         };
                         let arg_ty = if method == "in_domain" || is_list {
@@ -1677,4 +2032,46 @@ impl Compiler {
             },
         }
     }
+}
+
+/// Compile-time check for constant `redirect(...)` arguments: rejects control characters,
+/// empty strings, protocol-relative URLs, and any explicit scheme other than `http://` / `https://`.
+/// Runtime `request_decision` additionally requires a valid `http://` or `https://` URL.
+fn is_allowed_compile_time_redirect(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains(':') || trimmed.starts_with("//") {
+        parse_redirect_url(trimmed).is_some()
+    } else {
+        true
+    }
+}
+
+/// Validate a URL passed to `tabs.open(...)`: permits `http://`, `https://`, `wooble://`,
+/// `about:blank`, or scheme-less address-bar inputs (domains / search terms), rejecting
+/// dangerous schemes such as `javascript:`, `data:`, `file:`, and `about:srcdoc`.
+fn is_allowed_open_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return match parsed.scheme() {
+            "http" | "https" => parsed.host_str().is_some(),
+            "wooble" => true,
+            _ => false,
+        };
+    }
+    !trimmed.contains(':')
 }

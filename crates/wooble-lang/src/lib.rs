@@ -275,8 +275,7 @@ impl ScriptEngine for WoobleRuntime {
         }
 
         let final_decision = decision.unwrap_or_else(|| {
-            if self.domains.blocks(&req.host, req.is_third_party)
-                || self.managed_domains.blocks(&req.host, req.is_third_party) {
+            if domain_rules_block(&self.domains, &self.managed_domains, &req.host, req.is_third_party) {
                 RuleDecision::Block
             } else {
                 RuleDecision::Allow
@@ -316,8 +315,7 @@ impl ScriptEngine for WoobleRuntime {
                     }
                 }
             }
-            if domains.blocks(&req.host, req.is_third_party)
-                || managed.blocks(&req.host, req.is_third_party) {
+            if domain_rules_block(&domains, &managed, &req.host, req.is_third_party) {
                 RuleDecision::Block
             } else {
                 RuleDecision::Allow
@@ -344,14 +342,7 @@ impl ScriptEngine for WoobleRuntime {
             || domains.blocked_count() > 0
             || managed.blocked_count() > 0;
         Some(std::rc::Rc::new(move |host: &str| {
-            let mut combined = String::new();
-            if let Some(css) = domains.cosmetic_css(host, has_request_blocking) {
-                combined.push_str(&css);
-            }
-            if let Some(css) = managed.cosmetic_css(host, false) {
-                combined.push_str(&css);
-            }
-            (!combined.is_empty()).then_some(combined)
+            domains.combined_cosmetic_css(&managed, host, has_request_blocking)
         }))
     }
 
@@ -384,13 +375,51 @@ pub fn check(source: &str) -> Vec<LangDiagnostic> {
     compile_program(&program).err().unwrap_or_default()
 }
 
+/// User `@@||` allowlists in `domains` override blocks from `managed`.
+fn domain_rules_block(
+    domains: &modules::DomainRules,
+    managed: &modules::DomainRules,
+    host: &str,
+    is_third_party: bool,
+) -> bool {
+    if domains.allows(host) {
+        return false;
+    }
+    domains.blocks(host, is_third_party) || managed.blocks(host, is_third_party)
+}
+
+/// Parse and validate a `redirect(...)` target URL: only `http://` and `https://` URLs with a host
+/// and without control characters are allowed.
+pub(crate) fn parse_redirect_url(raw: &str) -> Option<url::Url> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
 /// What `action` decides about `req`. The first decision of a rule is the one in force.
 fn request_decision(action: &Action, req: &RequestInfo) -> Option<RuleDecision> {
     match action {
         Action::BlockRequest => Some(RuleDecision::Block),
         Action::AllowRequest => Some(RuleDecision::Allow),
-        // A page redirected to itself would load forever.
-        Action::Redirect(target) => (*target != req.url).then(|| RuleDecision::Redirect(target.clone())),
+        // Only allow http/https redirects, and normalize before comparing so a page
+        // redirected to itself (e.g. `https://example.com` vs `https://example.com/`) cannot loop.
+        Action::Redirect(target) => {
+            let target_url = parse_redirect_url(target)?;
+            if let Ok(req_url) = url::Url::parse(req.url.trim()) {
+                if target_url == req_url {
+                    return None;
+                }
+            } else if target.trim() == req.url.trim() {
+                return None;
+            }
+            Some(RuleDecision::Redirect(target.clone()))
+        }
         Action::StripTracking => strip_tracking(&req.url).map(RuleDecision::Redirect),
         _ => None,
     }
@@ -421,7 +450,7 @@ fn strip_tracking(raw_url: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::lexer::{Span, TokenKind, tokenize};
-    use crate::vm::{Chunk, OpCode, VmOutcome, execute_with_fuel};
+    use crate::vm::{Chunk, Const, OpCode, VmOutcome, execute_with_fuel};
     use wooble_types::{Color, TabLayout, TopbarStyle};
 
     const REAL_WOOBLE_WBL: &str = include_str!("../../../wooble.wbl");
@@ -1388,6 +1417,267 @@ on tab.open where not host == "trusted.dev" and !tab.pinned {
             warm.eval_request(&sample_req("clean.example.org", "/", "document", false)).0,
             RuleDecision::Allow
         );
+    }
+
+    #[test]
+    fn blocks_const_list_oom_bomb_and_deep_recursion_in_parser_and_compiler() {
+        // Exponential ConstVal::List bomb must fail cleanly instead of OOMing.
+        let mut bomb = String::from("let a0 = [\"x\", \"y\"]\n");
+        for i in 1..=25 {
+            bomb.push_str(&format!("let a{i} = [a{}, a{}]\n", i - 1, i - 1));
+        }
+        assert!(WoobleRuntime::compile(&bomb).is_err());
+
+        // Deep parser nesting must emit diagnostics instead of overflowing the stack.
+        let deep_parens = format!("let x = {}true{}", "(".repeat(200), ")".repeat(200));
+        let deep_lists = format!("let x = {}1{}", "[".repeat(200), "]".repeat(200));
+        let deep_not = format!("let x = {}true", "not ".repeat(200));
+        let deep_bang = format!("let x = {}true", "!".repeat(200));
+        let deep_if = format!(
+            "on request {{ {}block(){} }}",
+            "if true { ".repeat(100),
+            " }".repeat(100)
+        );
+        let mut deep_else_if = String::from("on request { if false { block() }");
+        for _ in 0..100 {
+            deep_else_if.push_str(" else if false { block() }");
+        }
+        deep_else_if.push_str(" }");
+        for src in [deep_parens, deep_lists, deep_not, deep_bang, deep_if, deep_else_if] {
+            let errs = WoobleRuntime::compile(&src).unwrap_err();
+            assert!(!errs.is_empty());
+        }
+
+        // Direct compiler call with deeply nested AST must also enforce depth limits.
+        let mut nested_expr = ast::Expr {
+            kind: ast::ExprKind::Bool(true),
+            span: Span::new(1, 1),
+        };
+        for _ in 0..100 {
+            nested_expr = ast::Expr {
+                kind: ast::ExprKind::Unary {
+                    op: ast::UnaryOp::Not,
+                    expr: Box::new(nested_expr),
+                },
+                span: Span::new(1, 1),
+            };
+        }
+        let program = ast::Program {
+            items: vec![ast::Item::Let(ast::LetDecl {
+                name: "x".into(),
+                name_span: Span::new(1, 1),
+                value: nested_expr,
+                span: Span::new(1, 1),
+            })],
+        };
+        assert!(compiler::compile_program(&program).is_err());
+
+        // Empty token slice and missing trailing Eof must never panic or loop forever.
+        assert!(parser::parse_tokens(Vec::new()).is_ok());
+        assert!(
+            parser::parse_tokens(vec![crate::lexer::Token {
+                kind: TokenKind::Let,
+                span: Span::new(1, 1),
+                range: 0..3,
+            }])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn vm_enforces_fuel_on_glob_dos_lists_and_fixes_replace_and_in_domain() {
+        // Adversarial O(N*M) glob pattern in 1 VM step must exhaust fuel rapidly.
+        let mut chunk = Chunk::new();
+        let hay = chunk.add_const(Const::Str("a".repeat(20_000))).unwrap();
+        let pat = chunk.add_const(Const::Str(format!("*{}b", "a".repeat(10_000)))).unwrap();
+        chunk.emit_op(OpCode::LoadConst);
+        chunk.emit_u16(hay);
+        chunk.emit_op(OpCode::LoadConst);
+        chunk.emit_u16(pat);
+        chunk.emit_op(OpCode::Matches);
+        chunk.emit_op(OpCode::Halt);
+        let req = sample_req("example.com", "/", "document", false);
+        assert_eq!(
+            execute_with_fuel(&chunk, &EvalContext::Request(&req), vm::DEFAULT_FUEL),
+            VmOutcome::FuelExhausted { actions: vec![] }
+        );
+
+        // Unbounded Const::List iteration must exhaust fuel.
+        let mut list_chunk = Chunk::new();
+        let hay = list_chunk.add_const(Const::Str("example.com".into())).unwrap();
+        let pats = list_chunk
+            .add_const(Const::List((0..2_000).map(|i| format!("nope-{i}.test")).collect()))
+            .unwrap();
+        list_chunk.emit_op(OpCode::LoadConst);
+        list_chunk.emit_u16(hay);
+        list_chunk.emit_op(OpCode::LoadConst);
+        list_chunk.emit_u16(pats);
+        list_chunk.emit_op(OpCode::Matches);
+        list_chunk.emit_op(OpCode::Halt);
+        assert_eq!(
+            execute_with_fuel(&list_chunk, &EvalContext::Request(&req), vm::DEFAULT_FUEL),
+            VmOutcome::FuelExhausted { actions: vec![] }
+        );
+
+        // OpCode::Replace exact length: same-length replacement on 700 KiB text succeeds.
+        let mut rep_chunk = Chunk::new();
+        let src = rep_chunk.add_const(Const::Str("abcd".repeat(175_000))).unwrap();
+        let from = rep_chunk.add_const(Const::Str("abcd".into())).unwrap();
+        let to = rep_chunk.add_const(Const::Str("wxyz".into())).unwrap();
+        rep_chunk.emit_op(OpCode::LoadConst);
+        rep_chunk.emit_u16(src);
+        rep_chunk.emit_op(OpCode::LoadConst);
+        rep_chunk.emit_u16(from);
+        rep_chunk.emit_op(OpCode::LoadConst);
+        rep_chunk.emit_u16(to);
+        rep_chunk.emit_op(OpCode::Replace);
+        rep_chunk.emit_op(OpCode::EmitNotify);
+        rep_chunk.emit_op(OpCode::Halt);
+        let outcome = execute_with_fuel(&rep_chunk, &EvalContext::Request(&req), vm::DEFAULT_FUEL);
+        assert!(matches!(outcome, VmOutcome::Completed { .. }), "{outcome:?}");
+
+        // in_domain normalizes case and strips trailing dots.
+        let rt = WoobleRuntime::compile(
+            "on request where host.in_domain(\"Example.COM.\") { block() }",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.eval_request(&sample_req("SUB.EXAMPLE.COM.", "/", "script", true)).0,
+            RuleDecision::Block
+        );
+        assert_eq!(
+            rt.eval_request(&sample_req("notexample.com", "/", "script", true)).0,
+            RuleDecision::Allow
+        );
+    }
+
+    #[test]
+    fn validates_redirect_and_tabs_open_urls_and_prevents_self_redirect_loop() {
+        for bad_redirect in [
+            "on request { redirect(\"javascript:alert(1)\") }",
+            "on request { redirect(\"data:text/html,<h1>hi</h1>\") }",
+            "on request { redirect(\"file:///C:/Windows/win.ini\") }",
+            "let u = \"java\" + \"script:alert(1)\"\non request { redirect(u) }",
+        ] {
+            assert!(
+                WoobleRuntime::compile(bad_redirect).is_err(),
+                "expected compile error for `{bad_redirect}`"
+            );
+        }
+
+        // Dynamic redirect producing javascript: is blocked at runtime too.
+        let dyn_rt = WoobleRuntime::compile(
+            "on request { redirect(url.replace(\"https://\", \"javascript:\")) }",
+        )
+        .unwrap();
+        let filter = dyn_rt.snapshot_request_filter().unwrap();
+        let req = sample_req("example.com", "/", "document", false);
+        assert_eq!(dyn_rt.eval_request(&req).0, RuleDecision::Allow);
+        assert_eq!(filter(&req), RuleDecision::Allow);
+
+        // Self-redirect loop with equivalent normalized URLs (`https://example.com` vs `https://example.com/`).
+        let loop_rt = WoobleRuntime::compile(
+            "on request where host == \"example.com\" { redirect(\"https://EXAMPLE.COM:443\") }",
+        )
+        .unwrap();
+        let loop_filter = loop_rt.snapshot_request_filter().unwrap();
+        assert_eq!(loop_rt.eval_request(&req).0, RuleDecision::Allow);
+        assert_eq!(loop_filter(&req), RuleDecision::Allow);
+
+        // tabs.open scheme validation.
+        for ok in [
+            "bind \"F1\" => tabs.open(\"https://example.com\")",
+            "bind \"F1\" => tabs.open(\"http://localhost:3000\")",
+            "bind \"F1\" => tabs.open(\"wooble://history\")",
+            "bind \"F1\" => tabs.open(\"about:blank\")",
+            "bind \"F1\" => tabs.open(\"mail.google.com\")",
+        ] {
+            assert!(WoobleRuntime::compile(ok).is_ok(), "expected valid `{ok}`");
+        }
+        for bad in [
+            "bind \"F1\" => tabs.open(\"javascript:alert(1)\")",
+            "bind \"F1\" => tabs.open(\"data:text/html,hi\")",
+            "bind \"F1\" => tabs.open(\"file:///etc/passwd\")",
+            "bind \"F1\" => tabs.open(\"about:srcdoc\")",
+            "bind \"F1\" => tabs.open(\"ftp://example.com\")",
+            "bind \"F1\" => tabs.open(\"\")",
+        ] {
+            assert!(WoobleRuntime::compile(bad).is_err(), "expected rejection for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn user_allowlists_override_managed_lists_and_cosmetic_exceptions_combine() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_list = dir.path().join("user.txt");
+        let managed_list = dir.path().join("managed.txt");
+        std::fs::write(
+            &user_list,
+            "@@||override.ad.example^\nnews.example.org#@#.managed-only-ad\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &managed_list,
+            "||ad.example^\nnews.example.org##.managed-only-ad\nsafe.example.org#@##player-ads\n",
+        )
+        .unwrap();
+
+        let root = dir.path().join("wooble.wbl");
+        let mut rt = WoobleRuntime::compile_at("blocklist \"user.txt\"", &root).unwrap();
+        rt.load_managed_blocklists(&[managed_list]);
+
+        let filter = rt.snapshot_request_filter().unwrap();
+        let blocked = sample_req("sub.ad.example", "/a.js", "script", true);
+        let overridden = sample_req("override.ad.example", "/a.js", "script", true);
+        assert_eq!(rt.eval_request(&blocked).0, RuleDecision::Block);
+        assert_eq!(filter(&blocked), RuleDecision::Block);
+        assert_eq!(rt.eval_request(&overridden).0, RuleDecision::Allow);
+        assert_eq!(filter(&overridden), RuleDecision::Allow);
+
+        let cosmetic = rt.snapshot_cosmetic_filter().unwrap();
+        let safe_css = cosmetic("safe.example.org").unwrap();
+        assert!(!safe_css.contains("#player-ads"), "{safe_css}");
+        let news_css = cosmetic("news.example.org").unwrap();
+        assert!(!news_css.contains(".managed-only-ad"), "{news_css}");
+    }
+
+    #[test]
+    fn rejects_non_finite_numbers_and_fixes_const_eval_and_system_theme_let_order() {
+        // Overflowing duration (v * 3600 -> inf) must fail cleanly.
+        let huge_dur = format!("let d = {}h", "9".repeat(308));
+        assert!(WoobleRuntime::compile(&huge_dur).is_err());
+
+        // f64 -> f32 infinity in ThemeConfig must fail cleanly.
+        let huge_radius = format!("theme \"bad\" {{ radius: {}.0 }}", "1".to_string() + &"0".repeat(39));
+        assert!(WoobleRuntime::compile(&huge_radius).is_err());
+
+        // Exact i64 comparison and formatting in eval_const.
+        let rt = WoobleRuntime::compile(
+            r#"
+let eq_check = 9007199254740993 == 9007199254740992
+let ord_check = 9007199254740993 > 9007199254740992
+let msg = "" + 9007199254740993
+on request where !eq_check and ord_check { notify(msg) }
+"#,
+        )
+        .unwrap();
+        let (_, actions) = rt.eval_request(&sample_req("example.com", "/", "document", false));
+        assert_eq!(actions, vec![Action::Notify("9007199254740993".into())]);
+
+        // System dark theme captures `let` values in declaration order.
+        let mut theme_rt = WoobleRuntime::compile(
+            r#"
+let c = #112233
+theme "night" dark { bg: c }
+let c = #445566
+theme "day" { bg: c, radius: 12 }
+"#,
+        )
+        .unwrap();
+        assert_eq!(theme_rt.theme().bg, Color::rgb(0x44, 0x55, 0x66));
+        theme_rt.set_system_dark(true);
+        assert_eq!(theme_rt.theme().bg, Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme_rt.theme().radius, 12.0);
     }
 
     #[test]

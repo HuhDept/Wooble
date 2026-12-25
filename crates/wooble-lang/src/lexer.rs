@@ -511,9 +511,9 @@ impl<'a> Lexer<'a> {
                     return;
                 }
             };
-            match num_str.parse::<f64>() {
-                Ok(v) if v.is_finite() => {
-                    self.push_token(TokenKind::Duration(v * multiplier), span);
+            match num_str.parse::<f64>().map(|v| v * multiplier) {
+                Ok(secs) if secs.is_finite() => {
+                    self.push_token(TokenKind::Duration(secs), span);
                 }
                 _ => {
                     self.push_error(span, format!("invalid duration literal `{num_str}{unit}`"));
