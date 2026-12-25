@@ -8,7 +8,26 @@ pub(super) const FRAME_KIND_MSG: u8 = 2;
 pub(super) const FRAME_KIND_RGBA: u8 = 3;
 pub(super) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+pub(super) fn sanitize_f32(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+pub(super) fn is_valid_frame_dimensions(width: u32, height: u32, byte_len: usize) -> bool {
+    width > 0
+        && height > 0
+        && (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(byte_len)
+}
+
 pub(super) fn write_packet(writer: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC packet exceeded safety limit",
+        ));
+    }
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC packet too large"))?;
     writer.write_all(&len.to_le_bytes())?;
@@ -17,7 +36,7 @@ pub(super) fn write_packet(writer: &mut impl Write, kind: u8, payload: &[u8]) ->
     writer.flush()
 }
 
-pub(super) fn read_packet(reader: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+pub(super) fn read_packet_header(reader: &mut impl Read) -> io::Result<(u8, usize)> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header)?;
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
@@ -27,7 +46,11 @@ pub(super) fn read_packet(reader: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
             "IPC packet exceeded safety limit",
         ));
     }
-    let kind = header[4];
+    Ok((header[4], len))
+}
+
+pub(super) fn read_packet(reader: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+    let (kind, len) = read_packet_header(reader)?;
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload)?;
     Ok((kind, payload))
@@ -235,9 +258,34 @@ pub(super) enum WireInput {
     ImeCommit(String),
 }
 
+impl WireInput {
+    pub(super) fn sanitize(&mut self) {
+        match self {
+            Self::MouseMove { x, y }
+            | Self::MouseDown { x, y, .. }
+            | Self::MouseUp { x, y, .. } => {
+                *x = sanitize_f32(*x, 0.0);
+                *y = sanitize_f32(*y, 0.0);
+            }
+            Self::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                *x = sanitize_f32(*x, 0.0);
+                *y = sanitize_f32(*y, 0.0);
+                *delta_x = sanitize_f32(*delta_x, 0.0);
+                *delta_y = sanitize_f32(*delta_y, 0.0);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl From<EngineInput> for WireInput {
     fn from(input: EngineInput) -> Self {
-        match input {
+        let mut wire = match input {
             EngineInput::MouseMove { x, y } => Self::MouseMove { x, y },
             EngineInput::MouseDown {
                 x,
@@ -286,7 +334,9 @@ impl From<EngineInput> for WireInput {
             EngineInput::Paste => Self::Paste,
             EngineInput::ImePreedit(s) => Self::ImePreedit(s),
             EngineInput::ImeCommit(s) => Self::ImeCommit(s),
-        }
+        };
+        wire.sanitize();
+        wire
     }
 }
 
@@ -792,6 +842,10 @@ pub(super) enum WorkerCommand {
         source: String,
     },
     ClearHttpCache,
+    ClearSiteData,
+    SetRamBudget {
+        mib: Option<u64>,
+    },
     TriggerMemoryPressure,
     PauseMedia {
         tab_id: u64,
@@ -822,6 +876,19 @@ pub(super) enum WorkerCommand {
         paths: Option<Vec<PathBuf>>,
     },
     Shutdown,
+}
+
+impl WorkerCommand {
+    /// Replace non-finite `f32` values so `serde_json` never emits `null` and drops the packet.
+    pub(super) fn sanitize(&mut self) {
+        match self {
+            Self::SetPageZoom { zoom, .. } => *zoom = sanitize_f32(*zoom, 1.0),
+            Self::SetScaleFactor { scale, .. } => *scale = sanitize_f32(*scale, 1.0),
+            Self::RestoreScroll { y, .. } => *y = sanitize_f32(*y, 0.0),
+            Self::SendInput { input, .. } => input.sanitize(),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -856,7 +923,7 @@ pub(super) enum WorkerMessage {
         name: String,
         mapping_bytes: usize,
         data_len: usize,
-        seq: u64,
+        seq: u32,
     },
     #[cfg(windows)]
     ReleaseShm {
@@ -864,11 +931,21 @@ pub(super) enum WorkerMessage {
     },
 }
 
+impl WorkerMessage {
+    /// Replace non-finite `f32` values so `serde_json` never emits `null` and drops the packet.
+    pub(super) fn sanitize(&mut self) {
+        if let Self::ViewState {
+            scroll_positions, ..
+        } = self
+        {
+            for (_, y) in scroll_positions {
+                *y = sanitize_f32(*y, 0.0);
+            }
+        }
+    }
+}
+
 pub(super) enum IncomingPacket {
     Message(WorkerMessage),
-    Frame {
-        tab_id: u64,
-        frame: FrameBuffer,
-    },
     Closed,
 }

@@ -7,6 +7,7 @@ impl PrivateWorkerProxy {
         Self {
             process: None,
             slots: HashMap::new(),
+            worker_views: HashSet::new(),
             frames: HashMap::new(),
             scroll_positions: HashMap::new(),
             ime_areas: HashMap::new(),
@@ -14,6 +15,9 @@ impl PrivateWorkerProxy {
             dialog: None,
             select: None,
             file_picker: None,
+            answered_dialog_id: None,
+            answered_select_id: None,
+            answered_file_picker_id: None,
             events: Vec::new(),
             find_waiters: HashMap::new(),
             script_waiters: HashMap::new(),
@@ -22,17 +26,40 @@ impl PrivateWorkerProxy {
             dark_mode: true,
             screen: None,
             visible_ids: Vec::new(),
+            ram_budget_mib: None,
             script_context: None,
             repaint_waker,
+            #[cfg(test)]
+            worker_exe_override: None,
         }
     }
 
-    fn resolve_worker_exe() -> Option<PathBuf> {
-        if let Some(override_exe) = std::env::var_os("WOOBLE_PRIVATE_WORKER_EXE") {
-            let path = PathBuf::from(override_exe);
-            if path.is_file() {
-                return Some(path);
-            }
+    #[cfg(test)]
+    pub(super) fn set_worker_exe_override(&mut self, path: Option<PathBuf>) {
+        self.worker_exe_override = path;
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_mock_worker(
+        &mut self,
+        stdin: Box<dyn Write + Send>,
+        rx: Receiver<IncomingPacket>,
+        latest_frames: Arc<Mutex<HashMap<u64, FrameBuffer>>>,
+    ) {
+        self.process = Some(WorkerProcess {
+            child: None,
+            stdin: BufWriter::new(stdin),
+            rx,
+            latest_frames,
+            _reader: None,
+        });
+    }
+
+    pub(super) fn resolve_worker_exe_with_override(override_exe: Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(path) = override_exe
+            && path.is_file()
+        {
+            return Some(path);
         }
         let exe = std::env::current_exe().ok()?;
         let stem = exe.file_stem()?.to_string_lossy().to_ascii_lowercase();
@@ -51,11 +78,23 @@ impl PrivateWorkerProxy {
         None
     }
 
+    fn resolve_worker_exe(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = self.worker_exe_override.as_ref() {
+            return path.is_file().then(|| path.clone());
+        }
+        #[cfg(test)]
+        let env_override = std::env::var_os("WOOBLE_PRIVATE_WORKER_EXE").map(PathBuf::from);
+        #[cfg(not(test))]
+        let env_override: Option<PathBuf> = None;
+        Self::resolve_worker_exe_with_override(env_override)
+    }
+
     pub(crate) fn ensure_started(&mut self) -> bool {
         if self.process.is_some() {
             return true;
         }
-        let Some(exe) = Self::resolve_worker_exe() else {
+        let Some(exe) = self.resolve_worker_exe() else {
             return false;
         };
         let mut cmd = Command::new(&exe);
@@ -81,6 +120,8 @@ impl PrivateWorkerProxy {
         };
 
         let (tx, rx) = mpsc::channel();
+        let latest_frames: Arc<Mutex<HashMap<u64, FrameBuffer>>> = Arc::default();
+        let reader_frames = latest_frames.clone();
         let waker = self.repaint_waker.clone();
         let notify_ui = move || {
             if let Ok(guard) = waker.lock()
@@ -96,8 +137,13 @@ impl PrivateWorkerProxy {
                 #[cfg(windows)]
                 let mut shm_readers: HashMap<u64, win_shm::ShmReadSlot> = HashMap::new();
                 loop {
-                    match read_packet(&mut reader) {
-                        Ok((FRAME_KIND_MSG, payload)) => {
+                    match read_packet_header(&mut reader) {
+                        Ok((FRAME_KIND_MSG, len)) => {
+                            let mut payload = vec![0u8; len];
+                            if reader.read_exact(&mut payload).is_err() {
+                                let _ = tx.send(IncomingPacket::Closed);
+                                break;
+                            }
                             if let Ok(msg) = serde_json::from_slice::<WorkerMessage>(&payload) {
                                 #[cfg(windows)]
                                 match msg {
@@ -111,6 +157,11 @@ impl PrivateWorkerProxy {
                                         data_len,
                                         seq,
                                     } => {
+                                        if !win_shm::is_valid_shm_name(&name)
+                                            || !is_valid_frame_dimensions(width, height, data_len)
+                                        {
+                                            continue;
+                                        }
                                         let needs_open = shm_readers
                                             .get(&tab_id)
                                             .is_none_or(|existing| existing.name != name);
@@ -133,8 +184,8 @@ impl PrivateWorkerProxy {
                                                 generation,
                                                 texture: None,
                                             };
-                                            if tx.send(IncomingPacket::Frame { tab_id, frame }).is_err() {
-                                                break;
+                                            if let Ok(mut guard) = reader_frames.lock() {
+                                                guard.insert(tab_id, frame);
                                             }
                                             notify_ui();
                                         }
@@ -142,6 +193,9 @@ impl PrivateWorkerProxy {
                                     }
                                     WorkerMessage::ReleaseShm { keep } => {
                                         shm_readers.retain(|tab_id, _| keep.contains(tab_id));
+                                        if let Ok(mut guard) = reader_frames.lock() {
+                                            guard.retain(|tab_id, _| keep.contains(tab_id));
+                                        }
                                         continue;
                                     }
                                     other => {
@@ -161,27 +215,57 @@ impl PrivateWorkerProxy {
                                 }
                             }
                         }
-                        Ok((FRAME_KIND_RGBA, mut payload)) => {
-                            if payload.len() >= 24 {
-                                let tab_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                                let width = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-                                let height =
-                                    u32::from_le_bytes(payload[12..16].try_into().unwrap());
-                                let generation =
-                                    u64::from_le_bytes(payload[16..24].try_into().unwrap());
-                                payload.drain(..24);
-                                let frame = FrameBuffer {
-                                    width,
-                                    height,
-                                    rgba: payload,
-                                    generation,
-                                    texture: None,
-                                };
-                                if tx.send(IncomingPacket::Frame { tab_id, frame }).is_err() {
+                        Ok((FRAME_KIND_RGBA, len)) => {
+                            if len < 24 {
+                                if io::copy(
+                                    &mut reader.by_ref().take(len as u64),
+                                    &mut io::sink(),
+                                )
+                                .is_err()
+                                {
+                                    let _ = tx.send(IncomingPacket::Closed);
                                     break;
                                 }
-                                notify_ui();
+                                continue;
                             }
+                            let mut meta = [0u8; 24];
+                            if reader.read_exact(&mut meta).is_err() {
+                                let _ = tx.send(IncomingPacket::Closed);
+                                break;
+                            }
+                            let tab_id = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+                            let width = u32::from_le_bytes(meta[8..12].try_into().unwrap());
+                            let height = u32::from_le_bytes(meta[12..16].try_into().unwrap());
+                            let generation = u64::from_le_bytes(meta[16..24].try_into().unwrap());
+                            let rgba_len = len - 24;
+                            if !is_valid_frame_dimensions(width, height, rgba_len) {
+                                if io::copy(
+                                    &mut reader.by_ref().take(rgba_len as u64),
+                                    &mut io::sink(),
+                                )
+                                .is_err()
+                                {
+                                    let _ = tx.send(IncomingPacket::Closed);
+                                    break;
+                                }
+                                continue;
+                            }
+                            let mut rgba = vec![0u8; rgba_len];
+                            if reader.read_exact(&mut rgba).is_err() {
+                                let _ = tx.send(IncomingPacket::Closed);
+                                break;
+                            }
+                            let frame = FrameBuffer {
+                                width,
+                                height,
+                                rgba,
+                                generation,
+                                texture: None,
+                            };
+                            if let Ok(mut guard) = reader_frames.lock() {
+                                guard.insert(tab_id, frame);
+                            }
+                            notify_ui();
                         }
                         _ => {
                             let _ = tx.send(IncomingPacket::Closed);
@@ -203,10 +287,11 @@ impl PrivateWorkerProxy {
         }
 
         self.process = Some(WorkerProcess {
-            child,
-            stdin: BufWriter::new(stdin),
+            child: Some(child),
+            stdin: BufWriter::new(Box::new(stdin)),
             rx,
-            _reader: reader,
+            latest_frames,
+            _reader: Some(reader),
         });
 
         self.send(WorkerCommand::SetDarkMode {
@@ -214,6 +299,9 @@ impl PrivateWorkerProxy {
         });
         if let Some((size, window)) = self.screen {
             self.send(WorkerCommand::SetScreen { size, window });
+        }
+        if let Some(mib) = self.ram_budget_mib {
+            self.send(WorkerCommand::SetRamBudget { mib: Some(mib) });
         }
         if let Some((source, config_path)) = self.script_context.clone() {
             self.send(WorkerCommand::SetScriptContext {
@@ -228,10 +316,11 @@ impl PrivateWorkerProxy {
         true
     }
 
-    fn send(&mut self, cmd: WorkerCommand) {
+    fn send(&mut self, mut cmd: WorkerCommand) {
         let Some(proc) = &mut self.process else {
             return;
         };
+        cmd.sanitize();
         let Ok(bytes) = serde_json::to_vec(&cmd) else {
             return;
         };
@@ -245,7 +334,11 @@ impl PrivateWorkerProxy {
         let lost = self.slots.values().filter(|info| !is_internal_url(&info.url));
         self.events.extend(lost.map(|info| EngineEvent::Crashed {
             tab_id: info.tab_id,
-            reason: tr("приватный процесс остановился, обновите вкладку", "the private process stopped, reload the tab").into(),
+            reason: tr(
+                "приватный процесс остановился, обновите вкладку",
+                "the private process stopped, reload the tab",
+            )
+            .into(),
         }));
         self.shutdown();
     }
@@ -256,17 +349,20 @@ impl PrivateWorkerProxy {
                 let _ = write_packet(&mut proc.stdin, FRAME_KIND_CMD, &bytes);
             }
             drop(proc.stdin);
-            let deadline = Instant::now() + Duration::from_millis(400);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = proc.child.try_wait() {
-                    break;
+            if let Some(mut child) = proc.child {
+                let deadline = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                thread::sleep(Duration::from_millis(10));
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
         }
         self.slots.clear();
+        self.worker_views.clear();
         self.frames.clear();
         self.scroll_positions.clear();
         self.ime_areas.clear();
@@ -274,6 +370,9 @@ impl PrivateWorkerProxy {
         self.dialog = None;
         self.select = None;
         self.file_picker = None;
+        self.answered_dialog_id = None;
+        self.answered_select_id = None;
+        self.answered_file_picker_id = None;
         self.find_waiters.clear();
         self.script_waiters.clear();
         self.pending_activity = false;
@@ -295,7 +394,9 @@ impl PrivateWorkerProxy {
     }
 
     pub(crate) fn worker_pid(&self) -> Option<u32> {
-        self.process.as_ref().map(|p| p.child.id())
+        self.process
+            .as_ref()
+            .and_then(|p| p.child.as_ref().map(Child::id))
     }
 
     pub(crate) fn pause_media(&mut self, tab_id: u64) {
@@ -353,7 +454,10 @@ impl PrivateWorkerProxy {
     }
 
     pub(crate) fn has_pending_activity(&self) -> bool {
-        !self.events.is_empty() || (self.process.is_some() && self.pending_activity)
+        !self.events.is_empty()
+            || self.process.as_ref().is_some_and(|p| {
+                self.pending_activity || p.latest_frames.lock().is_ok_and(|f| !f.is_empty())
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -370,8 +474,9 @@ impl PrivateWorkerProxy {
     ) {
         let w = width.max(64);
         let h = height.max(64);
+        let internal = is_internal_url(url);
         // Without a worker the tab stays empty: the normal engine must never load a private page.
-        let failed = !is_internal_url(url) && !self.ensure_started();
+        let failed = !internal && !self.ensure_started();
         if failed {
             self.report_start_failure(tab_id);
         }
@@ -383,13 +488,19 @@ impl PrivateWorkerProxy {
                 width: w,
                 height: h,
                 js_enabled,
-                loaded: failed || is_internal_url(url),
+                loaded: failed || internal,
                 renderer,
                 private: true,
             },
         );
         self.frames.remove(&tab_id);
-        if self.process.is_some() {
+        if let Some(proc) = &self.process
+            && let Ok(mut pending) = proc.latest_frames.lock()
+        {
+            pending.remove(&tab_id);
+        }
+        if !internal && self.process.is_some() {
+            self.worker_views.insert(tab_id);
             self.send(WorkerCommand::CreateView {
                 tab_id,
                 url: url.to_string(),
@@ -400,6 +511,8 @@ impl PrivateWorkerProxy {
                 renderer: renderer.into(),
                 early_content: early_content.iter().map(WireInjection::from).collect(),
             });
+        } else if internal && self.worker_views.remove(&tab_id) && self.process.is_some() {
+            self.send(WorkerCommand::DestroyView { tab_id });
         }
     }
 
@@ -430,6 +543,7 @@ impl PrivateWorkerProxy {
                 private: true,
             },
         );
+        self.worker_views.insert(tab_id);
         self.send(WorkerCommand::AcceptNewView { opener_id, tab_id });
         true
     }
@@ -437,9 +551,26 @@ impl PrivateWorkerProxy {
     pub(crate) fn destroy_view(&mut self, tab_id: u64) {
         self.slots.remove(&tab_id);
         self.frames.remove(&tab_id);
+        if let Some(proc) = &self.process
+            && let Ok(mut pending) = proc.latest_frames.lock()
+        {
+            pending.remove(&tab_id);
+        }
         self.scroll_positions.remove(&tab_id);
         self.ime_areas.remove(&tab_id);
-        if self.process.is_some() {
+        if self.context_menu.as_ref().is_some_and(|m| m.tab_id == tab_id) {
+            self.context_menu = None;
+        }
+        if self.dialog.as_ref().is_some_and(|d| d.tab_id == tab_id) {
+            self.dialog = None;
+        }
+        if self.select.as_ref().is_some_and(|s| s.tab_id == tab_id) {
+            self.select = None;
+        }
+        if self.file_picker.as_ref().is_some_and(|f| f.tab_id == tab_id) {
+            self.file_picker = None;
+        }
+        if self.worker_views.remove(&tab_id) && self.process.is_some() {
             self.send(WorkerCommand::DestroyView { tab_id });
         }
     }
@@ -460,18 +591,23 @@ impl PrivateWorkerProxy {
         info.renderer = renderer;
         if is_internal_url(url) {
             self.frames.remove(&tab_id);
-            if self.process.is_some() {
+            if let Some(proc) = &self.process
+                && let Ok(mut pending) = proc.latest_frames.lock()
+            {
+                pending.remove(&tab_id);
+            }
+            if self.worker_views.remove(&tab_id) && self.process.is_some() {
                 self.send(WorkerCommand::DestroyView { tab_id });
             }
             return;
         }
         let (w, h, js_enabled) = (info.width, info.height, info.js_enabled);
-        let was_stopped = self.process.is_none();
         if !self.ensure_started() {
             self.report_start_failure(tab_id);
             return;
         }
-        if was_stopped {
+        if !self.worker_views.contains(&tab_id) {
+            self.worker_views.insert(tab_id);
             self.send(WorkerCommand::CreateView {
                 tab_id,
                 url: url.to_string(),
@@ -509,7 +645,10 @@ impl PrivateWorkerProxy {
     }
 
     pub(crate) fn open_as_page(&mut self, tab_id: u64, url: &str) {
-        self.send(WorkerCommand::OpenAsPage { tab_id, url: url.to_string() });
+        self.send(WorkerCommand::OpenAsPage {
+            tab_id,
+            url: url.to_string(),
+        });
     }
 
     pub(crate) fn go_back(&mut self, tab_id: u64) {
@@ -565,6 +704,13 @@ impl PrivateWorkerProxy {
         }
     }
 
+    pub(crate) fn set_ram_budget_mib(&mut self, budget_mib: Option<u64>) {
+        self.ram_budget_mib = budget_mib;
+        if self.process.is_some() {
+            self.send(WorkerCommand::SetRamBudget { mib: budget_mib });
+        }
+    }
+
     pub(crate) fn set_js_enabled(&mut self, tab_id: u64, enabled: bool) {
         if let Some(info) = self.slots.get_mut(&tab_id) {
             info.js_enabled = enabled;
@@ -583,6 +729,11 @@ impl PrivateWorkerProxy {
         }
         // Evict large uncompressed RGBA frame buffers for hidden private tabs immediately.
         self.frames.retain(|id, _| filtered.contains(id));
+        if let Some(proc) = &self.process
+            && let Ok(mut pending) = proc.latest_frames.lock()
+        {
+            pending.retain(|id, _| filtered.contains(id));
+        }
         self.visible_ids = filtered.clone();
         if self.process.is_some() {
             self.send(WorkerCommand::SetVisibleViews {
@@ -633,13 +784,23 @@ impl PrivateWorkerProxy {
         self.next_find_id += 1;
         let (tx, rx) = mpsc::channel();
         self.script_waiters.insert(request_id, tx);
-        self.send(WorkerCommand::RunPageScript { request_id, tab_id, source });
+        self.send(WorkerCommand::RunPageScript {
+            request_id,
+            tab_id,
+            source,
+        });
         Some(rx)
     }
 
     pub(crate) fn clear_http_cache(&mut self) {
         if self.process.is_some() {
             self.send(WorkerCommand::ClearHttpCache);
+        }
+    }
+
+    pub(crate) fn clear_site_data(&mut self) {
+        if self.process.is_some() {
+            self.send(WorkerCommand::ClearSiteData);
         }
     }
 
@@ -663,6 +824,10 @@ impl PrivateWorkerProxy {
     }
 
     pub(crate) fn respond_to_page_dialog(&mut self, id: u64, response: PageDialogResponse) {
+        let Some(worker_id) = untag_private_control_id(id) else {
+            return;
+        };
+        self.answered_dialog_id = Some(id);
         if self.dialog.as_ref().is_some_and(|d| d.id == id) {
             self.dialog = None;
         }
@@ -670,27 +835,52 @@ impl PrivateWorkerProxy {
             PageDialogResponse::Accept(v) => (true, v),
             PageDialogResponse::Cancel => (false, String::new()),
         };
-        self.send(WorkerCommand::RespondDialog { id, accept, value });
+        self.send(WorkerCommand::RespondDialog {
+            id: worker_id,
+            accept,
+            value,
+        });
     }
 
     pub(crate) fn respond_to_page_select(&mut self, id: u64, selection: Option<Vec<usize>>) {
+        let Some(worker_id) = untag_private_control_id(id) else {
+            return;
+        };
+        self.answered_select_id = Some(id);
         if self.select.as_ref().is_some_and(|s| s.id == id) {
             self.select = None;
         }
-        self.send(WorkerCommand::RespondSelect { id, selection });
+        self.send(WorkerCommand::RespondSelect {
+            id: worker_id,
+            selection,
+        });
     }
 
     pub(crate) fn respond_to_file_picker(&mut self, id: u64, paths: Option<Vec<PathBuf>>) {
+        let Some(worker_id) = untag_private_control_id(id) else {
+            return;
+        };
+        self.answered_file_picker_id = Some(id);
         if self.file_picker.as_ref().is_some_and(|f| f.id == id) {
             self.file_picker = None;
         }
-        self.send(WorkerCommand::RespondFilePicker { id, paths });
+        self.send(WorkerCommand::RespondFilePicker {
+            id: worker_id,
+            paths,
+        });
     }
 
     pub(crate) fn poll(&mut self) {
         let mut closed = false;
         let mut incoming = Vec::new();
         if let Some(proc) = &self.process {
+            if let Ok(mut pending_frames) = proc.latest_frames.lock() {
+                for (tab_id, frame) in pending_frames.drain() {
+                    if self.slots.contains_key(&tab_id) && self.worker_views.contains(&tab_id) {
+                        self.frames.insert(tab_id, frame);
+                    }
+                }
+            }
             loop {
                 match proc.rx.try_recv() {
                     Ok(pkt) => incoming.push(pkt),
@@ -704,11 +894,6 @@ impl PrivateWorkerProxy {
         }
         for pkt in incoming {
             match pkt {
-                IncomingPacket::Frame { tab_id, frame } => {
-                    if self.slots.contains_key(&tab_id) {
-                        self.frames.insert(tab_id, frame);
-                    }
-                }
                 IncomingPacket::Message(WorkerMessage::Events(wire_events)) => {
                     for wire in wire_events {
                         let ev: EngineEvent = wire.into();
@@ -775,62 +960,110 @@ impl PrivateWorkerProxy {
                         y: m.y,
                         link_url: m.link_url,
                     });
-                    self.dialog = dialog.map(|d| PageDialog {
-                        id: d.id,
-                        tab_id: d.tab_id,
-                        message: d.message,
-                        kind: match d.kind {
-                            WireDialogKind::Alert => PageDialogKind::Alert,
-                            WireDialogKind::Confirm => PageDialogKind::Confirm,
-                            WireDialogKind::Prompt { default } => {
-                                PageDialogKind::Prompt { default }
+                    match dialog {
+                        Some(d) => {
+                            let tagged_id = tag_private_control_id(d.id);
+                            if self.answered_dialog_id == Some(tagged_id) {
+                                self.dialog = None;
+                            } else {
+                                self.answered_dialog_id = None;
+                                self.dialog = Some(PageDialog {
+                                    id: tagged_id,
+                                    tab_id: d.tab_id,
+                                    message: d.message,
+                                    kind: match d.kind {
+                                        WireDialogKind::Alert => PageDialogKind::Alert,
+                                        WireDialogKind::Confirm => PageDialogKind::Confirm,
+                                        WireDialogKind::Prompt { default } => {
+                                            PageDialogKind::Prompt { default }
+                                        }
+                                    },
+                                });
                             }
-                        },
-                    });
-                    self.select = select.map(|s| PageSelect {
-                        id: s.id,
-                        tab_id: s.tab_id,
-                        x: s.x,
-                        y: s.y,
-                        width: s.width,
-                        height: s.height,
-                        items: s
-                            .items
-                            .into_iter()
-                            .map(|item| match item {
-                                WireSelectItem::Option(o) => PageSelectItem::Option(PageSelectOption {
-                                    id: o.id,
-                                    label: o.label,
-                                    disabled: o.disabled,
-                                }),
-                                WireSelectItem::Group { label, options } => PageSelectItem::Group {
-                                    label,
-                                    options: options
+                        }
+                        None => {
+                            self.dialog = None;
+                            self.answered_dialog_id = None;
+                        }
+                    }
+                    match select {
+                        Some(s) => {
+                            let tagged_id = tag_private_control_id(s.id);
+                            if self.answered_select_id == Some(tagged_id) {
+                                self.select = None;
+                            } else {
+                                self.answered_select_id = None;
+                                self.select = Some(PageSelect {
+                                    id: tagged_id,
+                                    tab_id: s.tab_id,
+                                    x: s.x,
+                                    y: s.y,
+                                    width: s.width,
+                                    height: s.height,
+                                    items: s
+                                        .items
                                         .into_iter()
-                                        .map(|o| PageSelectOption {
-                                            id: o.id,
-                                            label: o.label,
-                                            disabled: o.disabled,
+                                        .map(|item| match item {
+                                            WireSelectItem::Option(o) => {
+                                                PageSelectItem::Option(PageSelectOption {
+                                                    id: o.id,
+                                                    label: o.label,
+                                                    disabled: o.disabled,
+                                                })
+                                            }
+                                            WireSelectItem::Group { label, options } => {
+                                                PageSelectItem::Group {
+                                                    label,
+                                                    options: options
+                                                        .into_iter()
+                                                        .map(|o| PageSelectOption {
+                                                            id: o.id,
+                                                            label: o.label,
+                                                            disabled: o.disabled,
+                                                        })
+                                                        .collect(),
+                                                }
+                                            }
                                         })
                                         .collect(),
-                                },
-                            })
-                            .collect(),
-                        selected: s.selected,
-                        multiple: s.multiple,
-                    });
-                    self.file_picker = file_picker.map(|f| PageFilePicker {
-                        id: f.id,
-                        tab_id: f.tab_id,
-                        extensions: f.extensions,
-                        current_paths: f.current_paths,
-                        multiple: f.multiple,
-                        directory: f.directory,
-                    });
+                                    selected: s.selected,
+                                    multiple: s.multiple,
+                                });
+                            }
+                        }
+                        None => {
+                            self.select = None;
+                            self.answered_select_id = None;
+                        }
+                    }
+                    match file_picker {
+                        Some(f) => {
+                            let tagged_id = tag_private_control_id(f.id);
+                            if self.answered_file_picker_id == Some(tagged_id) {
+                                self.file_picker = None;
+                            } else {
+                                self.answered_file_picker_id = None;
+                                self.file_picker = Some(PageFilePicker {
+                                    id: tagged_id,
+                                    tab_id: f.tab_id,
+                                    extensions: f.extensions,
+                                    current_paths: f.current_paths,
+                                    multiple: f.multiple,
+                                    directory: f.directory,
+                                });
+                            }
+                        }
+                        None => {
+                            self.file_picker = None;
+                            self.answered_file_picker_id = None;
+                        }
+                    }
                 }
                 IncomingPacket::Message(WorkerMessage::Ready) => {}
                 #[cfg(windows)]
-                IncomingPacket::Message(WorkerMessage::FrameShm { .. } | WorkerMessage::ReleaseShm { .. }) => {}
+                IncomingPacket::Message(
+                    WorkerMessage::FrameShm { .. } | WorkerMessage::ReleaseShm { .. },
+                ) => {}
                 IncomingPacket::Closed => closed = true,
             }
         }
