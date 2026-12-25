@@ -56,7 +56,20 @@ fn braces(tokens: &[Token], start: usize) -> Option<(usize, usize)> {
 
 /// `text` as a string literal.
 fn quoted(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn is_word(token: &Token, word: &str) -> bool {
@@ -94,7 +107,32 @@ pub fn with_theme(source: &str, preset: &str) -> Result<String, Vec<LangDiagnost
     let mut result = source.to_owned();
     match range(source)? {
         Some(old) => result.replace_range(old, theme),
-        None => result.insert_str(0, &format!("{theme}\n\n")),
+        None => {
+            let tokens = tokenize(source)?;
+            let mut idx = 0;
+            let mut after_imports = 0;
+            while idx + 1 < tokens.len()
+                && tokens[idx].kind == TokenKind::Import
+                && matches!(tokens[idx + 1].kind, TokenKind::Str(_))
+            {
+                after_imports = tokens[idx + 1].range.end;
+                idx += 2;
+            }
+            if after_imports == 0 {
+                result.insert_str(0, &format!("{theme}\n\n"));
+            } else {
+                let line_end = result[after_imports..]
+                    .find('\n')
+                    .map_or(result.len(), |off| after_imports + off + 1);
+                if line_end == result.len() && !result.ends_with('\n') {
+                    result.push('\n');
+                }
+                let insert_at = result[after_imports..]
+                    .find('\n')
+                    .map_or(result.len(), |off| after_imports + off + 1);
+                result.insert_str(insert_at, &format!("\n{theme}\n\n"));
+            }
+        }
     }
     Ok(result)
 }
@@ -117,7 +155,8 @@ fn value(tokens: &[Token], open: usize, close: usize, key: &str) -> Option<Range
             TokenKind::RParen | TokenKind::RBracket => depth -= 1,
             _ => {}
         }
-        let next_field = tokens[at + 1].kind == TokenKind::Comma || tokens[at + 2].kind == TokenKind::Colon;
+        let next_field = tokens.get(at + 1).is_some_and(|t| t.kind == TokenKind::Comma)
+            || tokens.get(at + 2).is_some_and(|t| t.kind == TokenKind::Colon);
         depth == 0 && (at + 1 == close || next_field)
     })?;
     Some(tokens[at + 2].range.start..tokens[end].range.end)
@@ -139,6 +178,12 @@ fn with_fields(source: &str, keyword: Keyword, fields: &[(&str, String)]) -> Res
         match found {
             Some((_, open, _)) => {
                 let at = tokens[open].range.end;
+                let next = source[at..].chars().next();
+                if next == Some('}') {
+                    missing.push('\n');
+                } else if next.is_some_and(|ch| !ch.is_whitespace()) {
+                    missing.push_str("\n    ");
+                }
                 edits.push((at..at, missing));
             }
             None => {
@@ -236,15 +281,177 @@ pub fn without_system_themes(source: &str) -> Edited {
     Ok(result)
 }
 
-/// Token positions of the declarations that start with `word` and a name: `(start, last)`.
+/// Token positions of top-level declarations starting with `word` and a name expression: `(start, last)`.
+/// Guaranteed to be strictly sorted and non-overlapping.
 fn declarations(tokens: &[Token], word: &str) -> Vec<(usize, usize)> {
-    (0..tokens.len())
-        .filter(|&at| is_word(&tokens[at], word) && matches!(tokens[at + 1].kind, TokenKind::Str(_) | TokenKind::Ident(_)))
-        .map(|at| match tokens[at + 2].kind {
-            TokenKind::LBrace => (at, braces(tokens, at).map_or(at + 1, |(_, close)| close)),
-            _ => (at, at + 1),
-        })
-        .collect()
+    let mut found = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let kind = &tokens[i].kind;
+        if brace_depth == 0
+            && paren_depth == 0
+            && bracket_depth == 0
+            && !is_continuation_prev(i.checked_sub(1).and_then(|p| tokens.get(p)))
+        {
+            if is_word(&tokens[i], word)
+                && tokens.get(i + 1).is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Str(_)
+                            | TokenKind::Ident(_)
+                            | TokenKind::LBracket
+                            | TokenKind::LParen
+                    )
+                })
+            {
+                let name_end = scan_name_expr_end(tokens, i + 1);
+                let last = if tokens
+                    .get(name_end + 1)
+                    .is_some_and(|t| t.kind == TokenKind::LBrace)
+                {
+                    braces(tokens, name_end + 1).map_or(name_end, |(_, close)| close)
+                } else {
+                    name_end
+                };
+                found.push((i, last));
+                i = last + 1;
+                continue;
+            }
+            // Skip `search <expr> [=> <expr>]` so a constant named `workspace` as its target
+            // is not mistaken for a `workspace` declaration.
+            if word != "search"
+                && is_word(&tokens[i], "search")
+                && tokens.get(i + 1).is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Str(_)
+                            | TokenKind::Ident(_)
+                            | TokenKind::LBracket
+                            | TokenKind::LParen
+                    )
+                })
+            {
+                let mut end = scan_name_expr_end(tokens, i + 1);
+                if tokens
+                    .get(end + 1)
+                    .is_some_and(|t| t.kind == TokenKind::FatArrow)
+                    && end + 2 < tokens.len()
+                {
+                    end = scan_name_expr_end(tokens, end + 2);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        match kind {
+            TokenKind::LBrace => brace_depth += 1,
+            TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            TokenKind::LParen => paren_depth += 1,
+            TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+            TokenKind::LBracket => bracket_depth += 1,
+            TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    found
+}
+
+/// Whether `prev` means the current token is part of an existing statement/expression rather than
+/// the start of a new top-level declaration.
+fn is_continuation_prev(prev: Option<&Token>) -> bool {
+    let Some(prev) = prev else { return false };
+    matches!(
+        prev.kind,
+        TokenKind::Let
+            | TokenKind::Eq
+            | TokenKind::Colon
+            | TokenKind::Dot
+            | TokenKind::FatArrow
+            | TokenKind::Comma
+            | TokenKind::Plus
+            | TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Not
+            | TokenKind::Bang
+            | TokenKind::EqEq
+            | TokenKind::BangEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::Import
+            | TokenKind::Blocklist
+            | TokenKind::Theme
+            | TokenKind::Bind
+            | TokenKind::On
+            | TokenKind::Where
+    )
+}
+
+/// Scan a declaration's name expression starting at `start` (handling multi-token expressions like
+/// `"a" + "b"`, `("a")`, or `a.b`) and return the inclusive index of its last token.
+fn scan_name_expr_end(tokens: &[Token], start: usize) -> usize {
+    let mut j = start;
+    let mut last = start;
+    while j < tokens.len() {
+        match tokens[j].kind {
+            TokenKind::LParen => {
+                let mut depth = 1usize;
+                let mut k = j + 1;
+                while k < tokens.len() && depth > 0 {
+                    match tokens[k].kind {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                last = k.min(tokens.len().saturating_sub(1));
+                j = last + 1;
+            }
+            TokenKind::LBracket => {
+                let mut depth = 1usize;
+                let mut k = j + 1;
+                while k < tokens.len() && depth > 0 {
+                    match tokens[k].kind {
+                        TokenKind::LBracket => depth += 1,
+                        TokenKind::RBracket => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                last = k.min(tokens.len().saturating_sub(1));
+                j = last + 1;
+            }
+            TokenKind::Eof | TokenKind::LBrace => break,
+            _ => {
+                last = j;
+                j += 1;
+            }
+        }
+        if tokens
+            .get(j)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Plus | TokenKind::Dot))
+        {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    last
 }
 
 /// Write the workspaces in which `after` differs from `before`, those now in use.
@@ -375,7 +582,7 @@ pub fn with_site_css(source: &str, host: &str, css: &str) -> Edited {
     let css = css.trim_matches(['\n', '\r']).trim_end();
     // Three quotes would end the string, so such text is written with escapes.
     let text = if css.contains("\"\"\"") {
-        quoted(css).replace("\r", "").replace('\n', "\\n").replace('\t', "\\t")
+        quoted(css)
     } else {
         format!("\"\"\"\n{css}\n\"\"\"")
     };
@@ -443,7 +650,19 @@ pub fn with_limits(source: &str, before: Limits, after: Limits) -> Result<String
             && is(at - 1, "idle")
             && tokens[at].kind == TokenKind::LParen
     }) {
-        result.replace_range(tokens[at + 1].range.clone(), &format!("{}m", after.2));
+        let mut depth = 1usize;
+        if let Some(close) = (at + 1..tokens.len()).find(|&idx| {
+            match tokens[idx].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        }) {
+            let inner_start = tokens[at].range.end;
+            let inner_end = tokens[close].range.start;
+            result.replace_range(inner_start..inner_end, &format!("{}m", after.2));
+        }
     }
     Ok(result)
 }
@@ -605,5 +824,66 @@ mod tests {
         let edited = with_import(source, "packs/a.wbl").unwrap();
         assert_eq!(imports(&edited), ["packs/a.wbl"]);
         assert_eq!(without_import(&edited, "packs/a.wbl").unwrap(), source);
+    }
+
+    #[test]
+    fn workspaces_with_complex_contexts_and_multi_token_names_never_panic_or_corrupt() {
+        let source = concat!(
+            "let workspace = \"Work\"\n",
+            "let s = \"https://s.test/?q=%s\"\n",
+            "search s\n",
+            "workspace workspace { color: #112233 }\n",
+            "bind \"Ctrl+1\" => { workspace.open(\"Work\") }\n",
+            "workspace \"Home\" + \" 2\" { color: #223344 }\n",
+        );
+        let before = WoobleRuntime::compile(source).unwrap().workspaces().to_vec();
+        assert_eq!(before.len(), 2);
+
+        let after = vec![
+            WorkspaceConfig {
+                name: "Line1\nLine2\r\tTab".into(),
+                color: Some(wooble_types::Color::rgb(0xaa, 0xbb, 0xcc)),
+            },
+        ];
+        let edited = with_workspaces(source, &before, &after).unwrap();
+        let rt = WoobleRuntime::compile(&edited).unwrap_or_else(|e| panic!("{e:?}\n{edited}"));
+        assert_eq!(rt.workspaces(), after.as_slice());
+        assert!(edited.contains("bind \"Ctrl+1\" => { workspace.open(\"Work\") }"));
+        assert!(edited.contains("let workspace = \"Work\""));
+    }
+
+    #[test]
+    fn compact_blocks_multi_token_idle_and_theme_after_imports_work() {
+        // Compact `memory {ram_budget: 512mb}` and empty `memory {}`.
+        for compact in ["memory {ram_budget: 512mb}", "memory {}"] {
+            let edited = with_limits(compact, (None, 0, 0), (Some(1024), 8, 10)).unwrap();
+            let rt = WoobleRuntime::compile(&edited).unwrap_or_else(|e| panic!("{e:?}\n{edited}"));
+            assert_eq!(rt.memory_policy().ram_budget_mib, Some(1024));
+            assert_eq!(rt.memory_policy().max_active_tabs, 8);
+        }
+
+        // Multi-token and empty `tab.idle(...)` expressions.
+        for idle in [
+            "memory { hibernate_after: 3m }\non tab.idle((3m)) { tab.hibernate() }\n",
+            "memory { hibernate_after: 3m }\non tab.idle() { tab.hibernate() }\n",
+        ] {
+            let edited = with_limits(idle, (Some(512), 4, 3), (Some(512), 4, 15)).unwrap();
+            assert!(edited.contains("on tab.idle(15m)"), "{edited}");
+            WoobleRuntime::compile(&edited).unwrap_or_else(|e| panic!("{e:?}\n{edited}"));
+        }
+
+        // `with_theme` inserts after leading `import` lines rather than before them.
+        let source = "import \"packs/a.wbl\"\nimport \"packs/b.wbl\"\nbind \"Ctrl+J\" => tabs.new()\n";
+        let preset = "theme \"fresh\" {\n    bg: #ffffff\n}\n";
+        let themed = with_theme(source, preset).unwrap();
+        let import_end = themed.rfind("import \"packs/b.wbl\"").unwrap();
+        let theme_pos = themed.find("theme \"fresh\"").unwrap();
+        assert!(theme_pos > import_end, "{themed}");
+
+        // `\r` is preserved when writing `with_site_css` containing `"""`.
+        let cr_css = "a { content: \"\"\"\" }\r\nb { color: red }";
+        let edited = with_site_css("", "a.test", cr_css).unwrap();
+        assert!(edited.contains("\\r"), "{edited}");
+        WoobleRuntime::compile(&edited).unwrap_or_else(|e| panic!("{e:?}\n{edited}"));
     }
 }

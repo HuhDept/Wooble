@@ -1,8 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use wooble_types::LangDiagnostic;
 
@@ -11,6 +12,21 @@ use crate::parser;
 
 /// Maximum generic cosmetic selectors retained per list so Stylo CSS matching stays fast.
 const MAX_GENERIC_COSMETIC_SELECTORS: usize = 320;
+
+/// Maximum size for imported `.wbl` modules (2 MiB).
+const MAX_MODULE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum size for blocklist files (32 MiB).
+const MAX_BLOCKLIST_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum nested import chain depth.
+const MAX_IMPORT_DEPTH: usize = 32;
+
+/// Maximum total `import` / `blocklist` directives processed in a single load to prevent DAG bombs.
+const MAX_TOTAL_IMPORTS: usize = 128;
+
+/// Monotonic sequence counter for collision-free temporary cache files within a process.
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Built-in high-precision cosmetic ad-container selectors (zero false positives, fast Stylo match).
 const BUILTIN_COSMETIC_SELECTORS: &[&str] = &[
@@ -228,22 +244,40 @@ impl CosmeticRules {
     }
 
     /// Generate a pure CSS `UserStyleSheet` hiding matched ad/tracker containers for `host`.
+    #[cfg(test)]
     pub(super) fn css_for_host(&self, host: &str, include_builtins: bool) -> Option<String> {
+        Self::css_for_host_combined(self, None, host, include_builtins)
+    }
+
+    /// Generate a combined pure CSS `UserStyleSheet` from `self` and an optional `secondary` rule set,
+    /// merging `domain_allow` exceptions from both so exceptions in either list suppress rules in both
+    /// as well as built-in cosmetic selectors.
+    pub(super) fn css_for_host_combined(
+        &self,
+        secondary: Option<&Self>,
+        host: &str,
+        include_builtins: bool,
+    ) -> Option<String> {
         let host = host.trim().trim_end_matches('.');
-        if host.is_empty() || host == "localhost" || host == "127.0.0.1" {
+        if host.is_empty() {
             return None;
         }
         let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower == "127.0.0.1" {
+            return None;
+        }
         let suffixes: Vec<&str> = std::iter::successors(Some(lower.as_str()), |h| {
             h.split_once('.').map(|(_, parent)| parent)
         })
         .collect();
 
         let mut excluded: HashSet<&str> = HashSet::new();
-        for suffix in &suffixes {
-            if let Some(allowed) = self.domain_allow.get(*suffix) {
-                for sel in allowed {
-                    excluded.insert(sel.as_str());
+        for rules in std::iter::once(self).chain(secondary) {
+            for suffix in &suffixes {
+                if let Some(allowed) = rules.domain_allow.get(*suffix) {
+                    for sel in allowed {
+                        excluded.insert(sel.as_str());
+                    }
                 }
             }
         }
@@ -260,18 +294,22 @@ impl CosmeticRules {
                 }
             }
         }
-        for sel in &self.generic {
-            let s = sel.as_str();
-            if !excluded.contains(s) && seen.insert(s) {
-                selectors.push(s);
+        for rules in std::iter::once(self).chain(secondary) {
+            for sel in &rules.generic {
+                let s = sel.as_str();
+                if !excluded.contains(s) && seen.insert(s) {
+                    selectors.push(s);
+                }
             }
         }
-        for suffix in &suffixes {
-            if let Some(specific) = self.domain_hide.get(*suffix) {
-                for sel in specific {
-                    let s = sel.as_str();
-                    if !excluded.contains(s) && seen.insert(s) {
-                        selectors.push(s);
+        for rules in std::iter::once(self).chain(secondary) {
+            for suffix in &suffixes {
+                if let Some(specific) = rules.domain_hide.get(*suffix) {
+                    for sel in specific {
+                        let s = sel.as_str();
+                        if !excluded.contains(s) && seen.insert(s) {
+                            selectors.push(s);
+                        }
                     }
                 }
             }
@@ -324,8 +362,30 @@ impl DomainRules {
                 })
     }
 
-    pub(super) fn cosmetic_css(&self, host: &str, include_builtins: bool) -> Option<String> {
-        self.cosmetic.css_for_host(host, include_builtins)
+    pub(super) fn allows(&self, host: &str) -> bool {
+        if self.allowed.len() == 0 {
+            return false;
+        }
+        let host = host.trim_end_matches('.');
+        let normalized;
+        let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            normalized = host.to_ascii_lowercase();
+            normalized.as_str()
+        } else {
+            host
+        };
+        std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, parent)| parent))
+            .any(|suffix| self.allowed.contains(suffix))
+    }
+
+    pub(super) fn combined_cosmetic_css(
+        &self,
+        other: &Self,
+        host: &str,
+        include_builtins: bool,
+    ) -> Option<String> {
+        self.cosmetic
+            .css_for_host_combined(Some(&other.cosmetic), host, include_builtins)
     }
 
     pub(super) fn blocked_count(&self) -> usize {
@@ -366,6 +426,37 @@ struct DomainRulesBuilder {
     domain_allow: BTreeMap<String, BTreeSet<String>>,
 }
 
+enum CosmeticLine<'a> {
+    Extended,
+    Exception { domains: &'a str, selector: &'a str },
+    Hide { domains: &'a str, selector: &'a str },
+}
+
+/// Split a cosmetic / extended ABP/uBO/AdGuard rule at the first `#` separator.
+/// Checks extended rules (`#?#`, `#$#`, `#@?#`, `#@$#`, `#%#`, `#@%#`, `#@$?#`, `#$?#`)
+/// and respects whichever of `##` or `#@#` occurs first.
+fn split_cosmetic_rule(line: &str) -> Option<CosmeticLine<'_>> {
+    let hash = line.find('#')?;
+    let domains = &line[..hash];
+    let rest = &line[hash..];
+    // Inline `# comment` after hosts-file entries always has whitespace before `#`.
+    if !domains.is_empty() && domains.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    for prefix in ["#@$?#", "#@?#", "#@$#", "#@%#", "#$?#", "#?#", "#$#", "#%#"] {
+        if rest.starts_with(prefix) {
+            return Some(CosmeticLine::Extended);
+        }
+    }
+    if let Some(selector) = rest.strip_prefix("#@#") {
+        return Some(CosmeticLine::Exception { domains, selector });
+    }
+    if let Some(selector) = rest.strip_prefix("##") {
+        return Some(CosmeticLine::Hide { domains, selector });
+    }
+    None
+}
+
 impl DomainRulesBuilder {
     fn add(&mut self, source: &str) {
         for line in source.lines() {
@@ -373,47 +464,72 @@ impl DomainRulesBuilder {
             if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
                 continue;
             }
-            // Cosmetic exception rule: `domain.com#@#selector`
-            if let Some((domains_part, selector)) = line.split_once("#@#") {
-                if is_safe_cosmetic_selector(selector) {
-                    let sel = selector.trim();
-                    for raw_domain in domains_part.split(',') {
-                        let d = raw_domain.trim().trim_start_matches('~');
-                        if is_valid_domain(d) {
-                            self.domain_allow
-                                .entry(d.to_ascii_lowercase())
-                                .or_default()
-                                .insert(sel.to_string());
-                        }
-                    }
-                }
-                continue;
-            }
-            // Cosmetic hiding rule: `##selector` or `domain.com,other.org##selector`
-            if let Some((domains_part, selector)) = line.split_once("##") {
-                if is_safe_cosmetic_selector(selector) {
-                    let sel = selector.trim();
-                    if domains_part.is_empty() {
-                        if self.generic_cosmetic.len() < MAX_GENERIC_COSMETIC_SELECTORS
-                            && is_fast_generic_selector(sel)
-                        {
-                            self.generic_cosmetic.insert(sel.to_string());
-                        }
-                    } else {
-                        for raw_domain in domains_part.split(',') {
-                            let d = raw_domain.trim();
-                            if let Some(negated) = d.strip_prefix('~') {
-                                if is_valid_domain(negated) {
+            if let Some(cosmetic_line) = split_cosmetic_rule(line) {
+                match cosmetic_line {
+                    CosmeticLine::Extended => {}
+                    CosmeticLine::Exception { domains, selector } => {
+                        if is_safe_cosmetic_selector(selector) {
+                            let sel = selector.trim();
+                            for raw_domain in domains.split(',') {
+                                let d = raw_domain.trim();
+                                // Skip negated domains in `#@#` (`~example.com#@#.ad` excludes `example.com`
+                                // from the exception rather than allowlisting it).
+                                if d.starts_with('~') {
+                                    continue;
+                                }
+                                if is_valid_domain(d) {
                                     self.domain_allow
-                                        .entry(negated.to_ascii_lowercase())
+                                        .entry(d.to_ascii_lowercase())
                                         .or_default()
                                         .insert(sel.to_string());
                                 }
-                            } else if is_valid_domain(d) {
-                                self.domain_hide
-                                    .entry(d.to_ascii_lowercase())
-                                    .or_default()
-                                    .insert(sel.to_string());
+                            }
+                        }
+                    }
+                    CosmeticLine::Hide { domains, selector } => {
+                        if is_safe_cosmetic_selector(selector) {
+                            let sel = selector.trim();
+                            if domains.is_empty() {
+                                if self.generic_cosmetic.len() < MAX_GENERIC_COSMETIC_SELECTORS
+                                    && is_fast_generic_selector(sel)
+                                {
+                                    self.generic_cosmetic.insert(sel.to_string());
+                                }
+                            } else {
+                                let mut saw_positive = false;
+                                let mut added_negated = false;
+                                for raw_domain in domains.split(',') {
+                                    let d = raw_domain.trim();
+                                    if d.is_empty() {
+                                        continue;
+                                    }
+                                    if let Some(negated) = d.strip_prefix('~') {
+                                        if is_valid_domain(negated) {
+                                            added_negated = true;
+                                            self.domain_allow
+                                                .entry(negated.to_ascii_lowercase())
+                                                .or_default()
+                                                .insert(sel.to_string());
+                                        }
+                                    } else {
+                                        saw_positive = true;
+                                        if is_valid_domain(d) {
+                                            self.domain_hide
+                                                .entry(d.to_ascii_lowercase())
+                                                .or_default()
+                                                .insert(sel.to_string());
+                                        }
+                                    }
+                                }
+                                // Negated-only hiding rule (`~example.com##.ad`) applies generically
+                                // everywhere except the excluded domains.
+                                if !saw_positive
+                                    && added_negated
+                                    && self.generic_cosmetic.len() < MAX_GENERIC_COSMETIC_SELECTORS
+                                    && is_fast_generic_selector(sel)
+                                {
+                                    self.generic_cosmetic.insert(sel.to_string());
+                                }
                             }
                         }
                     }
@@ -423,27 +539,36 @@ impl DomainRulesBuilder {
             if line.starts_with('#') {
                 continue;
             }
-            let (set, domain) = match line {
-                l if l.starts_with("@@||") => (&mut self.allowed, extract_abp_domain(&l[4..])),
-                l if l.starts_with("||") => match l[2..].split_once("^$") {
-                    Some((domain, "third-party" | "3p")) => (&mut self.third_party, Some(domain)),
-                    _ => (&mut self.blocked, extract_abp_domain(&l[2..])),
-                },
-                l => {
-                    let mut words = l.split('#').next().unwrap_or("").split_whitespace();
-                    let first = words.next().unwrap_or("");
-                    let domain = if first.parse::<std::net::IpAddr>().is_ok() {
-                        words.next()
-                    } else {
-                        Some(first)
-                    };
-                    (&mut self.blocked, domain)
+            if let Some(rest) = line.strip_prefix("@@||") {
+                if let Some(domain) = extract_abp_domain(rest)
+                    && is_valid_domain(domain)
+                {
+                    self.allowed.insert(domain.to_ascii_lowercase());
                 }
-            };
-            if let Some(domain) = domain
-                && is_valid_domain(domain)
-            {
-                set.insert(domain.to_ascii_lowercase());
+            } else if let Some(rest) = line.strip_prefix("||") {
+                let (set, domain) = match rest.split_once("^$") {
+                    Some((domain, "third-party" | "3p")) => (&mut self.third_party, Some(domain)),
+                    _ => (&mut self.blocked, extract_abp_domain(rest)),
+                };
+                if let Some(domain) = domain
+                    && is_valid_domain(domain)
+                {
+                    set.insert(domain.to_ascii_lowercase());
+                }
+            } else {
+                let content = line.split('#').next().unwrap_or("").trim();
+                let mut words = content.split_whitespace();
+                if let Some(first) = words.next() {
+                    if first.parse::<std::net::IpAddr>().is_ok() {
+                        for host in words {
+                            if is_valid_domain(host) {
+                                self.blocked.insert(host.to_ascii_lowercase());
+                            }
+                        }
+                    } else if words.next().is_none() && is_valid_domain(first) {
+                        self.blocked.insert(first.to_ascii_lowercase());
+                    }
+                }
             }
         }
     }
@@ -471,7 +596,8 @@ impl DomainRulesBuilder {
 }
 
 /// Validate a CSS cosmetic selector so extended uBlock procedural syntax (`:has-text`, `+js`,
-/// `:xpath`, `{...}`) is safely ignored and cannot break the injected `UserStyleSheet`.
+/// `:xpath`, `{...}`) and CSS injection (`@import`, `;`, comments, malformed commas/pseudos)
+/// are safely ignored and cannot break or corrupt the injected `UserStyleSheet`.
 /// Selectors share one rule, so a pseudo-class the engine does not know would drop its neighbours.
 fn is_safe_cosmetic_selector(selector: &str) -> bool {
     const PSEUDO: &[&str] = &[
@@ -484,43 +610,112 @@ fn is_safe_cosmetic_selector(selector: &str) -> bool {
     if s.is_empty() || s.len() > 160 {
         return false;
     }
-    if s.contains(['{', '}', '\n', '\r', '\\']) || s.contains("+js(") {
+    if s.chars().any(char::is_control)
+        || s.contains(['{', '}', '\\', ';'])
+        || s.contains("/*")
+        || s.contains("*/")
+        || s.contains("+js(")
+    {
         return false;
     }
-    // Reject unbalanced brackets/parens/quotes.
+    // Reject unbalanced brackets/parens/quotes, invalid `^`, empty comma segments, and invalid `:` chains.
+    let bytes = s.as_bytes();
     let mut parens = 0i32;
     let mut brackets = 0i32;
     let mut in_single = false;
     let mut in_double = false;
+    let mut expect_segment = true;
     for (at, ch) in s.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else if ch == '@' && brackets == 0 {
+                return false;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '@' && brackets == 0 {
+                return false;
+            }
+            continue;
+        }
         match ch {
-            ':' if !in_single && !in_double && brackets == 0 => {
-                let rest = s[at..].trim_start_matches(':');
-                let end = rest.find(|c: char| c != '-' && !c.is_alphanumeric()).unwrap_or(rest.len());
-                if !PSEUDO.contains(&rest[..end].to_ascii_lowercase().as_str()) {
+            '@' => return false,
+            c if c.is_whitespace() => {}
+            ':' if brackets == 0 => {
+                if at > 0 && bytes[at - 1] == b':' {
+                    continue;
+                }
+                let colons = bytes[at..].iter().take_while(|&&b| b == b':').count();
+                if colons > 2 {
                     return false;
                 }
+                let rest = &s[at + colons..];
+                let end = rest
+                    .find(|c: char| c != '-' && !c.is_alphanumeric())
+                    .unwrap_or(rest.len());
+                if end == 0 || !PSEUDO.contains(&rest[..end].to_ascii_lowercase().as_str()) {
+                    return false;
+                }
+                expect_segment = false;
             }
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '(' if !in_single && !in_double => parens += 1,
-            ')' if !in_single && !in_double => {
+            '^' => {
+                // `^=` is valid only inside attribute selectors `[attr^="val"]`.
+                if brackets == 0 || bytes.get(at + 1) != Some(&b'=') {
+                    return false;
+                }
+                expect_segment = false;
+            }
+            ',' if brackets == 0 => {
+                if expect_segment {
+                    return false;
+                }
+                expect_segment = true;
+            }
+            '\'' => {
+                in_single = true;
+                expect_segment = false;
+            }
+            '"' => {
+                in_double = true;
+                expect_segment = false;
+            }
+            '(' => {
+                parens += 1;
+                if brackets == 0 {
+                    expect_segment = true;
+                }
+            }
+            ')' => {
+                if brackets == 0 && expect_segment {
+                    return false;
+                }
                 parens -= 1;
                 if parens < 0 {
                     return false;
                 }
+                expect_segment = false;
             }
-            '[' if !in_single && !in_double => brackets += 1,
-            ']' if !in_single && !in_double => {
+            '[' => {
+                brackets += 1;
+                expect_segment = false;
+            }
+            ']' => {
                 brackets -= 1;
                 if brackets < 0 {
                     return false;
                 }
+                expect_segment = false;
             }
-            _ => {}
+            _ => {
+                expect_segment = false;
+            }
         }
     }
-    !in_single && !in_double && parens == 0 && brackets == 0
+    !in_single && !in_double && parens == 0 && brackets == 0 && !expect_segment
 }
 
 /// Only retain simple, fast ID/class/attribute selectors for global generic hiding so
@@ -545,22 +740,66 @@ fn extract_abp_domain(rest: &str) -> Option<&str> {
 }
 
 fn is_valid_domain(domain: &str) -> bool {
-    domain.contains('.')
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
+        && !domain.contains("..")
         && domain
             .bytes()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-'))
+        && domain.parse::<std::net::IpAddr>().is_err()
+}
+
+struct LoadState {
+    root_dir_raw: PathBuf,
+    canonical_root: Option<PathBuf>,
+    stack: Vec<PathBuf>,
+    visited_modules: HashSet<PathBuf>,
+    visited_blocklists: HashSet<PathBuf>,
+    total_imports: usize,
+}
+
+impl LoadState {
+    fn canonical_root(&mut self, file: &FileDecl) -> Result<PathBuf, Vec<LangDiagnostic>> {
+        if let Some(root) = &self.canonical_root {
+            return Ok(root.clone());
+        }
+        let canonical = self
+            .root_dir_raw
+            .canonicalize()
+            .map_err(|error| diagnostic(file, format!("{}: {error}", self.root_dir_raw.display())))?;
+        self.canonical_root = Some(canonical.clone());
+        Ok(canonical)
+    }
 }
 
 pub(super) fn load(
     source: &str,
     path: &Path,
 ) -> Result<(Program, DomainRules), Vec<LangDiagnostic>> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root_dir_raw = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let canonical_root = root_dir_raw.canonicalize().ok();
+    let root_file = match (&canonical_root, path.file_name()) {
+        (Some(root), Some(name)) => root.join(name),
+        _ => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+    };
+    let mut state = LoadState {
+        root_dir_raw,
+        canonical_root,
+        stack: vec![root_file],
+        visited_modules: HashSet::new(),
+        visited_blocklists: HashSet::new(),
+        total_imports: 0,
+    };
     let mut items = Vec::new();
     let mut rules = DomainRules::default();
-    expand(source, &mut vec![path], &mut items, &mut rules)?;
+    expand(source, &mut state, &mut items, &mut rules)?;
     Ok((Program { items }, rules))
 }
 
@@ -569,8 +808,9 @@ pub(super) fn load(
 pub(super) fn load_managed_files(paths: &[PathBuf]) -> DomainRules {
     let mut merged = DomainRules::default();
     for path in paths {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let compiled = load_domain_cache(path, &text);
+        if let Ok(text) = read_bounded(path, MAX_BLOCKLIST_BYTES) {
+            let cache_dir = path.parent().map(|parent| parent.join(".wooble-cache"));
+            let compiled = load_domain_cache(cache_dir.as_deref(), path, &text);
             merged.merge_from(compiled);
         }
     }
@@ -579,13 +819,13 @@ pub(super) fn load_managed_files(paths: &[PathBuf]) -> DomainRules {
 
 fn expand(
     source: &str,
-    stack: &mut Vec<PathBuf>,
+    state: &mut LoadState,
     items: &mut Vec<Item>,
     rules: &mut DomainRules,
 ) -> Result<(), Vec<LangDiagnostic>> {
-    let path = stack.last().expect("module stack has a root").clone();
+    let path = state.stack.last().expect("module stack has a root").clone();
     let program = parser::parse(source).map_err(|mut diagnostics| {
-        if stack.len() > 1 {
+        if state.stack.len() > 1 {
             for diagnostic in &mut diagnostics {
                 diagnostic.message = format!("{}: {}", path.display(), diagnostic.message);
             }
@@ -595,22 +835,45 @@ fn expand(
     for item in program.items {
         match item {
             Item::Import(file) => {
-                let module = resolve(&path, &file)?;
-                if stack.contains(&module) || stack.len() >= 32 {
+                state.total_imports += 1;
+                if state.total_imports > MAX_TOTAL_IMPORTS {
+                    return Err(diagnostic(
+                        &file,
+                        format!("too many imports (maximum {MAX_TOTAL_IMPORTS})"),
+                    ));
+                }
+                let root_dir = state.canonical_root(&file)?;
+                let module = resolve(&root_dir, &path, &file)?;
+                if state.stack.contains(&module) || state.stack.len() >= MAX_IMPORT_DEPTH {
                     return Err(diagnostic(
                         &file,
                         format!("cyclic or too deeply nested import {}", module.display()),
                     ));
                 }
-                let source = read(&module, &file)?;
-                stack.push(module);
-                expand(&source, stack, items, rules)?;
-                stack.pop();
+                if !state.visited_modules.insert(module.clone()) {
+                    continue;
+                }
+                let source = read(&module, &file, MAX_MODULE_BYTES)?;
+                state.stack.push(module);
+                expand(&source, state, items, rules)?;
+                state.stack.pop();
             }
             Item::Blocklist(file) => {
-                let list = resolve(&path, &file)?;
-                let text = read(&list, &file)?;
-                let compiled = load_domain_cache(&list, &text);
+                state.total_imports += 1;
+                if state.total_imports > MAX_TOTAL_IMPORTS {
+                    return Err(diagnostic(
+                        &file,
+                        format!("too many imports (maximum {MAX_TOTAL_IMPORTS})"),
+                    ));
+                }
+                let root_dir = state.canonical_root(&file)?;
+                let list = resolve(&root_dir, &path, &file)?;
+                if !state.visited_blocklists.insert(list.clone()) {
+                    continue;
+                }
+                let text = read(&list, &file, MAX_BLOCKLIST_BYTES)?;
+                let cache_dir = root_dir.join(".wooble-cache");
+                let compiled = load_domain_cache(Some(&cache_dir), &list, &text);
                 rules.merge_from(compiled);
             }
             item => items.push(item),
@@ -619,8 +882,8 @@ fn expand(
     Ok(())
 }
 
-fn load_domain_cache(path: &Path, text: &str) -> DomainRules {
-    let Some(directory) = path.parent().map(|parent| parent.join(".wooble-cache")) else {
+fn load_domain_cache(cache_dir: Option<&Path>, path: &Path, text: &str) -> DomainRules {
+    let Some(directory) = cache_dir else {
         let mut builder = DomainRulesBuilder::default();
         builder.add(text);
         return builder.finish();
@@ -630,8 +893,8 @@ fn load_domain_cache(path: &Path, text: &str) -> DomainRules {
     let cache = directory.join(format!("{:016x}.domains", id.finish()));
     let mut digest = DefaultHasher::new();
     text.hash(&mut digest);
-    let header = format!("wooble-domains-4 {:016x}\n", digest.finish());
-    if let Ok(contents) = std::fs::read_to_string(&cache)
+    let header = format!("wooble-domains-5 {:016x}\n", digest.finish());
+    if let Ok(contents) = read_bounded(&cache, MAX_BLOCKLIST_BYTES)
         && let Some(compiled) = contents.strip_prefix(&header)
         && let Some(rules) = parse_sorted_cache(compiled)
     {
@@ -640,7 +903,7 @@ fn load_domain_cache(path: &Path, text: &str) -> DomainRules {
     let mut builder = DomainRulesBuilder::default();
     builder.add(text);
     let rules = builder.finish();
-    let _ = write_domain_cache(&directory, &cache, &header, &rules);
+    let _ = write_domain_cache(directory, &cache, &header, &rules);
     rules
 }
 
@@ -650,17 +913,16 @@ fn parse_sorted_cache(body: &str) -> Option<DomainRules> {
     let mut allowed = Vec::new();
     let mut cosmetic = CosmeticRules::default();
     for line in body.lines() {
+        if line.is_empty() {
+            return None;
+        }
         if let Some(domain) = line.strip_prefix("@@||").and_then(|s| s.strip_suffix('^')) {
-            if let Some(&prev) = allowed.last()
-                && prev >= domain
-            {
+            if !is_valid_domain(domain) || allowed.last().is_some_and(|&prev| prev >= domain) {
                 return None;
             }
             allowed.push(domain);
         } else if let Some(domain) = line.strip_prefix("||").and_then(|s| s.strip_suffix('^')) {
-            if let Some(&prev) = blocked.last()
-                && prev >= domain
-            {
+            if !is_valid_domain(domain) || blocked.last().is_some_and(|&prev| prev >= domain) {
                 return None;
             }
             blocked.push(domain);
@@ -668,26 +930,48 @@ fn parse_sorted_cache(body: &str) -> Option<DomainRules> {
             .strip_prefix("||")
             .and_then(|s| s.strip_suffix("^$third-party"))
         {
-            if let Some(&prev) = third_party.last()
-                && prev >= domain
-            {
+            if !is_valid_domain(domain) || third_party.last().is_some_and(|&prev| prev >= domain) {
                 return None;
             }
             third_party.push(domain);
-        } else if let Some(sel) = line.strip_prefix("##") {
-            cosmetic.generic.push(sel.to_string());
-        } else if let Some((domain, sel)) = line.split_once("#@#") {
-            cosmetic
-                .domain_allow
-                .entry(domain.to_string())
-                .or_default()
-                .push(sel.to_string());
-        } else if let Some((domain, sel)) = line.split_once("##") {
-            cosmetic
-                .domain_hide
-                .entry(domain.to_string())
-                .or_default()
-                .push(sel.to_string());
+        } else if let Some(cosmetic_line) = split_cosmetic_rule(line) {
+            match cosmetic_line {
+                CosmeticLine::Hide {
+                    domains: "",
+                    selector,
+                } => {
+                    if !is_safe_cosmetic_selector(selector)
+                        || !is_fast_generic_selector(selector)
+                        || cosmetic.generic.len() >= MAX_GENERIC_COSMETIC_SELECTORS
+                    {
+                        return None;
+                    }
+                    cosmetic.generic.push(selector.to_string());
+                }
+                CosmeticLine::Hide { domains, selector } => {
+                    if !is_valid_domain(domains) || !is_safe_cosmetic_selector(selector) {
+                        return None;
+                    }
+                    cosmetic
+                        .domain_hide
+                        .entry(domains.to_string())
+                        .or_default()
+                        .push(selector.to_string());
+                }
+                CosmeticLine::Exception { domains, selector } => {
+                    if !is_valid_domain(domains) || !is_safe_cosmetic_selector(selector) {
+                        return None;
+                    }
+                    cosmetic
+                        .domain_allow
+                        .entry(domains.to_string())
+                        .or_default()
+                        .push(selector.to_string());
+                }
+                CosmeticLine::Extended => return None,
+            }
+        } else {
+            return None;
         }
     }
     Some(DomainRules {
@@ -705,7 +989,8 @@ fn write_domain_cache(
     rules: &DomainRules,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(directory)?;
-    let temp = cache.with_extension(format!("{}.tmp", std::process::id()));
+    let seq = CACHE_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let temp = cache.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
     let mut output = std::io::BufWriter::new(std::fs::File::create_new(&temp)?);
     let result = (|| {
         output.write_all(header.as_bytes())?;
@@ -755,17 +1040,119 @@ fn write_domain_cache(
     result
 }
 
-fn resolve(parent: &Path, file: &FileDecl) -> Result<PathBuf, Vec<LangDiagnostic>> {
-    let path = parent
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(&file.path);
-    path.canonicalize()
-        .map_err(|error| diagnostic(file, format!("{}: {error}", path.display())))
+fn is_windows_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or("");
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
-fn read(path: &Path, file: &FileDecl) -> Result<String, Vec<LangDiagnostic>> {
-    std::fs::read_to_string(path)
+fn validate_relative_path(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("path cannot be empty or contain NUL bytes");
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err("absolute and UNC paths are not allowed");
+    }
+    if raw.contains(':') {
+        return Err("drive prefixes and colons are not allowed in relative paths");
+    }
+    for component in Path::new(raw).components() {
+        if matches!(
+            component,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir
+        ) {
+            return Err("path traversal and absolute paths are not allowed");
+        }
+    }
+    for segment in raw.split(['/', '\\']) {
+        if segment == ".." {
+            return Err("path traversal (`..`) is not allowed");
+        }
+        if is_windows_device_name(segment) {
+            return Err("Windows reserved device names are not allowed");
+        }
+    }
+    Ok(())
+}
+
+fn resolve(
+    canonical_root: &Path,
+    parent: &Path,
+    file: &FileDecl,
+) -> Result<PathBuf, Vec<LangDiagnostic>> {
+    if let Err(reason) = validate_relative_path(&file.path) {
+        return Err(diagnostic(file, format!("invalid path `{}`: {reason}", file.path)));
+    }
+    let base = parent.parent().unwrap_or(canonical_root);
+    let joined = base.join(&file.path);
+    let canonical = joined
+        .canonicalize()
+        .map_err(|error| diagnostic(file, format!("{}: {error}", joined.display())))?;
+    if !canonical.starts_with(canonical_root) || canonical == canonical_root {
+        return Err(diagnostic(
+            file,
+            format!("path `{}` escapes config directory", file.path),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn read(path: &Path, file: &FileDecl, max_bytes: u64) -> Result<String, Vec<LangDiagnostic>> {
+    read_bounded(path, max_bytes)
         .map_err(|error| diagnostic(file, format!("{}: {error}", path.display())))
 }
 
@@ -789,7 +1176,188 @@ fn unknown_pseudo_classes_do_not_reach_the_shared_rule() {
     for good in [".ad", "a[href^=\"https://ads\"]", "div:not(.x):nth-child(2n+1)::before", "#x > .y:is(a, b)"] {
         assert!(is_safe_cosmetic_selector(good), "{good}");
     }
-    for bad in [".a:has(> .ad)", ".a:matches-path(/x)", "p:others()", ".a:nth-ancestor(2)", "b:min-text-length(3)", ".a:has-text(x)"] {
+    for &builtin in BUILTIN_COSMETIC_SELECTORS {
+        assert!(is_safe_cosmetic_selector(builtin), "builtin {builtin}");
+    }
+    for bad in [
+        ".a:has(> .ad)",
+        ".a:matches-path(/x)",
+        "p:others()",
+        ".a:nth-ancestor(2)",
+        "b:min-text-length(3)",
+        ".a:has-text(x)",
+        "@import url(\"https://evil.test/x.css\")",
+        "@charset \"utf-8\"",
+        ".ad; body { display: none }",
+        ".ad /* comment",
+        ".ad */",
+        "div^foo",
+        "a[href^foo]",
+        ", .ad",
+        ".ad,",
+        ".a, , .b",
+        ".a,, .b",
+        "div:::before",
+        "div:",
+        "div::",
+        "div:is()",
+        "div:is(a, )",
+    ] {
         assert!(!is_safe_cosmetic_selector(bad), "{bad}");
     }
+}
+
+#[test]
+fn rejects_unsafe_module_paths_and_enforces_cache_and_size_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("wooble.wbl");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.wbl"), "let leaked = 1\n").unwrap();
+
+    for bad in [
+        "../secret.wbl",
+        "packs/../secret.wbl",
+        "/etc/passwd",
+        "\\Windows\\win.ini",
+        "\\\\server\\share\\evil.wbl",
+        "//server/share/evil.wbl",
+        "\\\\.\\pipe\\wooble",
+        "C:\\Windows\\win.ini",
+        "C:secret.wbl",
+        "packs/a.wbl:stream",
+        "CON",
+        "NUL",
+        "PRN",
+        "AUX",
+        "COM1",
+        "LPT9",
+        "packs/nul.wbl",
+        "COM0.txt ",
+        "LPT3.",
+        "",
+    ] {
+        let src = format!("import \"{}\"", bad.replace('\\', "\\\\"));
+        assert!(load(&src, &root).is_err(), "expected rejection for path `{bad}`");
+    }
+
+    // Confine .wooble-cache inside root_dir even for blocklists in subdirectories.
+    let sub = dir.path().join("lists");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("ads.txt"), "||ad.sub.example^\n").unwrap();
+    let (_, rules) = load("blocklist \"lists/ads.txt\"", &root).unwrap();
+    assert!(rules.blocks("ad.sub.example", true));
+    assert!(dir.path().join(".wooble-cache").exists());
+    assert!(!sub.join(".wooble-cache").exists());
+
+    // Enforce MAX_MODULE_BYTES cap.
+    let huge = dir.path().join("huge.wbl");
+    std::fs::write(&huge, " ".repeat((MAX_MODULE_BYTES as usize) + 16)).unwrap();
+    assert!(load("import \"huge.wbl\"", &root).is_err());
+
+    // Symlink escaping root_dir must be rejected when symlink creation is allowed.
+    let link_path = dir.path().join("escape.wbl");
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(outside.path().join("secret.wbl"), &link_path);
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(outside.path().join("secret.wbl"), &link_path);
+    if link_res.is_ok() {
+        assert!(load("import \"escape.wbl\"", &root).is_err());
+    }
+}
+
+#[test]
+fn caps_total_imports_and_deduplicates_diamond_dag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("wooble.wbl");
+    std::fs::write(dir.path().join("common.wbl"), "bind \"Ctrl+1\" => tabs.new()\n").unwrap();
+    std::fs::write(dir.path().join("a.wbl"), "import \"common.wbl\"\n").unwrap();
+    std::fs::write(dir.path().join("b.wbl"), "import \"common.wbl\"\n").unwrap();
+
+    let (program, _) = load("import \"a.wbl\"\nimport \"b.wbl\"\n", &root).unwrap();
+    // common.wbl is expanded only once despite being imported via both branches.
+    assert_eq!(program.items.len(), 1);
+
+    // Exceeding MAX_TOTAL_IMPORTS is rejected.
+    let mut spam = String::new();
+    for _ in 0..=MAX_TOTAL_IMPORTS {
+        spam.push_str("import \"common.wbl\"\n");
+    }
+    assert!(load(&spam, &root).is_err());
+}
+
+#[test]
+fn blocklist_parser_handles_extended_rules_ordering_negations_and_hosts() {
+    let list = concat!(
+        "example.com#?#div:has-text(Promo)\n",
+        "news.org#$#.ad { opacity: 0; }\n",
+        "video.org#@?#.keep\n",
+        "shop.org#@$#.keep { display: block; }\n",
+        "tube.org#%#//scriptlet('abort')\n",
+        "site.org#@%#//scriptlet('abort')\n",
+        "other.org#@$?#.keep\n",
+        "attr.example##a[data=\"#@#\"]\n",
+        "exc.example#@#a[data=\"##\"]\n",
+        "~exempt.example##.neg-banner\n",
+        "~keephidden.example#@#.neg-banner\n",
+        "0.0.0.0 first.ad.test second.ad.test # inline comment\n",
+        "0.0.0.0\n",
+        "||1.2.3.4^\n",
+    );
+    let mut builder = DomainRulesBuilder::default();
+    builder.add(list);
+    let rules = builder.finish();
+
+    // Extended cosmetic/scriptlet rules must NEVER network-block their domains.
+    for safe in [
+        "example.com",
+        "news.org",
+        "video.org",
+        "shop.org",
+        "tube.org",
+        "site.org",
+        "other.org",
+        "1.2.3.4",
+        "0.0.0.0",
+    ] {
+        assert!(!rules.blocks(safe, true), "{safe} must not be network-blocked");
+    }
+
+    // Multi-host hosts-file line blocks all listed domains.
+    assert!(rules.blocks("first.ad.test", true));
+    assert!(rules.blocks("second.ad.test", true));
+
+    // `##` before `#@#` in attribute selector is parsed as Hide, not Exception.
+    let attr_css = rules.cosmetic.css_for_host("attr.example", false).unwrap();
+    assert!(attr_css.contains("a[data=\"#@#\"]"));
+
+    // `~exempt.example##.neg-banner` hides `.neg-banner` globally except on `exempt.example`.
+    let other_css = rules.cosmetic.css_for_host("random.test", false).unwrap();
+    assert!(other_css.contains(".neg-banner"));
+    assert!(rules.cosmetic.css_for_host("exempt.example", false).is_none());
+
+    // `~keephidden.example#@#.neg-banner` must NOT allowlist `keephidden.example`.
+    let keep_css = rules.cosmetic.css_for_host("keephidden.example", false).unwrap();
+    assert!(keep_css.contains(".neg-banner"));
+
+    // Case-insensitive localhost check.
+    assert!(rules.cosmetic.css_for_host("LOCALHOST", true).is_none());
+    assert!(rules.cosmetic.css_for_host("LocalHost.", true).is_none());
+}
+
+#[test]
+fn parse_sorted_cache_rejects_corrupt_or_unsafe_entries() {
+    assert!(parse_sorted_cache("||ad.example^\n##.ad\n").is_some());
+    // Unsafe selector in cache is rejected.
+    assert!(parse_sorted_cache("##@import url(x)\n").is_none());
+    assert!(parse_sorted_cache("example.com##.ad; body{}\n").is_none());
+    assert!(parse_sorted_cache("example.com#@#.ad /* bad\n").is_none());
+    // Unrecognized/malformed line invalidates the cache.
+    assert!(parse_sorted_cache("||ad.example^\ngarbage line\n").is_none());
+    assert!(parse_sorted_cache("||ad.example^\n\n").is_none());
+    // Exceeding MAX_GENERIC_COSMETIC_SELECTORS invalidates the cache.
+    let mut too_many = String::new();
+    for i in 0..=MAX_GENERIC_COSMETIC_SELECTORS {
+        too_many.push_str(&format!("##.ad-{i}\n"));
+    }
+    assert!(parse_sorted_cache(&too_many).is_none());
 }

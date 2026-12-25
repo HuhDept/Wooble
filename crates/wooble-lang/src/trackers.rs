@@ -164,7 +164,6 @@ const TRACKER_DOMAINS: &[&str] = &[
     "marketo.net",
     "mktoresp.com",
     "pardot.com",
-    "bing.com/action",
     "sentry-cdn.com",
     "browser-intake-datadoghq.com",
     "bugsnag.com",

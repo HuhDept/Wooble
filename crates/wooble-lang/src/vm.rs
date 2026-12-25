@@ -4,13 +4,16 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use wooble_types::{
-    Action, Color, RendererMode, RequestInfo, TabSnapshot, extract_host, glob_match,
+    Action, Color, RendererMode, RequestInfo, TabSnapshot, extract_host,
 };
 
 use crate::trackers;
 
 /// Default instruction step budget per hook evaluation so user scripts can never hang the browser.
 pub const DEFAULT_FUEL: usize = 1024;
+
+/// Number of character/byte comparisons billed as one unit of VM fuel in string matching ops.
+const WORK_PER_FUEL: usize = 64;
 
 /// Maximum operand stack height permitted during execution.
 const MAX_STACK_DEPTH: usize = 256;
@@ -456,18 +459,35 @@ pub fn execute_with_fuel(chunk: &Chunk, ctx: &EvalContext<'_>, max_fuel: usize) 
                 let Some(text) = target.as_str() else {
                     fault!("expected a string to compare");
                 };
-                let test = |pattern: &str| match op {
-                    OpCode::Matches => glob_match(pattern, text),
-                    OpCode::Contains => text.contains(pattern),
-                    OpCode::StartsWith => text.starts_with(pattern),
-                    OpCode::EndsWith => text.ends_with(pattern),
-                    _ => in_domain(text, pattern),
-                };
-                push_val!(Value::Bool(match &pattern {
-                    Value::Str(pattern) => test(pattern),
-                    Value::List(patterns) => patterns.iter().any(|pattern| test(pattern)),
+                let matched = match &pattern {
+                    Value::Str(pat) => {
+                        let Some(hit) = eval_string_match(op, text, pat, &mut steps, max_fuel) else {
+                            return VmOutcome::FuelExhausted { actions };
+                        };
+                        hit
+                    }
+                    Value::List(patterns) => {
+                        let mut hit = false;
+                        for (idx, pat) in patterns.iter().enumerate() {
+                            if idx > 0 {
+                                steps = steps.saturating_add(1);
+                                if steps > max_fuel {
+                                    return VmOutcome::FuelExhausted { actions };
+                                }
+                            }
+                            let Some(ok) = eval_string_match(op, text, pat, &mut steps, max_fuel) else {
+                                return VmOutcome::FuelExhausted { actions };
+                            };
+                            if ok {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    }
                     _ => fault!("expected a string or a list of strings"),
-                }));
+                };
+                push_val!(Value::Bool(matched));
             }
             OpCode::Concat => {
                 let right = pop_val!();
@@ -487,7 +507,17 @@ pub fn execute_with_fuel(chunk: &Chunk, ctx: &EvalContext<'_>, max_fuel: usize) 
                 let (Some(text), Some(from), Some(to)) = (target.as_str(), from.as_str(), to.as_str()) else {
                     fault!("expected strings for replace()");
                 };
-                if text.matches(from).count().saturating_mul(to.len()).saturating_add(text.len()) > MAX_TEXT {
+                let count = text.matches(from).count();
+                let removed = count.saturating_mul(from.len());
+                let added = count.saturating_mul(to.len());
+                let Some(result_len) = text
+                    .len()
+                    .checked_sub(removed)
+                    .and_then(|base| base.checked_add(added))
+                else {
+                    fault!("text is too long");
+                };
+                if result_len > MAX_TEXT {
                     fault!("text is too long");
                 }
                 push_val!(Value::Str(text.replace(from, to).into()));
@@ -660,12 +690,136 @@ fn load_prop<'a>(prop: PropId, ctx: &EvalContext<'a>) -> Option<Value<'a>> {
     }
 }
 
-/// `domain` itself or a subdomain of it. With `*` it is a pattern for the whole host.
-fn in_domain(host: &str, domain: &str) -> bool {
-    if domain.contains('*') {
-        return glob_match(domain, host);
+/// Fuel-metered evaluation for string matching opcodes. Returns `None` if fuel is exhausted.
+fn eval_string_match(
+    op: OpCode,
+    text: &str,
+    pattern: &str,
+    steps: &mut usize,
+    max_fuel: usize,
+) -> Option<bool> {
+    match op {
+        OpCode::Matches => glob_match_bounded(pattern, text, steps, max_fuel),
+        OpCode::Contains => {
+            let cost = text.len().saturating_add(pattern.len()) / WORK_PER_FUEL;
+            *steps = steps.saturating_add(cost);
+            if *steps > max_fuel {
+                return None;
+            }
+            Some(text.contains(pattern))
+        }
+        OpCode::StartsWith => {
+            let cost = pattern.len().min(text.len()) / WORK_PER_FUEL;
+            *steps = steps.saturating_add(cost);
+            if *steps > max_fuel {
+                return None;
+            }
+            Some(text.starts_with(pattern))
+        }
+        OpCode::EndsWith => {
+            let cost = pattern.len().min(text.len()) / WORK_PER_FUEL;
+            *steps = steps.saturating_add(cost);
+            if *steps > max_fuel {
+                return None;
+            }
+            Some(text.ends_with(pattern))
+        }
+        OpCode::InDomain => in_domain_bounded(text, pattern, steps, max_fuel),
+        _ => unreachable!(),
     }
-    host.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Fuel-bounded case-insensitive wildcard/glob matcher (`*` matches any sequence, `?` matches
+/// one character). Returns `None` when the VM fuel budget is exceeded.
+fn glob_match_bounded(
+    pattern: &str,
+    text: &str,
+    steps: &mut usize,
+    max_fuel: usize,
+) -> Option<bool> {
+    let setup_fuel = pattern.len().saturating_add(text.len()) / WORK_PER_FUEL;
+    *steps = steps.saturating_add(setup_fuel);
+    if *steps > max_fuel {
+        return None;
+    }
+
+    let mut p: Vec<char> = Vec::with_capacity(pattern.len());
+    for ch in pattern.chars().flat_map(char::to_lowercase) {
+        if ch == '*' && p.last() == Some(&'*') {
+            continue;
+        }
+        p.push(ch);
+    }
+    let t: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    let mut ops = 0usize;
+
+    while ti < t.len() {
+        ops += 1;
+        if ops >= WORK_PER_FUEL {
+            ops = 0;
+            *steps = steps.saturating_add(1);
+            if *steps > max_fuel {
+                return None;
+            }
+        }
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return Some(false);
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    Some(pi == p.len())
+}
+
+/// `domain` itself or a subdomain of it (ASCII case-insensitive, ignoring trailing `.`).
+/// With `*` it is a pattern for the whole host.
+fn in_domain_bounded(
+    host: &str,
+    domain: &str,
+    steps: &mut usize,
+    max_fuel: usize,
+) -> Option<bool> {
+    let host = host.trim().trim_end_matches('.');
+    let domain = domain.trim().trim_end_matches('.');
+    if domain.is_empty() {
+        return Some(false);
+    }
+    if domain.contains('*') {
+        return glob_match_bounded(domain, host, steps, max_fuel);
+    }
+    let cost = host.len().saturating_add(domain.len()) / WORK_PER_FUEL;
+    *steps = steps.saturating_add(cost);
+    if *steps > max_fuel {
+        return None;
+    }
+    let matched = if host.len() == domain.len() {
+        host.eq_ignore_ascii_case(domain)
+    } else if host.len() > domain.len() {
+        let split = host.len() - domain.len();
+        host.is_char_boundary(split)
+            && host.as_bytes()[split - 1] == b'.'
+            && host[split..].eq_ignore_ascii_case(domain)
+    } else {
+        false
+    };
+    Some(matched)
 }
 
 fn extract_path(url: &str) -> &str {
