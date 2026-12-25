@@ -127,8 +127,7 @@ impl ScrollingBox {
 
         let content_size = document
             .window()
-            .scrolling_area_query(cx, node_to_query)
-            .size
+            .scrolling_area_size_query(cx, node_to_query)
             .to_f32()
             .cast_unit();
         self.cached_content_size.set(Some(content_size));

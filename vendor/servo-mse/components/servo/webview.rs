@@ -156,6 +156,7 @@ impl Drop for WebViewInner {
         script::stop_scripts_of_closed(self.id);
         script::set_scripting_enabled(self.id, true);
         net::set_user_agent(self.id, None);
+        net::take_broken_document(self.id);
         self.servo.paint_mut().remove_webview(self.id);
     }
 }

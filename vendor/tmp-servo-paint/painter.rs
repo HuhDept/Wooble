@@ -1408,6 +1408,9 @@ impl Painter {
             self.webview_renderers.values().all(|webview| webview.hidden())
         {
             self.release_graphics_when_hidden = false;
+            if self.webrender_renderer.is_none() {
+                return;
+            }
             self.webrender_api.notify_memory_pressure();
             // The hit tester request only waits for the render backend to get past that message.
             self.webrender_api

@@ -300,6 +300,10 @@ pub struct ScriptThread {
     #[no_trace]
     this: Weak<ScriptThread>,
 
+    /// Deregisters this thread's JS context before `documents` and `js_runtime` are dropped.
+    #[no_trace]
+    _script_context_guard: crate::ScriptContextGuard,
+
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
 
@@ -475,8 +479,7 @@ impl BackgroundHangMonitorExitSignal for BHMExitSignal {
 unsafe extern "C" fn interrupt_callback(cx: *mut UnsafeJSContext) -> bool {
     // SAFETY: the engine calls this with its own context while a script runs.
     let global = unsafe { js::jsapi::CurrentGlobalOrNull(cx) };
-    if !global.is_null() {
-        let global = unsafe { GlobalScope::from_object(global) };
+    if let Some(global) = unsafe { GlobalScope::try_from_global(global) } {
         if global.webview_id().is_some_and(crate::must_stop_scripts) {
             return false;
         }
@@ -925,7 +928,8 @@ impl ScriptThread {
             closing: closing.clone(),
             js_context: runtime.thread_safe_js_context(),
         };
-        crate::register_script_context(&closing, runtime.thread_safe_js_context());
+        let script_context_guard =
+            crate::register_script_context(&closing, runtime.thread_safe_js_context());
 
         let background_hang_monitor = background_hang_monitor_register.register_component(
             // TODO: We shouldn't rely on this PipelineId as a ScriptThread can have multiple
@@ -1008,6 +1012,7 @@ impl ScriptThread {
                 runtime.set_script_thread(weak_script_thread.clone());
                 Self {
                     webview_states: Default::default(),
+                    _script_context_guard: script_context_guard,
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
                     idle_period: Default::default(),
@@ -1425,6 +1430,9 @@ impl ScriptThread {
     ///
     /// <https://w3c.github.io/requestidlecallback/#start-an-idle-period-algorithm>
     fn run_idle_callback(&self, cx: &mut JSContext, idle: bool) -> bool {
+        if self.closing.load(Ordering::SeqCst) {
+            return false;
+        }
         const LONGEST_DEADLINE: Duration = Duration::from_millis(50);
         let windows: Vec<_> = self
             .documents
@@ -1435,6 +1443,9 @@ impl ScriptThread {
             })
             .map(|(_, document)| DomRoot::from_ref(document.window()))
             .collect();
+        if windows.is_empty() {
+            return false;
+        }
         let period = idle.then(|| {
             let now = Instant::now();
             if let Some(period) = self.idle_period.get().filter(|(_, end)| now < *end) {
@@ -1457,6 +1468,10 @@ impl ScriptThread {
         });
         let period = period.map(|(start, end)| (start, end.min(start + LONGEST_DEADLINE)));
         for window in windows {
+            self.background_hang_monitor
+                .notify_activity(HangAnnotation::Script(
+                    ScriptThreadEventCategory::ScriptEvent.into(),
+                ));
             let ran = {
                 let mut realm = enter_auto_realm(cx, &*window);
                 window.run_idle_callback(&mut realm.current_realm(), period)
@@ -1474,27 +1489,44 @@ impl ScriptThread {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
         let mut sequential: SmallVec<[MixedMessage; 10]> = SmallVec::new();
 
-        // Notify the background-hang-monitor we are waiting for an event.
-        self.background_hang_monitor.notify_wait();
-
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let waiting = self
-            .has_idle_callbacks()
-            .then(|| self.receivers.try_recv(&self.task_queue, &fully_active));
-        let mut event = match waiting {
-            Some(waiting) if self.run_idle_callback(cx, waiting.is_none()) && waiting.is_none() => {
-                // The callback may have changed the page.
-                self.maybe_schedule_rendering_opportunity_after_ipc_message(cx.no_gc(), false);
-                return ControlFlow::Continue(());
-            },
-            Some(Some(event)) => event,
-            _ => self.receivers.recv(
+        let mut event = if !self.closing.load(Ordering::SeqCst) && self.has_idle_callbacks() {
+            let timer_due = self
+                .timer_scheduler
+                .borrow()
+                .next_deadline()
+                .is_some_and(|deadline| deadline <= Instant::now());
+            let waiting = if timer_due {
+                Some(MixedMessage::TimerFired)
+            } else {
+                self.receivers.try_recv(&self.task_queue, &fully_active)
+            };
+            let needs_rendering = self.needs_rendering_update.load(Ordering::Relaxed);
+            let is_idle = waiting.is_none() && !needs_rendering;
+            if (self.run_idle_callback(cx, is_idle) || needs_rendering) && waiting.is_none() {
+                // Fall through to timer dispatch, GC, and rendering maintenance without blocking.
+                MixedMessage::FromScript(MainThreadScriptMsg::Inactive)
+            } else if let Some(event) = waiting {
+                event
+            } else {
+                // Notify the background-hang-monitor we are waiting for an event.
+                self.background_hang_monitor.notify_wait();
+                self.receivers.recv(
+                    &self.task_queue,
+                    &self.timer_scheduler.borrow(),
+                    &fully_active,
+                )
+            }
+        } else {
+            // Notify the background-hang-monitor we are waiting for an event.
+            self.background_hang_monitor.notify_wait();
+            self.receivers.recv(
                 &self.task_queue,
                 &self.timer_scheduler.borrow(),
                 &fully_active,
-            ),
+            )
         };
 
         loop {

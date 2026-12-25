@@ -107,6 +107,7 @@ use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
+use timers::TimerEventRequest;
 use webrender_api::ExternalScrollId;
 use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint};
 
@@ -1998,18 +1999,25 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         callback: RootedCallback<IdleRequestCallback>,
         options: &IdleRequestOptions,
     ) -> u32 {
-        let handle = self.last_idle_callback.get().wrapping_add(1);
+        let handle = self.last_idle_callback.get().wrapping_add(1).max(1);
         self.last_idle_callback.set(handle);
         let requested = Instant::now();
+        let timeout_duration = options
+            .timeout
+            .filter(|timeout| *timeout > 0)
+            .map(|timeout| Duration::from_millis(timeout.into()));
         self.idle_callbacks.borrow_mut().push_back(IdleCallback {
             handle,
             callback: callback.to_traced(),
             requested,
-            timeout: options
-                .timeout
-                .filter(|timeout| *timeout > 0)
-                .map(|timeout| requested + Duration::from_millis(timeout.into())),
+            timeout: timeout_duration.map(|duration| requested + duration),
         });
+        if let Some(duration) = timeout_duration {
+            self.as_global_scope().schedule_timer(TimerEventRequest {
+                callback: Box::new(|| {}),
+                duration,
+            });
+        }
         handle
     }
 
@@ -2800,8 +2808,8 @@ impl Window {
         !self.idle_callbacks.borrow().is_empty()
     }
 
-    /// Run the first callback that was requested before the idle period (its start and deadline),
-    /// or, without a period, the first one whose timeout has passed. Returns whether one ran.
+    /// Run the first callback whose timeout has passed, or, within an active idle period
+    /// (its start and deadline), the first one requested before that period. Returns whether one ran.
     ///
     /// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
     pub(crate) fn run_idle_callback(
@@ -2810,15 +2818,27 @@ impl Window {
         period: Option<(Instant, Instant)>,
     ) -> bool {
         let now = Instant::now();
-        let position = self.idle_callbacks.borrow().iter().position(|callback| match period {
-            Some((start, _)) => callback.requested <= start,
-            None => callback.timeout.is_some_and(|timeout| timeout <= now),
-        });
-        let Some(position) = position else {
-            return false;
+        let (position, deadline) = {
+            let callbacks = self.idle_callbacks.borrow();
+            if let Some(position) = callbacks
+                .iter()
+                .position(|callback| callback.timeout.is_some_and(|timeout| timeout <= now))
+            {
+                (position, None)
+            } else if let Some((start, deadline)) = period.filter(|(_, deadline)| now < *deadline) {
+                let Some(position) = callbacks
+                    .iter()
+                    .position(|callback| callback.requested <= start)
+                else {
+                    return false;
+                };
+                (position, Some(deadline))
+            } else {
+                return false;
+            }
         };
         rooted!(&in(cx) let callback = self.idle_callbacks.borrow_mut().remove(position));
-        let deadline = IdleDeadline::new(cx, self, period.map(|(_, deadline)| deadline));
+        let deadline = IdleDeadline::new(cx, self, deadline);
         if let Some(ref callback) = *callback {
             let _ = callback
                 .callback
@@ -3358,17 +3378,37 @@ impl Window {
     }
 
     /// Find the scroll area of the given node, if it is not None. If the node
-    /// is None, find the scroll area of the viewport. For a node only the size is
-    /// up to date, as its position would need a new stacking context tree.
+    /// is None, find the scroll area of the viewport.
     pub(crate) fn scrolling_area_query(
         &self,
         cx: &mut JSContext,
         node: Option<&Node>,
     ) -> Rect<i32, CSSPixel> {
-        self.layout_reflow(cx, QueryMsg::ClientRectQuery);
+        self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
         self.layout
             .borrow()
             .query_scrolling_area(node.map(Node::to_trusted_node_address))
+    }
+
+    /// Find the size of the scroll area of the given node, or of the viewport if `node` is `None`.
+    /// Unlike [`Self::scrolling_area_query`], this avoids rebuilding an existing stacking context
+    /// tree when only the size is needed.
+    pub(crate) fn scrolling_area_size_query(
+        &self,
+        cx: &mut JSContext,
+        node: Option<&Node>,
+    ) -> Size2D<i32, CSSPixel> {
+        self.layout_reflow(cx, QueryMsg::ClientRectQuery);
+        let layout = self.layout.borrow();
+        if layout
+            .scroll_offset(self.pipeline_id().root_scroll_id())
+            .is_none()
+        {
+            layout.ensure_stacking_context_tree(self.viewport_details.get());
+        }
+        layout
+            .query_scrolling_area(node.map(Node::to_trusted_node_address))
+            .size
     }
 
     pub(crate) fn scroll_offset_query(

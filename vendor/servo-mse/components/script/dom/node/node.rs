@@ -1256,17 +1256,14 @@ impl Node {
         // element is not potentially scrollable, return max(viewport scrolling area
         // width, viewport width)."
         if (is_root && !in_quirks_mode) || (is_body_element && in_quirks_mode) {
-            let viewport_scrolling_area = window.scrolling_area_query(cx, None);
-            return Rect::new(
-                viewport_scrolling_area.origin,
-                viewport_scrolling_area.size.max(viewport),
-            );
+            let viewport_scrolling_area = window.scrolling_area_size_query(cx, None);
+            return Rect::new(Point2D::zero(), viewport_scrolling_area.max(viewport));
         }
 
         // "6. If the element does not have any associated box return zero and terminate
         // these steps."
         // "7. Return the width of the element’s scrolling area."
-        window.scrolling_area_query(cx, Some(self))
+        Rect::new(Point2D::zero(), window.scrolling_area_size_query(cx, Some(self)))
     }
 
     pub(crate) fn effective_overflow(&self, cx: &mut JSContext) -> Option<AxesOverflow> {
