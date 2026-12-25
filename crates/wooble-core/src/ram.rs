@@ -17,6 +17,7 @@ struct MemoryRegion {
     base: *mut core::ffi::c_void,
     allocation_base: *mut core::ffi::c_void,
     allocation_protect: u32,
+    #[cfg(target_pointer_width = "64")]
     partition: u16,
     size: usize,
     state: u32,
@@ -65,9 +66,11 @@ fn graphics_driver_mb() -> f32 {
                 && region.kind == MEM_PRIVATE
                 && region.protect & PAGE_WRITECOMBINE != 0
             {
-                bytes += region.size;
+                bytes = bytes.saturating_add(region.size);
             }
-            let next = region.base as usize + region.size;
+            let Some(next) = (region.base as usize).checked_add(region.size) else {
+                break;
+            };
             if next <= address {
                 break;
             }

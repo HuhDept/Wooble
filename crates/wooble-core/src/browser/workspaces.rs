@@ -13,7 +13,13 @@ impl BrowserCore {
             self.workspaces = private;
             return;
         }
-        let mut next_id = private.iter().chain(&old).map(|ws| ws.id + 1).max().unwrap_or(0);
+        let mut next_id = private
+            .iter()
+            .chain(&old)
+            .map(|ws| ws.id.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(self.next_workspace_id);
         let mut wanted = Workspace::defaults();
         if !declared.is_empty() {
             wanted = declared
@@ -31,8 +37,9 @@ impl BrowserCore {
         for (index, (ws, id)) in wanted.iter_mut().zip(found).enumerate() {
             ws.badge = (index + 1).to_string();
             ws.id = id.unwrap_or_else(|| {
-                next_id += 1;
-                next_id - 1
+                let assigned = next_id;
+                next_id = next_id.saturating_add(1);
+                assigned
             });
         }
         let first = wanted[0].id;
@@ -41,9 +48,15 @@ impl BrowserCore {
                 tab.workspace_id = first;
             }
         }
+        for closed in &mut self.recently_closed {
+            if old.iter().any(|ws| ws.id == closed.workspace_id) {
+                closed.workspace_id = first;
+            }
+        }
         if old.iter().any(|ws| ws.id == self.active_workspace) {
             self.active_workspace = first;
         }
+        self.next_workspace_id = next_id;
         wanted.extend(private);
         self.workspaces = wanted;
     }
@@ -55,6 +68,9 @@ impl BrowserCore {
             return;
         }
 
+        let current_private = self
+            .active_tab_id
+            .map_or_else(|| self.is_workspace_private(self.active_workspace), |id| self.is_tab_private(id));
         let candidate = self
             .tabs
             .iter()
@@ -68,7 +84,12 @@ impl BrowserCore {
                     .iter()
                     .find(|t| Some(t.id) != self.active_tab_id && t.workspace_id == self.active_workspace)
             })
-            .or_else(|| self.tabs.iter().find(|t| Some(t.id) != self.active_tab_id))
+            .or_else(|| {
+                self.tabs.iter().find(|t| {
+                    Some(t.id) != self.active_tab_id
+                        && self.is_workspace_private(t.workspace_id) == current_private
+                })
+            })
             .map(|t| t.id);
 
         if let Some(id) = candidate {
@@ -176,9 +197,16 @@ impl BrowserCore {
         let next_id = self
             .workspaces
             .iter()
-            .map(|w| w.id)
+            .map(|w| w.id.saturating_add(1))
+            .chain(
+                self.recently_closed
+                    .iter()
+                    .map(|c| c.workspace_id.saturating_add(1)),
+            )
             .max()
-            .map_or(0, |m| m + 1);
+            .unwrap_or(0)
+            .max(self.next_workspace_id);
+        self.next_workspace_id = next_id.saturating_add(1);
         self.workspaces.push(Workspace::private(next_id));
         self.active_workspace = next_id;
         self.open_tab_in_workspace(next_id, "wooble://start", true, script);
@@ -203,6 +231,10 @@ impl BrowserCore {
             .collect();
         for id in private_tab_ids {
             self.engine.destroy_view(id);
+            self.clear_logins_for_tab(id);
+            if self.page_fullscreen_tab == Some(id) {
+                self.page_fullscreen_tab = None;
+            }
             if self.split_tab_id == Some(id) {
                 self.split_tab_id = None;
             }
@@ -213,9 +245,17 @@ impl BrowserCore {
         self.tabs.retain(|t| t.workspace_id != ws_id);
         self.engine.reset_private_session();
         self.downloads.forget_private();
+        self.clear_bookmark_cache();
+        self.toasts.clear();
         self.workspaces.retain(|w| w.id != ws_id);
 
-        if let Some(normal_ws) = self.workspaces.iter().find(|w| !w.private).map(|w| w.id) {
+        let normal_ws = self
+            .workspaces
+            .iter()
+            .find(|w| !w.private && self.tabs.iter().any(|t| t.workspace_id == w.id))
+            .or_else(|| self.workspaces.iter().find(|w| !w.private))
+            .map(|w| w.id);
+        if let Some(normal_ws) = normal_ws {
             if self.active_workspace == ws_id || self.active_tab_id.is_none() {
                 self.switch_workspace(normal_ws);
             }

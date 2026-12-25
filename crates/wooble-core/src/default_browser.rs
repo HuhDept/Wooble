@@ -5,15 +5,60 @@
 //! notifies Explorer via `SHChangeNotify`, and opens Windows Default Apps settings so the
 //! user can set Wooble as default in one click.
 
-/// Check whether Wooble is already registered as a browser handler in the current user's registry.
+/// Check whether Wooble is already registered as a browser handler in the current user's registry
+/// and points to the current executable path.
 pub fn is_registered() -> bool {
     #[cfg(windows)]
     {
-        win_reg::key_exists(r"Software\Clients\StartMenuInternet\Wooble\Capabilities")
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let exe_str = exe.to_string_lossy();
+        if !win_reg::key_exists(r"Software\Clients\StartMenuInternet\Wooble\Capabilities") {
+            return false;
+        }
+        let url_cmd = win_reg::get_sz(r"Software\Classes\WoobleURL\shell\open\command", None);
+        let start_cmd = win_reg::get_sz(
+            r"Software\Clients\StartMenuInternet\Wooble\shell\open\command",
+            None,
+        );
+        url_cmd
+            .as_deref()
+            .is_some_and(|cmd| command_references_exe(cmd, &exe_str))
+            && start_cmd
+                .as_deref()
+                .is_some_and(|cmd| command_references_exe(cmd, &exe_str))
     }
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+fn open_command_for_exe(exe_path: &str) -> String {
+    format!("\"{exe_path}\" -- \"%1\"")
+}
+
+fn command_references_exe(command: &str, exe_path: &str) -> bool {
+    let trimmed = command.trim_start();
+    let registered_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        let Some(end) = rest.find('"') else {
+            return false;
+        };
+        &rest[..end]
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    if registered_exe.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        registered_exe.eq_ignore_ascii_case(exe_path)
+    }
+    #[cfg(not(windows))]
+    {
+        registered_exe == exe_path
     }
 }
 
@@ -46,7 +91,7 @@ pub fn open_default_apps_settings() -> Result<(), String> {
 fn register_for_exe(exe_path: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let open_cmd = format!("\"{exe_path}\" \"%1\"");
+        let open_cmd = open_command_for_exe(exe_path);
         let launch_cmd = format!("\"{exe_path}\"");
         let icon_val = format!("\"{exe_path}\",0");
 
@@ -160,6 +205,14 @@ mod win_reg {
             lp_data: *const u8,
             cb_data: u32,
         ) -> i32;
+        fn RegQueryValueExW(
+            h_key: HKey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
         fn RegCloseKey(h_key: HKey) -> i32;
     }
 
@@ -199,6 +252,60 @@ mod win_reg {
         } else {
             false
         }
+    }
+
+    pub fn get_sz(sub_key: &str, value_name: Option<&str>) -> Option<String> {
+        let sub = wide_nul(sub_key);
+        let mut handle: HKey = ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut handle)
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let name_wide = value_name.map(wide_nul);
+        let name_ptr = name_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let query_len = unsafe {
+            RegQueryValueExW(
+                handle,
+                name_ptr,
+                ptr::null_mut(),
+                &mut reg_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if query_len != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 {
+            unsafe {
+                RegCloseKey(handle);
+            }
+            return None;
+        }
+        let mut wide = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let query_data = unsafe {
+            RegQueryValueExW(
+                handle,
+                name_ptr,
+                ptr::null_mut(),
+                &mut reg_type,
+                wide.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(handle);
+        }
+        if query_data != ERROR_SUCCESS || reg_type != REG_SZ {
+            return None;
+        }
+        let u16_len = (byte_len as usize) / 2;
+        wide.truncate(u16_len);
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        Some(String::from_utf16_lossy(&wide))
     }
 
     pub fn set_sz(sub_key: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
@@ -273,5 +380,37 @@ mod win_reg {
                 "Could not open Windows Default Apps settings (ShellExecuteW code {code})"
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_command_uses_end_of_options_separator() {
+        assert_eq!(
+            open_command_for_exe(r"C:\Program Files\Wooble\wooble.exe"),
+            r#""C:\Program Files\Wooble\wooble.exe" -- "%1""#
+        );
+    }
+
+    #[test]
+    fn command_references_exe_verifies_exact_executable_path() {
+        let exe = r"C:\Program Files\Wooble\wooble.exe";
+        assert!(command_references_exe(&open_command_for_exe(exe), exe));
+        assert!(command_references_exe(&format!("\"{exe}\""), exe));
+        assert!(!command_references_exe(
+            r#""C:\Other\wooble.exe" -- "%1""#,
+            exe
+        ));
+        assert!(!command_references_exe("", exe));
+        assert!(!command_references_exe("\"unterminated", exe));
+
+        #[cfg(windows)]
+        assert!(command_references_exe(
+            r#""c:\program files\wooble\WOOBLE.EXE" -- "%1""#,
+            exe
+        ));
     }
 }

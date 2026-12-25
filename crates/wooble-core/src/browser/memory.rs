@@ -79,6 +79,7 @@ impl BrowserCore {
             return false;
         }
 
+        let current_private = self.is_tab_private(current_id);
         let replacement = self
             .tabs
             .iter()
@@ -92,7 +93,11 @@ impl BrowserCore {
                     .iter()
                     .find(|t| t.id != current_id && t.workspace_id == self.active_workspace)
             })
-            .or_else(|| self.tabs.iter().find(|t| t.id != current_id))
+            .or_else(|| {
+                self.tabs.iter().find(|t| {
+                    t.id != current_id && self.is_workspace_private(t.workspace_id) == current_private
+                })
+            })
             .map(|t| t.id);
 
         if let Some(other_id) = replacement {
@@ -136,13 +141,15 @@ impl BrowserCore {
     /// so tabs that can never be hibernated do not keep waking the window.
     pub fn policy_may_hibernate(&self, tab: &Tab, policy: &MemoryPolicy) -> bool {
         let host = tab.host();
+        let site_keep_alive =
+            !self.is_workspace_private(tab.workspace_id) && self.site_prefs(&host).keep_alive;
         !tab.state.is_hibernated()
             && Some(tab.id) != self.active_tab_id
             && Some(tab.id) != self.split_tab_id
             && !tab.pinned
             && !tab.form_dirty
             && !(tab.has_audio && !policy.suspend_media_in_bg)
-            && !self.site_prefs(&host).keep_alive
+            && !site_keep_alive
             && !policy.keep_alive.iter().any(|pattern| glob_match(pattern, &host))
     }
 
@@ -168,10 +175,12 @@ impl BrowserCore {
             }
 
             let host = tab.host();
-            let is_keep_alive = self.site_prefs(&host).keep_alive || policy
-                .keep_alive
-                .iter()
-                .any(|pattern| glob_match(pattern, &host));
+            let is_keep_alive = (!self.is_workspace_private(tab.workspace_id)
+                && self.site_prefs(&host).keep_alive)
+                || policy
+                    .keep_alive
+                    .iter()
+                    .any(|pattern| glob_match(pattern, &host));
             if is_keep_alive {
                 continue;
             }

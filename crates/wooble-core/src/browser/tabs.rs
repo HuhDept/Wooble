@@ -28,6 +28,18 @@ impl BrowserCore {
         activate: bool,
         script: &dyn ScriptEngine,
     ) -> u64 {
+        self.open_url_in_workspace_with_prefs(workspace_id, url, activate, None, None, script)
+    }
+
+    fn open_url_in_workspace_with_prefs(
+        &mut self,
+        workspace_id: usize,
+        url: String,
+        activate: bool,
+        js_override: Option<bool>,
+        zoom_override: Option<u16>,
+        script: &dyn ScriptEngine,
+    ) -> u64 {
         let ws = if self.workspaces.iter().any(|w| w.id == workspace_id) {
             workspace_id
         } else {
@@ -39,6 +51,7 @@ impl BrowserCore {
         let (decision, req_actions) = script.eval_request(&req);
         self.network.record(&req, &decision, is_private);
 
+        let blocked = matches!(decision, RuleDecision::Block);
         let mut js_enabled = true;
         let (final_url, title) = match decision {
             RuleDecision::Allow => {
@@ -63,7 +76,7 @@ impl BrowserCore {
         };
 
         let id = self.next_tab_id;
-        self.next_tab_id += 1;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
 
         if activate {
             for tab in &mut self.tabs {
@@ -79,8 +92,14 @@ impl BrowserCore {
         } else {
             self.site_prefs(&tab.host())
         };
-        tab.js_enabled = js_enabled && prefs.js_enabled.unwrap_or(true);
-        tab.zoom_percent = prefs.zoom_percent.unwrap_or(100);
+        tab.js_enabled = if blocked {
+            false
+        } else {
+            js_override.unwrap_or_else(|| js_enabled && prefs.js_enabled.unwrap_or(true))
+        };
+        tab.zoom_percent = zoom_override
+            .map(|z| z.clamp(50, 300))
+            .unwrap_or_else(|| prefs.zoom_percent.unwrap_or(100));
         tab.state = if activate {
             TabState::Active
         } else {
@@ -125,6 +144,7 @@ impl BrowserCore {
         };
         let closed_ws = self.tabs[pos].workspace_id;
         let was_private = self.is_workspace_private(closed_ws);
+        self.clear_logins_for_tab(id);
         self.engine.destroy_view(id);
         let removed = self.tabs.remove(pos);
 
@@ -183,6 +203,16 @@ impl BrowserCore {
             return;
         };
 
+        let prev_active = self.active_tab_id;
+        let is_private = self.is_workspace_private(self.tabs[idx].workspace_id);
+        if self.split_tab_id == Some(id) {
+            self.split_tab_id = prev_active.filter(|&prev| {
+                prev != id
+                    && self.tab(prev).is_some()
+                    && self.is_tab_private(prev) == is_private
+            });
+        }
+
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != idx && tab.state.is_active() {
                 tab.state = TabState::Background;
@@ -190,7 +220,6 @@ impl BrowserCore {
         }
 
         let (w, h) = self.default_viewport;
-        let is_private = self.is_workspace_private(self.tabs[idx].workspace_id);
         let ws = {
             let tab = &mut self.tabs[idx];
             if tab.state.is_hibernated() || self.engine.view_info(id).is_none() {
@@ -213,10 +242,30 @@ impl BrowserCore {
     /// Reopen the most recently closed non-private tab (`Ctrl+Shift+T`).
     pub fn reopen_closed_tab(&mut self, script: &dyn ScriptEngine) -> Option<u64> {
         let closed = self.recently_closed.pop()?;
-        let id = self.open_url_in_workspace(closed.workspace_id, closed.url, true, script);
-        self.set_js(id, closed.js_enabled);
-        self.set_tab_zoom(id, closed.zoom_percent);
-        if let Some(tab) = self.tab_mut(id) {
+        let target_ws = if self
+            .workspaces
+            .iter()
+            .any(|w| w.id == closed.workspace_id && !w.private)
+        {
+            closed.workspace_id
+        } else {
+            self.workspaces
+                .iter()
+                .find(|w| !w.private)
+                .map_or(0, |w| w.id)
+        };
+        let id = self.open_url_in_workspace_with_prefs(
+            target_ws,
+            closed.url,
+            true,
+            Some(closed.js_enabled),
+            Some(closed.zoom_percent),
+            script,
+        );
+        let was_blocked = self
+            .tab(id)
+            .is_some_and(|tab| tab.url.starts_with("wooble://blocked/"));
+        if !was_blocked && let Some(tab) = self.tab_mut(id) {
             if !closed.title.is_empty() {
                 tab.title = closed.title;
             }

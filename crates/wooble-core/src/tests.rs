@@ -705,3 +705,340 @@ fn workspaces_follow_the_script_and_never_lose_tabs() {
     core.sync_workspaces(&[]);
     assert_eq!(names(&core), ["Main", "Dev", "Media", "Private"]);
 }
+
+#[test]
+fn non_web_schemes_do_not_persist_site_prefs() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("wooble-site-prefs-scheme-{stamp}.sqlite3"));
+    let script = MockScript::default();
+
+    {
+        let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+        core.open_profile_at(&db_path);
+        for url in [
+            "data:text/html,https://evil.example/payload",
+            "file:///C:/Users/test/index.html",
+            "about:blank",
+        ] {
+            let tab = core.open_tab(url, &script);
+            core.change_page_zoom(Some(25));
+            core.toggle_js(tab);
+        }
+        let web = core.open_tab("https://real.example/page", &script);
+        core.change_page_zoom(Some(25));
+        core.toggle_js(web);
+    }
+
+    let (_storage, profile) = wooble_storage::Storage::open(&db_path).unwrap();
+    assert!(!profile.sites.contains_key("evil.example"));
+    assert!(!profile.sites.contains_key(""));
+    assert!(!profile.sites.contains_key("about"));
+    let real = profile.sites.get("real.example").expect("https site prefs saved");
+    assert_eq!(real.zoom_percent, Some(125));
+    assert_eq!(real.js_enabled, Some(false));
+
+    for suffix in ["sqlite3", "sqlite3-wal", "sqlite3-shm"] {
+        let _ = std::fs::remove_file(db_path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn private_isolation_covers_bookmarks_keep_alive_split_hibernate_and_close() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!("wooble-priv-iso-{stamp}.sqlite3"));
+    let mut script = MockScript::default();
+    script.policy.hibernate_after_secs = 60;
+    script.policy.ram_budget_mib = None;
+    script.policy.max_active_tabs = 8;
+
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    core.open_profile_at(&db_path);
+
+    // Put a tab in workspace 1 (not workspace 0) and mark keep_alive in normal profile.
+    let normal = core.open_tab_in_workspace(1, "https://stay.example/app", true, &script);
+    core.toggle_site_keep_alive(normal);
+    assert!(core.site_keeps_alive(normal));
+
+    let priv_ws = core.open_private_workspace(&script);
+    let priv_tab = core.open_tab_in_workspace(priv_ws, "https://stay.example/secret", true, &script);
+
+    // active_bookmark must return None for private tabs without querying/mutating SQLite.
+    assert!(core.active_bookmark(false).is_none());
+    assert!(core.active_bookmark(true).is_none());
+
+    // Normal-profile keep_alive must NOT apply to private tabs.
+    assert!(!core.site_keeps_alive(priv_tab));
+    let _priv_other = core.open_tab_in_workspace(priv_ws, "https://other.example/", true, &script);
+    assert!(core.policy_may_hibernate(core.tab(priv_tab).unwrap(), &script.policy));
+    core.tab_mut(priv_tab).unwrap().extra_idle_secs = 120;
+    assert_eq!(core.enforce_memory_policy(&script), 1);
+    assert!(core.tab(priv_tab).unwrap().state.is_hibernated());
+
+    // Closing all other private tabs leaves one private tab; toggle_split_auto and hibernate_current
+    // must NOT cross into normal tabs.
+    let extra_priv_tabs: Vec<u64> = core
+        .tabs
+        .iter()
+        .filter(|t| t.workspace_id == priv_ws && t.id != priv_tab)
+        .map(|t| t.id)
+        .collect();
+    for id in extra_priv_tabs {
+        core.close_tab(id);
+    }
+    core.activate_tab(priv_tab);
+    core.toggle_split_auto();
+    assert_eq!(core.split_tab_id, None);
+    assert!(!core.hibernate_current());
+    assert_eq!(core.active_tab_id, Some(priv_tab));
+
+    // close_private_workspace clears fullscreen, private toasts, and selects a normal workspace with tabs.
+    core.page_fullscreen_tab = Some(priv_tab);
+    core.push_toast("secret.example toast");
+    assert!(core.close_private_workspace());
+    assert_eq!(core.page_fullscreen_tab, None);
+    assert!(core.toasts.iter().all(|t| !t.message.contains("secret.example")));
+    assert_eq!(core.active_workspace, 1);
+    assert_eq!(core.active_tab_id, Some(normal));
+
+    drop(core);
+    for suffix in ["sqlite3", "sqlite3-wal", "sqlite3-shm"] {
+        let _ = std::fs::remove_file(db_path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn reopen_closed_tab_never_lands_in_private_workspace_and_respects_blocked_and_js() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+    // Close a normal tab in workspace 2 ("Media"), remove workspace 2 via sync_workspaces,
+    // then open a Private Workspace. Reopening must never place the normal tab into Private!
+    let ws2_tab = core.open_tab_in_workspace(2, "https://docs.example/guide", true, &script);
+    core.set_js(ws2_tab, false);
+    core.close_tab(ws2_tab);
+    core.sync_workspaces(&[WorkspaceConfig { name: "Main".into(), color: None }]);
+    let priv_ws = core.open_private_workspace(&script);
+
+    let reopened = core.reopen_closed_tab(&script).expect("reopen");
+    assert_ne!(core.tab(reopened).unwrap().workspace_id, priv_ws);
+    assert!(!core.is_tab_private(reopened));
+    assert!(!core.tab(reopened).unwrap().js_enabled);
+    assert!(!core.engine.view_info(reopened).unwrap().js_enabled);
+
+    // If a closed tab's URL is now blocked, reopening must keep the blocked URL/title/JS=false.
+    core.recently_closed.push(ClosedTab {
+        workspace_id: 0,
+        url: "https://ads.example.com/banner".into(),
+        title: "Original Ad Title".into(),
+        pinned: false,
+        js_enabled: true,
+        zoom_percent: 120,
+        history: vec!["https://ads.example.com/banner".into()],
+        history_index: 0,
+    });
+    let blocked_id = core.reopen_closed_tab(&script).expect("reopen blocked");
+    let tab = core.tab(blocked_id).unwrap();
+    assert!(tab.url.starts_with("wooble://blocked/"));
+    assert!(!tab.js_enabled);
+    assert_ne!(tab.title, "Original Ad Title");
+}
+
+#[test]
+fn activate_tab_enforces_distinct_split_and_internal_navigation_resets_page_state() {
+    let script = MockScript::default();
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+
+    let t1 = core.open_tab("https://one.example/", &script);
+    let t2 = core.open_tab("https://two.example/", &script);
+    core.set_split_tab(Some(t1));
+    assert_eq!(core.active_tab_id, Some(t2));
+    assert_eq!(core.split_tab_id, Some(t1));
+
+    // Activating the split tab swaps split to the previous active tab so active != split.
+    core.activate_tab(t1);
+    assert_eq!(core.active_tab_id, Some(t1));
+    assert_eq!(core.split_tab_id, Some(t2));
+    assert_ne!(core.active_tab_id, core.split_tab_id);
+
+    // Navigating to an internal URL resets transient web page state & fullscreen.
+    {
+        let tab = core.tab_mut(t1).unwrap();
+        tab.form_dirty = true;
+        tab.has_audio = true;
+        tab.loading = true;
+        tab.favicon = Some(std::sync::Arc::from([0u8; 4]));
+        tab.status_text = Some("https://hover.example".into());
+    }
+    core.page_fullscreen_tab = Some(t1);
+    core.navigate_tab(t1, "wooble://history", &script);
+    let tab = core.tab(t1).unwrap();
+    assert!(!tab.form_dirty);
+    assert!(!tab.has_audio);
+    assert!(!tab.loading);
+    assert!(tab.favicon.is_none());
+    assert!(tab.status_text.is_none());
+    assert_eq!(core.page_fullscreen_tab, None);
+
+    // Navigating back to an internal URL via history also resets transient state.
+    core.navigate_tab(t1, "https://three.example/", &script);
+    {
+        let tab = core.tab_mut(t1).unwrap();
+        tab.form_dirty = true;
+        tab.has_audio = true;
+        tab.loading = true;
+        tab.status_text = Some("status".into());
+    }
+    core.page_fullscreen_tab = Some(t1);
+    assert!(core.go_back(t1));
+    let tab = core.tab(t1).unwrap();
+    assert_eq!(tab.url, "wooble://history");
+    assert!(!tab.form_dirty && !tab.has_audio && !tab.loading && tab.status_text.is_none());
+    assert_eq!(core.page_fullscreen_tab, None);
+}
+
+#[test]
+fn restore_session_sanitizes_empty_workspaces_missing_primary_and_zoom() {
+    let mut core = BrowserCore::new(Box::new(StubEngine::new()));
+    let session = wooble_storage::Session {
+        active_workspace: 99,
+        primary: None,
+        split: Some(u64::MAX),
+        workspaces: Vec::new(),
+        tabs: vec![wooble_storage::SessionTab {
+            id: u64::MAX,
+            workspace_id: 99,
+            url: "https://example.org/".into(),
+            title: "Example".into(),
+            pinned: false,
+            js_enabled: true,
+            zoom_percent: 999,
+            scroll_y: 0,
+            history: vec![],
+            history_index: 0,
+        }],
+    };
+    core.restore_session(&session);
+    assert!(!core.workspaces.is_empty());
+    assert_eq!(core.active_tab_id, Some(u64::MAX));
+    assert_eq!(core.split_tab_id, None);
+    assert_eq!(core.tab(u64::MAX).unwrap().zoom_percent, 300);
+    assert_eq!(core.next_tab_id, u64::MAX);
+}
+
+#[test]
+fn events_actions_and_js_injection_respect_bounds_scope_and_js_enabled() {
+    struct ZoomAndInjectScript {
+        base: MockScript,
+    }
+    impl ScriptEngine for ZoomAndInjectScript {
+        fn reload(&mut self, s: &str) -> Result<(), Vec<LangDiagnostic>> { self.base.reload(s) }
+        fn source(&self) -> &str { self.base.source() }
+        fn theme(&self) -> &ThemeConfig { self.base.theme() }
+        fn memory_policy(&self) -> &MemoryPolicy { self.base.memory_policy() }
+        fn bindings(&self) -> &[KeyBinding] { self.base.bindings() }
+        fn rule_count(&self) -> usize { self.base.rule_count() }
+        fn bytecode_bytes(&self) -> usize { self.base.bytecode_bytes() }
+        fn eval_request(&self, req: &RequestInfo) -> (RuleDecision, Vec<Action>) {
+            self.base.eval_request(req)
+        }
+        fn eval_tab_open(&self, tab: &TabSnapshot) -> Vec<Action> {
+            if tab.host == "hugezoom.example" {
+                vec![Action::SetZoom(999)]
+            } else {
+                vec![]
+            }
+        }
+        fn eval_tab_idle(&self, tab: &TabSnapshot) -> Vec<Action> { self.base.eval_tab_idle(tab) }
+    }
+
+    #[derive(Default)]
+    struct RecordingEngine {
+        inner: StubEngine,
+        events: Vec<EngineEvent>,
+        injected: std::rc::Rc<std::cell::RefCell<Vec<(u64, PageInjection)>>>,
+    }
+    impl WebEngineBackend for RecordingEngine {
+        fn kind(&self) -> BackendKind { self.inner.kind() }
+        fn name(&self) -> &'static str { "recording" }
+        fn create_view(&mut self, id: u64, url: &str, w: u32, h: u32, js: bool) {
+            self.inner.create_view(id, url, w, h, js);
+        }
+        fn destroy_view(&mut self, id: u64) { self.inner.destroy_view(id); }
+        fn navigate(&mut self, id: u64, url: &str) { self.inner.navigate(id, url); }
+        fn resize(&mut self, id: u64, w: u32, h: u32) { self.inner.resize(id, w, h); }
+        fn set_js_enabled(&mut self, id: u64, on: bool) { self.inner.set_js_enabled(id, on); }
+        fn inject_page_content(&mut self, tab_id: u64, _url: &str, content: Vec<PageInjection>) {
+            let mut log = self.injected.borrow_mut();
+            for item in content {
+                log.push((tab_id, item));
+            }
+        }
+        fn active_view_count(&self) -> usize { self.inner.active_view_count() }
+        fn view_info(&self, id: u64) -> Option<&wooble_engine::SurfaceInfo> { self.inner.view_info(id) }
+        fn drain_events(&mut self) -> Vec<EngineEvent> { std::mem::take(&mut self.events) }
+        fn tick(&mut self) {}
+    }
+
+    let script = ZoomAndInjectScript { base: MockScript::default() };
+    let engine = RecordingEngine::default();
+    let injected = engine.injected.clone();
+    let mut core = BrowserCore::new(Box::new(engine));
+    let t1 = core.open_tab("https://first.example/", &script);
+    let t2 = core.open_tab("https://second.example/", &script);
+    assert_eq!(core.active_tab_id, Some(t2));
+
+    // Action::InjectJs must not inject JS when tab.js_enabled is false, while InjectCss still works.
+    core.set_js(t2, false);
+    core.apply_action(Action::InjectJs("alert(1)".into()), &script);
+    core.apply_action(Action::InjectCss("body{}".into()), &script);
+    assert_eq!(
+        *injected.borrow(),
+        vec![(t2, PageInjection::Css("body{}".into()))]
+    );
+
+    // apply_tab_scoped_action targets t1 (not active t2) for TogglePin, Many, CloseTab.
+    core.apply_tab_scoped_action(
+        t1,
+        Action::Many(vec![Action::TogglePin, Action::SetZoom(10)]),
+        &script,
+    );
+    assert!(core.tab(t1).unwrap().pinned);
+    assert!(!core.tab(t2).unwrap().pinned);
+    assert_eq!(core.tab(t1).unwrap().zoom_percent, 50);
+
+    core.apply_tab_scoped_action(t1, Action::CloseTab, &script);
+    assert!(core.tab(t1).is_none());
+    assert!(core.tab(t2).is_some());
+
+    // UrlChanged clamps SetZoom to 50..=300 and NetworkObserved strips ?query/#fragment from path.
+    let mut engine = RecordingEngine::default();
+    engine.events.push(EngineEvent::UrlChanged {
+        tab_id: t2,
+        url: "https://hugezoom.example/page".into(),
+        replaced: false,
+    });
+    engine.events.push(EngineEvent::NetworkObserved {
+        url: "https://cdn.example/assets/app.js?token=secret#hash".into(),
+        host: "cdn.example".into(),
+        resource_type: "script".into(),
+        is_third_party: true,
+        decision: RuleDecision::Allow,
+        private: false,
+    });
+    core.engine = Box::new(engine);
+    core.drain_engine_events(&script);
+
+    assert_eq!(core.tab(t2).unwrap().zoom_percent, 300);
+    let last_net = core.network.recent().front().expect("network event recorded");
+    assert_eq!(last_net.host, "cdn.example");
+    assert_eq!(
+        extract_path("https://cdn.example/assets/app.js?token=secret#hash"),
+        "/assets/app.js"
+    );
+}
