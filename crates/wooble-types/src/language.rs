@@ -16,8 +16,8 @@ fn prefers_russian(locales: impl IntoIterator<Item = String>) -> bool {
     locales
         .into_iter()
         .find_map(|locale| match locale.split(['-', '_']).next() {
-            Some("ru") => Some(true),
-            Some("en") => Some(false),
+            Some(lang) if lang.eq_ignore_ascii_case("ru") => Some(true),
+            Some(lang) if lang.eq_ignore_ascii_case("en") => Some(false),
             _ => None,
         })
         .unwrap_or(false)
@@ -42,6 +42,9 @@ mod tests {
     fn first_translated_system_language_wins() {
         for (locales, russian) in [
             (&["ru-RU", "en-US"][..], true),
+            (&["RU", "en-US"], true),
+            (&["Ru_RU", "en-US"], true),
+            (&["EN", "ru-RU"], false),
             (&["en-US", "ru-RU"], false),
             (&["kk-KZ", "ru-RU", "en-US"], true),
             (&["de-DE"], false),

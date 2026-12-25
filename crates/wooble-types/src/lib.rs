@@ -22,6 +22,9 @@ impl Color {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.strip_prefix('#').unwrap_or(hex);
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -366,13 +369,149 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 
 /// Extract host from a URL string without pulling heavy URL parsing crates.
 pub fn extract_host(url: &str) -> String {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
+    let cleaned_owned;
+    let url = if trimmed.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        cleaned_owned = trimmed
+            .chars()
+            .filter(|&c| !matches!(c, '\t' | '\r' | '\n'))
+            .collect::<String>();
+        cleaned_owned.as_str()
+    } else {
+        trimmed
+    };
+    if url.is_empty() {
+        return String::new();
+    }
+
+    let before_delim = url.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let mut is_file_scheme = false;
+    let without_scheme = if let Some(colon) = before_delim.find(':') {
+        let candidate = &before_delim[..colon];
+        let is_valid_scheme = !candidate.is_empty()
+            && candidate.as_bytes()[0].is_ascii_alphabetic()
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if is_valid_scheme {
+            // Non-hierarchical / opaque schemes never carry a network host.
+            if candidate.eq_ignore_ascii_case("data")
+                || candidate.eq_ignore_ascii_case("about")
+                || candidate.eq_ignore_ascii_case("javascript")
+                || candidate.eq_ignore_ascii_case("blob")
+                || candidate.eq_ignore_ascii_case("mailto")
+                || candidate.eq_ignore_ascii_case("view-source")
+            {
+                return String::new();
+            }
+            let after_colon = &url[colon + 1..];
+            if candidate.eq_ignore_ascii_case("file") {
+                is_file_scheme = true;
+                let b = after_colon.as_bytes();
+                if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+                    &after_colon[2..]
+                } else {
+                    return String::new();
+                }
+            } else if candidate.eq_ignore_ascii_case("http")
+                || candidate.eq_ignore_ascii_case("https")
+                || candidate.eq_ignore_ascii_case("ws")
+                || candidate.eq_ignore_ascii_case("wss")
+                || candidate.eq_ignore_ascii_case("ftp")
+            {
+                if after_colon.starts_with('/') || after_colon.starts_with('\\') {
+                    after_colon.trim_start_matches(['/', '\\'])
+                } else {
+                    return String::new();
+                }
+            } else if let Some(rest) = after_colon.strip_prefix("//") {
+                rest
+            } else {
+                // Distinguish bare `host:port/path` from opaque `scheme:opaque`.
+                let port_part = &before_delim[colon + 1..];
+                if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+                    url
+                } else {
+                    return String::new();
+                }
+            }
+        } else {
+            url
+        }
+    } else {
+        url
+    };
+
+    let authority = without_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if is_file_scheme
+        && authority.len() == 2
+        && authority.as_bytes()[0].is_ascii_alphabetic()
+        && authority.as_bytes()[1] == b':'
+    {
+        return String::new();
+    }
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     // An IPv6 host keeps its brackets and its colons.
-    let end = host_port.find(']').map(|i| i + 1).or_else(|| host_port.find(':'));
-    host_port[..end.unwrap_or(host_port.len())].to_lowercase()
+    let end = if host_port.starts_with('[') {
+        host_port.find(']').map(|i| i + 1)
+    } else {
+        host_port.find(':')
+    };
+    host_port[..end.unwrap_or(host_port.len())]
+        .trim_end_matches('.')
+        .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_from_hex_rejects_non_ascii_without_panicking() {
+        assert_eq!(Color::from_hex("#112233"), Some(Color::rgb(0x11, 0x22, 0x33)));
+        assert_eq!(
+            Color::from_hex("11223344"),
+            Some(Color::rgba(0x11, 0x22, 0x33, 0x44))
+        );
+        // Multi-byte UTF-8 strings with byte length 6 or 8 must not panic when slicing.
+        assert_eq!(Color::from_hex("#€€"), None);
+        assert_eq!(Color::from_hex("€€"), None);
+        assert_eq!(Color::from_hex("#€€ab"), None);
+        assert_eq!(Color::from_hex("фффф"), None);
+    }
+
+    #[test]
+    fn extract_host_handles_schemes_control_chars_backslashes_and_fqdn_dots() {
+        // Non-hierarchical / opaque schemes must never leak hosts from their payload.
+        for url in [
+            "data:text/html,https://evil.example/page",
+            "DATA:text/html,http://evil.example/page",
+            "about:blank",
+            "about:https://evil.example/",
+            "javascript://example.com/%0aalert(1)",
+            "JavaScript:fetch('https://evil.example')",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            "mailto:user@example.com",
+            "view-source:https://example.com/page",
+            "file:///C:/Users/alice/index.html",
+            "file:/C:/Users/alice/index.html",
+            "file://C:/Users/alice/index.html",
+        ] {
+            assert_eq!(extract_host(url), "", "{url}");
+        }
+
+        assert_eq!(extract_host("file://fileserver/share/doc.html"), "fileserver");
+        assert_eq!(extract_host("https://example.com./path"), "example.com");
+        assert_eq!(extract_host("https://Example.COM.:8443/path"), "example.com");
+        assert_eq!(extract_host("https://evil.com\\@good.com/"), "evil.com");
+        assert_eq!(extract_host("https://ex\tample.com/\r\nfoo"), "example.com");
+        assert_eq!(extract_host("https://user:pass@Example.org:443/x"), "example.org");
+        assert_eq!(extract_host("http://[::1]:8080/a"), "[::1]");
+        assert_eq!(extract_host("[::1]:8080/a"), "[::1]");
+        assert_eq!(extract_host("localhost:8080/a"), "localhost");
+        assert_eq!(extract_host("wooble://history"), "history");
+    }
 }

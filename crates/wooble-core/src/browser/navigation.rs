@@ -48,6 +48,7 @@ impl BrowserCore {
         } else {
             self.site_prefs(&extract_host(&final_url))
         };
+        let target_is_internal = wooble_engine::is_internal_url(&final_url);
         let remaining_open_actions = {
             let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
                 return;
@@ -65,6 +66,13 @@ impl BrowserCore {
             tab.renderer = RendererMode::Software;
             tab.last_active = Instant::now();
             tab.extra_idle_secs = 0;
+            if target_is_internal {
+                tab.form_dirty = false;
+                tab.has_audio = false;
+                tab.loading = false;
+                tab.favicon = None;
+                tab.status_text = None;
+            }
 
             let open_actions = script.eval_tab_open(&tab.snapshot());
             let (early_content, remaining) = apply_pre_load_tab_actions(tab, open_actions);
@@ -92,6 +100,11 @@ impl BrowserCore {
 
             remaining
         };
+
+        if target_is_internal && self.page_fullscreen_tab == Some(tab_id) {
+            self.page_fullscreen_tab = None;
+        }
+        self.clear_logins_on_origin_change(tab_id);
 
         for action in req_actions {
             self.apply_tab_scoped_action(tab_id, action, script);
@@ -129,6 +142,7 @@ impl BrowserCore {
         } else {
             self.site_prefs(&extract_host(&target))
         };
+        let target_is_internal = wooble_engine::is_internal_url(&target);
         let tab = &mut self.tabs[index];
         let new_site = (tab.host() != extract_host(&target)).then_some(prefs);
         tab.history_index = next;
@@ -137,6 +151,13 @@ impl BrowserCore {
         tab.title = derive_title(&target);
         tab.last_active = Instant::now();
         tab.extra_idle_secs = 0;
+        if target_is_internal {
+            tab.form_dirty = false;
+            tab.has_audio = false;
+            tab.loading = false;
+            tab.favicon = None;
+            tab.status_text = None;
+        }
         apply_page_rules(self.engine.as_mut(), tab, self.tab_open_rules.as_ref(), new_site);
 
         if tab.state.is_hibernated() || self.engine.view_info(tab_id).is_none() {
@@ -152,6 +173,10 @@ impl BrowserCore {
             self.engine.navigate(tab_id, &target);
             self.engine.set_page_zoom(tab_id, f32::from(tab.zoom_percent) / 100.0);
         }
+        if target_is_internal && self.page_fullscreen_tab == Some(tab_id) {
+            self.page_fullscreen_tab = None;
+        }
+        self.clear_logins_on_origin_change(tab_id);
         true
     }
 

@@ -24,8 +24,17 @@ pub fn normalize_url_input(raw: &str, engines: &[SearchEngine]) -> String {
     if let Ok(parsed) = url::Url::parse(input)
         && matches!(parsed.scheme(), "http" | "https" | "wooble" | "about" | "file" | "data")
     {
-        let scheme_end = input.find(':').expect("parsed URL has a scheme");
-        return format!("{}{}", parsed.scheme(), &input[scheme_end..]);
+        let normalized = parsed.as_str();
+        if matches!(parsed.scheme(), "http" | "https")
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && !input.ends_with(['/', '\\'])
+            && let Some(without_slash) = normalized.strip_suffix('/')
+        {
+            return without_slash.to_string();
+        }
+        return normalized.to_string();
     }
 
     let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
@@ -143,6 +152,22 @@ mod address_normalization_tests {
         assert_eq!(normalize_url_input("localhost.example/a", &[]), "https://localhost.example/a");
         assert_eq!(normalize_url_input("data:text/html,hello", &[]), "data:text/html,hello");
         assert_eq!(normalize_url_input("hello world", &[]), "https://duckduckgo.com/?q=hello+world");
+        assert_eq!(normalize_url_input("https://example.org", &[]), "https://example.org");
+        assert_eq!(normalize_url_input("https://example.org/", &[]), "https://example.org/");
+        assert_eq!(normalize_url_input("wooble://start", &[]), "wooble://start");
+        assert_eq!(normalize_url_input("WOOBLE://history", &[]), "wooble://history");
+        assert_eq!(
+            normalize_url_input("https://evil.com\\@good.com", &[]),
+            "https://evil.com/@good.com"
+        );
+        assert_eq!(
+            normalize_url_input("https://ex\tample.com/pa\nth", &[]),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            normalize_url_input("https://пример.рф/test", &[]),
+            "https://xn--e1afmkfd.xn--p1ai/test"
+        );
     }
 
     #[test]

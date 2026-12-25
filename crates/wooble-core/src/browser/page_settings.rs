@@ -15,9 +15,14 @@ impl BrowserCore {
             });
             self.engine.set_page_zoom(tab_id, f32::from(tab.zoom_percent) / 100.0);
             let zoom = tab.zoom_percent;
-            if !is_private && !wooble_engine::is_internal_url(&tab.url) {
+            if !is_private
+                && !wooble_engine::is_internal_url(&tab.url)
+                && (tab.url.starts_with("http://") || tab.url.starts_with("https://"))
+            {
                 let host = tab.host();
-                self.update_site_prefs(host, |prefs| prefs.zoom_percent = Some(zoom));
+                if !host.is_empty() {
+                    self.update_site_prefs(host, |prefs| prefs.zoom_percent = Some(zoom));
+                }
             }
         }
     }
@@ -34,9 +39,14 @@ impl BrowserCore {
             tab.js_enabled = !tab.js_enabled;
             let enabled = tab.js_enabled;
             self.engine.set_js_enabled(tab_id, enabled);
-            if !is_private && !wooble_engine::is_internal_url(&tab.url) {
+            if !is_private
+                && !wooble_engine::is_internal_url(&tab.url)
+                && (tab.url.starts_with("http://") || tab.url.starts_with("https://"))
+            {
                 let host = tab.host();
-                self.update_site_prefs(host, |prefs| prefs.js_enabled = Some(enabled));
+                if !host.is_empty() {
+                    self.update_site_prefs(host, |prefs| prefs.js_enabled = Some(enabled));
+                }
             }
         }
     }

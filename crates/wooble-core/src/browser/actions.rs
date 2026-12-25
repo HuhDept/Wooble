@@ -155,7 +155,13 @@ impl BrowserCore {
     }
 
     fn inject_into_active_tab(&mut self, content: PageInjection) {
-        if let Some((id, url)) = self.active_tab().map(|tab| (tab.id, tab.url.clone())) {
+        if let Some((id, url, js_enabled)) = self
+            .active_tab()
+            .map(|tab| (tab.id, tab.url.clone(), tab.js_enabled))
+        {
+            if matches!(content, PageInjection::JavaScript(_)) && !js_enabled {
+                return;
+            }
             self.engine.inject_page_content(id, &url, vec![content]);
         }
     }
@@ -168,6 +174,14 @@ impl BrowserCore {
             Action::SetRenderer(mode) => self.set_tab_renderer(tab_id, mode),
             Action::HibernateTab => {
                 self.hibernate_tab(tab_id);
+            }
+            Action::CloseTab => self.close_tab(tab_id),
+            Action::Reload => self.reload_tab(tab_id, script),
+            Action::TogglePin => self.toggle_pin(tab_id),
+            Action::Many(actions) => {
+                for action in actions {
+                    self.apply_tab_scoped_action(tab_id, action, script);
+                }
             }
             Action::Notify(msg) => self.push_toast(msg),
             // Pages get these early in their load, see `set_early_page_content`.

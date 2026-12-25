@@ -99,7 +99,9 @@ impl BrowserCore {
                                 for action in script.eval_tab_open(&snapshot) {
                                     match action {
                                         Action::SetJs(enabled) => tab.js_enabled = enabled,
-                                        Action::SetZoom(percent) => tab.zoom_percent = percent,
+                                        Action::SetZoom(percent) => {
+                                            tab.zoom_percent = percent.clamp(50, 300);
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -113,6 +115,7 @@ impl BrowserCore {
                             tab.url = url;
                         }
                     }
+                    self.clear_logins_on_origin_change(tab_id);
                 }
                 EngineEvent::TitleChanged { tab_id, title } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -158,10 +161,7 @@ impl BrowserCore {
                     decision,
                     private,
                 } => {
-                    let path = url
-                        .split_once("://")
-                        .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].to_string()))
-                        .unwrap_or_else(|| "/".to_string());
+                    let path = extract_path(&url);
                     let req = RequestInfo {
                         url,
                         host,

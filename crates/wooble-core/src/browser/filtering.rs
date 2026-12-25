@@ -46,10 +46,19 @@ impl BrowserCore {
                 Ok(files) => {
                     let (domains, cosmetic) = script.load_managed_blocklists(&files);
                     self.sync_request_filter(script);
-                    self.push_toast(tr!(
-                        "Списки обновлены. Доменов: {domains}, скрытие элементов: {cosmetic}",
-                        "Lists updated. Domains: {domains}, element hiding: {cosmetic}"
-                    ));
+                    let partial_errors = self.filters.take_errors();
+                    if partial_errors.is_empty() {
+                        self.push_toast(tr!(
+                            "Списки обновлены. Доменов: {domains}, скрытие элементов: {cosmetic}",
+                            "Lists updated. Domains: {domains}, element hiding: {cosmetic}"
+                        ));
+                    } else {
+                        let errors = partial_errors.join("; ");
+                        self.push_toast(tr!(
+                            "Списки обновлены частично (доменов: {domains}, скрытие элементов: {cosmetic}); ошибки: {errors}",
+                            "Lists partially updated (domains: {domains}, element hiding: {cosmetic}); errors: {errors}"
+                        ));
+                    }
                     return true;
                 }
                 Err(error) => {

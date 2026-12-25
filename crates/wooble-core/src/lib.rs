@@ -182,6 +182,7 @@ pub struct BrowserCore {
     tab_open_rules: Option<TabOpenFilter>,
     recently_closed: Vec<ClosedTab>,
     next_tab_id: u64,
+    next_workspace_id: usize,
     default_viewport: (u32, u32),
     last_policy_sweep: Instant,
     last_pressure: Option<Pressure>,
@@ -191,8 +192,14 @@ pub struct BrowserCore {
 
 impl BrowserCore {
     pub fn new(engine: Box<dyn WebEngineBackend>) -> Self {
+        let workspaces = Workspace::defaults();
+        let next_workspace_id = workspaces
+            .iter()
+            .map(|w| w.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         Self {
-            workspaces: Workspace::defaults(),
+            workspaces,
             tabs: Vec::new(),
             active_workspace: 0,
             active_tab_id: None,
@@ -216,6 +223,7 @@ impl BrowserCore {
             tab_open_rules: None,
             recently_closed: Vec::new(),
             next_tab_id: 1,
+            next_workspace_id,
             default_viewport: DEFAULT_VIEWPORT_SIZE,
             last_policy_sweep: Instant::now(),
             last_pressure: None,

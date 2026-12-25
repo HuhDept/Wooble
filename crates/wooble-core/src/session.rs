@@ -272,6 +272,8 @@ impl BrowserCore {
         };
         profile.storage.delete_history_entry(url.to_string());
         profile.history_page_items.retain(|item| item.url != url);
+        profile.history_page_query = None;
+        profile.pending_history_page = None;
         profile.history_query.clear();
         profile.history_results.clear();
         profile.pending_history = None;
@@ -283,6 +285,8 @@ impl BrowserCore {
         };
         profile.storage.clear_history();
         profile.history_page_items.clear();
+        profile.history_page_query = None;
+        profile.pending_history_page = None;
         profile.history_query.clear();
         profile.history_results.clear();
         profile.pending_history = None;
@@ -296,6 +300,7 @@ impl BrowserCore {
     }
 
     pub fn clear_site_data(&mut self) {
+        self.downloads.clear_cookies();
         match self.engine.clear_site_data() {
             Ok(()) => self.push_toast(tr("Cookies и данные сайтов удалены. Перезапустите Wooble, чтобы стереть остатки", "Cookies and site data deleted. Restart Wooble to erase the rest")),
             Err(error) => self.push_toast(tr!("Не удалось удалить данные сайтов: {error}", "Could not delete site data: {error}")),
@@ -416,8 +421,10 @@ impl BrowserCore {
     }
 
     pub fn site_keeps_alive(&self, tab_id: u64) -> bool {
-        self.tab(tab_id)
-            .is_some_and(|tab| self.site_prefs(&tab.host()).keep_alive)
+        !self.is_tab_private(tab_id)
+            && self
+                .tab(tab_id)
+                .is_some_and(|tab| self.site_prefs(&tab.host()).keep_alive)
     }
 
     pub fn toggle_site_keep_alive(&mut self, tab_id: u64) {
@@ -471,11 +478,20 @@ impl BrowserCore {
         (&profile.history_results, profile.pending_history.is_some())
     }
 
+    pub(crate) fn clear_bookmark_cache(&mut self) {
+        if let Some(profile) = &mut self.session {
+            profile.bookmark_url.clear();
+            profile.bookmarked = None;
+            profile.pending_bookmark = None;
+        }
+    }
+
     pub fn active_bookmark(&mut self, toggle: bool) -> Option<(Option<BookmarkDetails>, bool)> {
-        let tab = self
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.id) == self.active_tab_id)?;
+        let tab_id = self.active_tab_id?;
+        if self.is_tab_private(tab_id) {
+            return None;
+        }
+        let tab = self.tabs.iter().find(|tab| tab.id == tab_id)?;
         if !tab.url.starts_with("https://") && !tab.url.starts_with("http://") {
             return None;
         }
@@ -528,6 +544,10 @@ impl BrowserCore {
             profile.history_query.clear();
             profile.history_results.clear();
             profile.pending_history = None;
+            profile.start_bookmarks = None;
+            profile.pending_start_bookmarks = None;
+            profile.bookmarks_page_query = None;
+            profile.pending_bookmarks_page = None;
         }
     }
 
@@ -557,33 +577,54 @@ impl BrowserCore {
         )
     }
 
-    fn restore_session(&mut self, session: &Session) {
-        self.workspaces = session
+    pub(crate) fn restore_session(&mut self, session: &Session) {
+        if !session.workspaces.is_empty() {
+            self.workspaces = session
+                .workspaces
+                .iter()
+                .map(|workspace| Workspace {
+                    id: workspace.id,
+                    name: workspace.name.clone(),
+                    badge: workspace.badge.clone(),
+                    private: false,
+                    color: None,
+                })
+                .collect();
+        } else if self.workspaces.is_empty() {
+            self.workspaces = Workspace::defaults();
+        }
+        self.next_workspace_id = self
             .workspaces
             .iter()
-            .map(|workspace| Workspace {
-                id: workspace.id,
-                name: workspace.name.clone(),
-                badge: workspace.badge.clone(),
-                private: false,
-                color: None,
-            })
-            .collect();
-        self.active_workspace = session.active_workspace;
+            .map(|w| w.id.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(self.next_workspace_id);
+        let fallback_ws = self.workspaces.first().map_or(0, |w| w.id);
+        self.active_workspace = if self.workspaces.iter().any(|w| w.id == session.active_workspace) {
+            session.active_workspace
+        } else {
+            fallback_ws
+        };
         self.tabs = session
             .tabs
             .iter()
             .map(|saved| {
+                let ws_id = if self.workspaces.iter().any(|w| w.id == saved.workspace_id) {
+                    saved.workspace_id
+                } else {
+                    fallback_ws
+                };
                 let mut tab = Tab::new(
                     saved.id,
-                    saved.workspace_id,
+                    ws_id,
                     saved.url.clone(),
                     // The system language may have changed since the session was saved.
                     if is_internal_url(&saved.url) { derive_title(&saved.url) } else { saved.title.clone() },
                 );
                 tab.pinned = saved.pinned;
                 tab.js_enabled = saved.js_enabled;
-                tab.zoom_percent = saved.zoom_percent;
+                tab.zoom_percent = saved.zoom_percent.clamp(50, 300);
                 if !saved.history.is_empty() {
                     tab.history = saved.history.clone();
                     tab.history_index = saved.history_index.min(tab.history.len().saturating_sub(1));
@@ -595,10 +636,26 @@ impl BrowserCore {
                 tab
             })
             .collect();
-        self.next_tab_id = self.tabs.iter().map(|tab| tab.id).max().unwrap_or(0) + 1;
-        if let Some(primary) = session.primary {
+        self.next_tab_id = self
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let primary = session
+            .primary
+            .filter(|id| self.tabs.iter().any(|tab| tab.id == *id))
+            .or_else(|| self.tabs.first().map(|tab| tab.id));
+        if let Some(primary) = primary {
             self.activate_tab(primary);
-            self.set_split_tab(session.split);
+            let split = session
+                .split
+                .filter(|&id| id != primary && self.tabs.iter().any(|tab| tab.id == id));
+            self.set_split_tab(split);
+        } else {
+            self.active_tab_id = None;
+            self.split_tab_id = None;
         }
     }
 

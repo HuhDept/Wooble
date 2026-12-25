@@ -71,6 +71,7 @@ pub struct DownloadItem {
     /// Kept in memory until the download completes so a retry stays signed in.
     headers: DownloadRequestHeaders,
     source: Option<DownloadSource>,
+    suggested_filename: Option<String>,
 }
 
 impl DownloadItem {
@@ -229,11 +230,13 @@ pub fn sanitize_filename(raw: &str) -> String {
         }
     }
 
-    // Guard against Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+    // Guard against Windows reserved device names (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+    // COM0-9, LPT0-9, and Unicode superscript variants).
     let stem_upper = result
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end()
         .to_ascii_uppercase();
     if is_windows_reserved_name(&stem_upper) {
         result.insert(0, '_');
@@ -256,7 +259,7 @@ pub fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
     }
 
     let (stem, ext) = split_filename_stem_ext(&clean);
-    for idx in 1u64.. {
+    for idx in 1u64..=100_000 {
         let numbered = format!("{stem} ({idx}){ext}");
         let candidate = dir.join(numbered);
         if !path_or_part_exists(&candidate) {
@@ -297,12 +300,15 @@ pub fn open_in_file_manager(path: &Path) {
     #[cfg(windows)]
     {
         if path.is_file() {
-            let _ = Command::new("explorer.exe")
-                .arg("/select,")
-                .arg(path)
-                .spawn();
-        } else {
+            if !reveal_file_windows(path)
+                && let Some(parent) = path.parent().filter(|p| p.is_dir())
+            {
+                let _ = Command::new("explorer.exe").arg(parent).spawn();
+            }
+        } else if path.is_dir() {
             let _ = Command::new("explorer.exe").arg(path).spawn();
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            let _ = Command::new("explorer.exe").arg(parent).spawn();
         }
     }
 
@@ -310,19 +316,79 @@ pub fn open_in_file_manager(path: &Path) {
     {
         if path.is_file() {
             let _ = Command::new("open").arg("-R").arg(path).spawn();
-        } else {
+        } else if path.is_dir() {
             let _ = Command::new("open").arg(path).spawn();
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            let _ = Command::new("open").arg(parent).spawn();
         }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = if path.is_file() {
-            path.parent().unwrap_or(path)
-        } else {
+        let target = if path.is_dir() {
             path
+        } else {
+            path.parent().filter(|p| p.is_dir()).unwrap_or(path)
         };
         let _ = Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+#[cfg(windows)]
+fn reveal_file_windows(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let full = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let full_str = full.to_string_lossy();
+    let cleaned = if let Some(unc) = full_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = full_str.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        full_str.into_owned()
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&cleaned)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    unsafe {
+        let hr_com = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let com_inited = hr_com == S_OK || hr_com == S_FALSE;
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if com_inited {
+            CoUninitialize();
+        }
+        ok
     }
 }
 
@@ -438,9 +504,12 @@ impl DownloadManager {
         let id = self.next_id;
         self.next_id += 1;
 
-        let initial_filename = suggested_filename
+        let suggested_owned = suggested_filename
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let initial_filename = suggested_owned
+            .as_deref()
             .map(sanitize_filename)
             .unwrap_or_else(|| derive_filename_from_url(&url));
 
@@ -457,6 +526,7 @@ impl DownloadManager {
             status: DownloadStatus::Downloading,
             headers: headers.clone(),
             source,
+            suggested_filename: suggested_owned,
         };
         self.items.insert(0, item);
 
@@ -585,7 +655,19 @@ impl DownloadManager {
             return None;
         }
         let item = self.items.remove(pos);
-        Some(self.start_download_with_headers(item.url, None, item.headers, item.source))
+        Some(self.start_download_with_headers(
+            item.url,
+            item.suggested_filename.as_deref(),
+            item.headers,
+            item.source,
+        ))
+    }
+
+    /// Erase stored request cookies from all tracked downloads (e.g. after clearing site data).
+    pub fn clear_cookies(&mut self) {
+        for item in &mut self.items {
+            item.headers.cookie = None;
+        }
     }
 
     /// Links that looked like files but lead to pages: the tab to open each one in and its URL.
@@ -667,41 +749,107 @@ fn run_download_worker(
         return;
     }
 
-    let ua = headers.user_agent.as_deref().unwrap_or("Wooble/0.1");
+    let ua = sanitize_user_agent(headers.user_agent.as_deref());
     let config = ureq::Agent::config_builder()
         .user_agent(ua)
         .accept_encoding("")
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .build();
     let agent = ureq::Agent::new_with_config(config);
 
-    let mut req = agent.get(&url);
-    if let Some(cookie) = &headers.cookie
-        && !cookie.is_empty()
-    {
-        req = req.header("Cookie", cookie);
-    }
-    if let Some(referer) = &headers.referer
-        && !referer.is_empty()
-    {
-        req = req.header("Referer", referer);
-    }
+    let initial_origin = url::Url::parse(&url).ok().map(|parsed| parsed.origin());
+    let mut current_url = url.clone();
+    let mut redirects = 0usize;
+    const MAX_REDIRECTS: usize = 10;
 
-    let response = match req.call() {
-        Ok(resp) => resp,
-        Err(err) => {
-            if cancel.load(Ordering::Acquire) {
-                let _ = tx.send(WorkerEvent::Cancelled { id });
-            } else {
-                let _ = tx.send(WorkerEvent::Failed {
-                    id,
-                    error: format_ureq_error(&err),
-                });
-            }
+    let response = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = tx.send(WorkerEvent::Cancelled { id });
             return;
         }
+
+        let mut req = agent.get(&current_url);
+        let same_initial_origin = initial_origin.as_ref().is_some_and(|orig| {
+            url::Url::parse(&current_url)
+                .ok()
+                .is_some_and(|parsed| parsed.origin() == *orig)
+        });
+        if same_initial_origin
+            && let Some(cookie) = &headers.cookie
+            && !cookie.is_empty()
+        {
+            req = req.header("Cookie", cookie);
+        }
+        if let Some(referer) = compute_referer(headers.referer.as_deref(), &current_url) {
+            req = req.header("Referer", &referer);
+        }
+
+        let resp = match req.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(WorkerEvent::Cancelled { id });
+                } else {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        id,
+                        error: format_ureq_error(&err),
+                    });
+                }
+                return;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                let _ = tx.send(WorkerEvent::Failed {
+                    id,
+                    error: format!("HTTP {status}"),
+                });
+                return;
+            };
+            if redirects >= MAX_REDIRECTS {
+                let _ = tx.send(WorkerEvent::Failed {
+                    id,
+                    error: "Too many redirects".into(),
+                });
+                return;
+            }
+            let next_url = match url::Url::parse(&current_url)
+                .and_then(|base| base.join(location))
+            {
+                Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => parsed.into(),
+                Ok(_) => {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        id,
+                        error: "Unsupported redirect scheme".into(),
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        id,
+                        error: format!("Invalid redirect URL: {err}"),
+                    });
+                    return;
+                }
+            };
+            redirects += 1;
+            current_url = next_url;
+            continue;
+        }
+
+        break resp;
     };
 
     if cancel.load(Ordering::Acquire) {
@@ -738,11 +886,25 @@ fn run_download_worker(
         .map(|name| sanitize_filename(&name));
 
     let chosen_name = header_filename.unwrap_or(initial_filename);
-    let (mut dest_path, part, mut file) = loop {
+    const MAX_DEST_ATTEMPTS: usize = 10_000;
+    let mut attempts = 0usize;
+    let (dest_path, part, mut file) = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = tx.send(WorkerEvent::Cancelled { id });
+            return;
+        }
+        attempts += 1;
+        if attempts > MAX_DEST_ATTEMPTS {
+            let _ = tx.send(WorkerEvent::Failed {
+                id,
+                error: "Cannot allocate unique destination filename".into(),
+            });
+            return;
+        }
         let dest_path = unique_dest_path(&dir, &chosen_name);
         let part = part_path(&dest_path);
         match File::create_new(&part) {
-            Ok(file) if !dest_path.exists() => break (dest_path, part, file),
+            Ok(file) if dest_path.symlink_metadata().is_err() => break (dest_path, part, file),
             Ok(file) => {
                 // Another transfer finalized this name before we acquired its partial file.
                 drop(file);
@@ -758,11 +920,11 @@ fn run_download_worker(
             }
         }
     };
-    let mut final_filename = dest_path
+    let final_filename = dest_path
         .file_name()
         .and_then(|n| n.to_str())
         .map(ToOwned::to_owned)
-        .unwrap_or(chosen_name);
+        .unwrap_or_else(|| chosen_name.clone());
 
     let _ = tx.send(WorkerEvent::Started {
         id,
@@ -869,38 +1031,22 @@ fn run_download_worker(
         return;
     }
 
-    // Close the file handle before renaming (required on Windows).
+    // Close the file handle before finalizing (required on Windows).
     drop(file);
     mark_from_internet(&part);
 
-    if let Err(first_err) = fs::rename(&part, &dest_path) {
-        // Handle rare race where another file claimed `dest_path` mid-download.
-        if dest_path.exists() {
-            let retry_dest = unique_dest_path(&dir, &final_filename);
-            if fs::rename(&part, &retry_dest).is_ok() {
-                final_filename = retry_dest
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(final_filename);
-                dest_path = retry_dest;
-            } else {
-                let _ = fs::remove_file(&part);
-                let _ = tx.send(WorkerEvent::Failed {
-                    id,
-                    error: format!("Cannot finalize file: {first_err}"),
-                });
-                return;
-            }
-        } else {
+    let (dest_path, final_filename) = match finalize_part_file(&dir, &part, dest_path, &chosen_name)
+    {
+        Ok(finalized) => finalized,
+        Err(err) => {
             let _ = fs::remove_file(&part);
             let _ = tx.send(WorkerEvent::Failed {
                 id,
-                error: format!("Cannot finalize file: {first_err}"),
+                error: format!("Cannot finalize file: {err}"),
             });
             return;
         }
-    }
+    };
 
     let _ = tx.send(WorkerEvent::Completed {
         id,
@@ -908,6 +1054,114 @@ fn run_download_worker(
         dest_path,
         total_bytes: downloaded,
     });
+}
+
+fn sanitize_user_agent(raw: Option<&str>) -> &str {
+    match raw.map(str::trim) {
+        Some(ua) if !ua.is_empty() && ua.bytes().all(|b| (0x20..=0x7E).contains(&b)) => ua,
+        _ => "Wooble/0.1",
+    }
+}
+
+/// Apply `strict-origin-when-cross-origin` referrer policy:
+/// - Drop `Referer` on `https -> http` downgrade or non-HTTP(S) referer.
+/// - Strip fragment and userinfo.
+/// - Send origin only (`https://origin/`) on cross-origin requests.
+fn compute_referer(referer: Option<&str>, target_url: &str) -> Option<String> {
+    let referer_raw = referer?.trim();
+    if referer_raw.is_empty() {
+        return None;
+    }
+    let mut ref_url = url::Url::parse(referer_raw).ok()?;
+    let target = url::Url::parse(target_url).ok()?;
+    if !matches!(ref_url.scheme(), "http" | "https") {
+        return None;
+    }
+    if ref_url.scheme() == "https" && target.scheme() == "http" {
+        return None;
+    }
+    ref_url.set_fragment(None);
+    let _ = ref_url.set_username("");
+    let _ = ref_url.set_password(None);
+    if ref_url.origin() == target.origin() {
+        Some(ref_url.into())
+    } else {
+        Some(format!("{}/", ref_url.origin().ascii_serialization()))
+    }
+}
+
+/// Atomically move `part` into a non-existing destination path without clobbering existing files.
+fn finalize_part_file(
+    dir: &Path,
+    part: &Path,
+    initial_dest: PathBuf,
+    chosen_name: &str,
+) -> io::Result<(PathBuf, String)> {
+    const MAX_FINALIZE_ATTEMPTS: usize = 10_000;
+    let mut dest = initial_dest;
+    for _ in 0..MAX_FINALIZE_ATTEMPTS {
+        match move_part_no_overwrite(part, &dest) {
+            Ok(()) => {
+                let filename = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| chosen_name.to_owned());
+                return Ok((dest, filename));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                dest = unique_dest_path(dir, chosen_name);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many destination filename collisions",
+    ))
+}
+
+#[cfg(windows)]
+fn move_part_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Flags = 0 (without MOVEFILE_REPLACE_EXISTING) fails with AlreadyExists instead of overwriting.
+    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn move_part_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            if dst.symlink_metadata().is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination already exists",
+                ));
+            }
+            fs::rename(src, dst)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Let Windows check the file when it is opened (SmartScreen, Office protected view).
@@ -940,7 +1194,7 @@ fn part_path(dest: &Path) -> PathBuf {
 }
 
 fn path_or_part_exists(candidate: &Path) -> bool {
-    candidate.exists() || part_path(candidate).exists()
+    candidate.symlink_metadata().is_ok() || part_path(candidate).symlink_metadata().is_ok()
 }
 
 fn derive_filename_from_url(url: &str) -> String {
@@ -1105,6 +1359,9 @@ fn is_windows_reserved_name(upper_stem: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -1114,6 +1371,10 @@ fn is_windows_reserved_name(upper_stem: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -1123,6 +1384,9 @@ fn is_windows_reserved_name(upper_stem: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
@@ -1339,6 +1603,7 @@ mod tests {
             status: DownloadStatus::Downloading,
             headers: Default::default(),
             source: None,
+            suggested_filename: None,
         };
         assert!(item.is_active());
         assert_eq!(item.progress(), Some(0.5));
@@ -1580,6 +1845,7 @@ mod tests {
             status: DownloadStatus::Downloading,
             headers: Default::default(),
             source: None,
+            suggested_filename: None,
         });
         mgr.items.push(DownloadItem {
             id: 2,
@@ -1592,6 +1858,7 @@ mod tests {
             status: DownloadStatus::Downloading,
             headers: Default::default(),
             source: None,
+            suggested_filename: None,
         });
         // Completed item should not affect aggregate active progress.
         mgr.items.push(DownloadItem {
@@ -1605,9 +1872,214 @@ mod tests {
             status: DownloadStatus::Completed,
             headers: Default::default(),
             source: None,
+            suggested_filename: None,
         });
 
         let agg = mgr.aggregate_progress().expect("known active total");
         assert!((agg - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_filename_guards_extended_windows_reserved_device_names() {
+        for raw in [
+            "CON .txt",
+            "NUL   .bin",
+            "COM0.txt",
+            "LPT0.log",
+            "CONIN$.txt",
+            "CONOUT$.bin",
+            "COM\u{00B9}.txt",
+            "COM\u{00B2}.txt",
+            "COM\u{00B3}.txt",
+            "LPT\u{00B9}.txt",
+            "LPT\u{00B2}.txt",
+            "LPT\u{00B3}.txt",
+        ] {
+            let sanitized = sanitize_filename(raw);
+            assert!(
+                sanitized.starts_with('_'),
+                "expected reserved name {raw:?} to be prefixed with '_', got {sanitized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_agent_and_referer_policy_enforce_privacy_and_ascii_safety() {
+        assert_eq!(sanitize_user_agent(None), "Wooble/0.1");
+        assert_eq!(sanitize_user_agent(Some("  ")), "Wooble/0.1");
+        assert_eq!(sanitize_user_agent(Some("Wooble/1.0")), "Wooble/1.0");
+        assert_eq!(sanitize_user_agent(Some("Bad\r\nX-Injected: 1")), "Wooble/0.1");
+        assert_eq!(sanitize_user_agent(Some("Wooble/🚀")), "Wooble/0.1");
+
+        // HTTPS -> HTTP downgrade must drop Referer completely.
+        assert_eq!(
+            compute_referer(Some("https://secret.example/path?k=1#frag"), "http://cdn.example/f.bin"),
+            None
+        );
+        // Cross-origin HTTPS -> HTTPS sends origin only.
+        assert_eq!(
+            compute_referer(
+                Some("https://user:pass@secret.example/private/page?token=abc#h"),
+                "https://cdn.other.example/file.zip"
+            ).as_deref(),
+            Some("https://secret.example/")
+        );
+        // Same-origin preserves path & query while stripping credentials and fragment.
+        assert_eq!(
+            compute_referer(
+                Some("https://user:pass@app.example/docs/1?tab=2#top"),
+                "https://app.example/files/a.zip"
+            ).as_deref(),
+            Some("https://app.example/docs/1?tab=2")
+        );
+        // Non-HTTP(S) referers are never sent.
+        assert_eq!(compute_referer(Some("file:///C:/secret.html"), "https://a.example/f"), None);
+        assert_eq!(compute_referer(Some("wooble://history"), "https://a.example/f"), None);
+    }
+
+    #[test]
+    fn redirect_trims_referer_strips_cross_origin_cookie_and_handles_non_ascii_ua() {
+        let dir = TestTempDir::new("redirect_policy");
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let target_server = thread::spawn(move || {
+            let (mut stream, _) = target_listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let n = stream.read(&mut req).unwrap();
+            let req_text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+            assert!(!req_text.contains("cookie:"), "cross-origin redirect leaked cookie: {req_text}");
+            assert!(
+                !req_text.contains("referer:"),
+                "https referer must not be sent over plaintext http: {req_text}"
+            );
+            let body = b"redirected-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+
+        let origin_server = thread::spawn(move || {
+            let (mut stream, _) = origin_listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let n = stream.read(&mut req).unwrap();
+            let req_text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+            assert!(req_text.contains("cookie: sid=secret"), "initial request missing cookie: {req_text}");
+            assert!(req_text.contains("user-agent: wooble/0.1"), "bad UA should fall back: {req_text}");
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/final.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let mut mgr = DownloadManager::with_dir(dir.path().to_path_buf());
+        mgr.start_download_with_headers(
+            format!("http://{origin_addr}/start.bin"),
+            Some("custom-name.bin"),
+            DownloadRequestHeaders {
+                cookie: Some("sid=secret".into()),
+                user_agent: Some("Bad\r\nUA 🚀".into()),
+                referer: Some("https://private.example/secret/path".into()),
+            },
+            None,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mgr.has_active() && Instant::now() < deadline {
+            mgr.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        mgr.poll();
+        origin_server.join().unwrap();
+        target_server.join().unwrap();
+
+        assert_eq!(mgr.items()[0].status, DownloadStatus::Completed);
+        assert_eq!(mgr.items()[0].filename, "custom-name.bin");
+        assert_eq!(fs::read(dir.path().join("custom-name.bin")).unwrap(), b"redirected-ok");
+    }
+
+    #[test]
+    fn clear_cookies_and_retry_preserves_suggested_filename() {
+        let dir = TestTempDir::new("clear_cookies_retry");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            drain_http_request(&mut s1);
+            let _ = s1.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let n = s2.read(&mut req).unwrap();
+            let req_text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+            assert!(!req_text.contains("cookie:"), "cleared cookie must not be re-sent: {req_text}");
+            let body = b"ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s2.write_all(resp.as_bytes());
+            let _ = s2.write_all(body);
+        });
+
+        let mut mgr = DownloadManager::with_dir(dir.path().to_path_buf());
+        let id = mgr.start_download_with_headers(
+            format!("http://{addr}/blob"),
+            Some("suggested-report.pdf"),
+            DownloadRequestHeaders {
+                cookie: Some("auth=secret".into()),
+                ..Default::default()
+            },
+            None,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mgr.has_active() && Instant::now() < deadline {
+            mgr.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        mgr.poll();
+        assert!(matches!(mgr.items()[0].status, DownloadStatus::Failed(_)));
+
+        mgr.clear_cookies();
+        mgr.retry(id).expect("retry");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mgr.has_active() && Instant::now() < deadline {
+            mgr.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        mgr.poll();
+        server.join().unwrap();
+
+        assert_eq!(mgr.items()[0].status, DownloadStatus::Completed);
+        assert_eq!(mgr.items()[0].filename, "suggested-report.pdf");
+        assert!(dir.path().join("suggested-report.pdf").is_file());
+    }
+
+    #[test]
+    fn finalize_part_file_does_not_overwrite_existing_file() {
+        let dir = TestTempDir::new("no_clobber");
+        let existing = dir.path().join("report.bin");
+        fs::write(&existing, b"original-data").unwrap();
+        let part = dir.path().join("report.bin.part");
+        fs::write(&part, b"new-download").unwrap();
+
+        let (final_dest, final_name) =
+            finalize_part_file(dir.path(), &part, existing.clone(), "report.bin").unwrap();
+
+        assert_eq!(fs::read(&existing).unwrap(), b"original-data");
+        assert_eq!(final_name, "report (1).bin");
+        assert_eq!(final_dest, dir.path().join("report (1).bin"));
+        assert_eq!(fs::read(&final_dest).unwrap(), b"new-download");
+        assert!(!part.exists());
     }
 }
