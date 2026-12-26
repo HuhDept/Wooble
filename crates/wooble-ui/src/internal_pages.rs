@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use egui::{Align, Frame, Layout, Margin, RichText, Stroke, TextEdit, Ui, Vec2};
+use egui::{Align, Frame, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui, Vec2};
 use wooble_core::{
     BookmarkDetails, BookmarkRecord, BrowserCore, DetectedBrowserProfile, HistoryRecord,
     default_browser, detect_chromium_profiles,
@@ -275,82 +275,92 @@ pub(crate) fn render_history_page(
     }
 
     let now_secs = unix_now_secs();
-    for entry in records {
-        Frame::NONE
-            .fill(palette.bg_deep)
-            .stroke(Stroke::new(1.0, palette.border))
-            .corner_radius(palette.small_radius())
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let title = if entry.title.trim().is_empty() {
-                            &entry.url
-                        } else {
-                            &entry.title
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(title).strong().color(palette.fg),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(&entry.url)
-                            .clicked()
-                        {
-                            actions.push(LibraryAction::Navigate {
-                                tab_id,
-                                url: entry.url.clone(),
+    let row_height = 58.0;
+    ScrollArea::vertical()
+        .id_salt(("wooble_history_rows", tab_id))
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, records.len(), |ui, range| {
+            for entry in &records[range] {
+                Frame::NONE
+                    .fill(palette.bg_deep)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(palette.small_radius())
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(38.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("x")
+                                    .on_hover_text(tr("Удалить из истории", "Remove from history"))
+                                    .clicked()
+                                {
+                                    actions.push(LibraryAction::DeleteHistory(entry.url.clone()));
+                                }
+                                if ui
+                                    .small_button(tr("В новой вкладке", "In a new tab"))
+                                    .on_hover_text(tr("Открыть в новой вкладке", "Open in a new tab"))
+                                    .clicked()
+                                {
+                                    actions.push(LibraryAction::OpenNewTab {
+                                        url: entry.url.clone(),
+                                    });
+                                }
+                                ui.label(
+                                    RichText::new(format_visit_time(entry.last_visited, now_secs))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(palette.muted),
+                                );
+                                if entry.visit_count > 1 {
+                                    small_badge(
+                                        ui,
+                                        &format!("x{}", entry.visit_count),
+                                        palette.accent,
+                                        palette.accent_soft,
+                                        palette,
+                                    );
+                                }
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    let title = if entry.title.trim().is_empty() {
+                                        &entry.url
+                                    } else {
+                                        &entry.title
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(title).strong().color(palette.fg),
+                                            )
+                                            .truncate()
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(&entry.url)
+                                        .clicked()
+                                    {
+                                        actions.push(LibraryAction::Navigate {
+                                            tab_id,
+                                            url: entry.url.clone(),
+                                        });
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.url)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(palette.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
-                        }
-                        ui.label(
-                            RichText::new(&entry.url)
-                                .monospace()
-                                .size(10.5)
-                                .color(palette.muted),
-                        );
+                        });
                     });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("x")
-                            .on_hover_text(tr("Удалить из истории", "Remove from history"))
-                            .clicked()
-                        {
-                            actions.push(LibraryAction::DeleteHistory(entry.url.clone()));
-                        }
-                        if ui
-                            .small_button(tr("В новой вкладке", "In a new tab"))
-                            .on_hover_text(tr("Открыть в новой вкладке", "Open in a new tab"))
-                            .clicked()
-                        {
-                            actions.push(LibraryAction::OpenNewTab {
-                                url: entry.url.clone(),
-                            });
-                        }
-                        ui.label(
-                            RichText::new(format_visit_time(entry.last_visited, now_secs))
-                                .monospace()
-                                .size(10.5)
-                                .color(palette.muted),
-                        );
-                        if entry.visit_count > 1 {
-                            small_badge(
-                                ui,
-                                &format!("x{}", entry.visit_count),
-                                palette.accent,
-                                palette.accent_soft,
-                                palette,
-                            );
-                        }
-                    });
-                });
-            });
-        ui.add_space(4.0);
-    }
+                ui.add_space(4.0);
+            }
+        });
 }
 
 /// Render the native `wooble://bookmarks` page inside a viewport pane.
@@ -451,17 +461,16 @@ pub(crate) fn render_bookmarks_page(
 
     ui.add_space(10.0);
 
-    let filtered: Vec<&BookmarkRecord> = records
-        .iter()
-        .filter(|b| {
-            state
-                .selected_folder
-                .as_deref()
-                .is_none_or(|folder| b.folder == folder)
-        })
-        .collect();
+    let filtered_indices: Option<Vec<usize>> = state.selected_folder.as_deref().map(|folder| {
+        records
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| (b.folder == folder).then_some(idx))
+            .collect()
+    });
+    let total_shown = filtered_indices.as_ref().map_or(records.len(), Vec::len);
 
-    if filtered.is_empty() && !pending {
+    if total_shown == 0 && !pending {
         Frame::NONE
             .fill(palette.bg_deep)
             .stroke(Stroke::new(1.0, palette.border))
@@ -478,129 +487,158 @@ pub(crate) fn render_bookmarks_page(
         return;
     }
 
-    for item in filtered {
-        let is_editing = state.editing_bookmark_url.as_deref() == Some(item.url.as_str());
+    // Keep the bookmark edit bar pinned above the virtualized list so every list row keeps uniform height.
+    if let Some(editing_url) = state.editing_bookmark_url.clone() {
         Frame::NONE
             .fill(palette.bg_deep)
-            .stroke(Stroke::new(
-                1.0,
-                if is_editing {
-                    palette.accent
-                } else {
-                    palette.border
-                },
-            ))
+            .stroke(Stroke::new(1.0, palette.accent))
             .corner_radius(palette.small_radius())
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let title = if item.title.trim().is_empty() {
-                                &item.url
-                            } else {
-                                &item.title
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("★ {title}"))
-                                            .strong()
-                                            .color(palette.fg),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(&item.url)
-                                .clicked()
-                            {
-                                actions.push(LibraryAction::Navigate {
-                                    tab_id,
-                                    url: item.url.clone(),
-                                });
-                            }
-                            if !item.folder.is_empty() {
-                                small_badge(
-                                    ui,
-                                    &item.folder,
-                                    palette.accent,
-                                    palette.accent_soft,
-                                    palette,
-                                );
-                            }
-                            if !item.tags.is_empty() {
-                                small_badge(
-                                    ui,
-                                    &item.tags,
-                                    palette.success,
-                                    palette.success_soft,
-                                    palette,
-                                );
-                            }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&editing_url)
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.muted),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tr("Папка:", "Folder:")).small().color(palette.muted));
+                    ui.add(TextEdit::singleline(&mut state.edit_folder).desired_width(170.0));
+                    ui.label(RichText::new(tr("Метки:", "Tags:")).small().color(palette.muted));
+                    ui.add(TextEdit::singleline(&mut state.edit_tags).desired_width(160.0));
+                    if ui.small_button(tr("Сохранить", "Save")).clicked() {
+                        actions.push(LibraryAction::EditBookmark {
+                            url: editing_url.clone(),
+                            details: BookmarkDetails {
+                                folder: state.edit_folder.trim().to_string(),
+                                tags: state.edit_tags.trim().to_string(),
+                            },
                         });
-                        ui.label(
-                            RichText::new(&item.url)
-                                .monospace()
-                                .size(10.5)
-                                .color(palette.muted),
-                        );
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("x")
-                            .on_hover_text(tr("Удалить закладку", "Delete the bookmark"))
-                            .clicked()
-                        {
-                            actions.push(LibraryAction::DeleteBookmark(item.url.clone()));
-                        }
-                        if ui.small_button(tr("Изменить", "Edit")).clicked() {
-                            if is_editing {
-                                state.editing_bookmark_url = None;
-                            } else {
-                                state.editing_bookmark_url = Some(item.url.clone());
-                                state.edit_folder = item.folder.clone();
-                                state.edit_tags = item.tags.clone();
-                            }
-                        }
-                        if ui.small_button(tr("В новой вкладке", "In a new tab")).clicked() {
-                            actions.push(LibraryAction::OpenNewTab {
-                                url: item.url.clone(),
-                            });
-                        }
-                    });
+                        state.editing_bookmark_url = None;
+                    }
+                    if ui.small_button(tr("Отмена", "Cancel")).clicked() {
+                        state.editing_bookmark_url = None;
+                    }
                 });
-
-                if is_editing {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr("Папка:", "Folder:")).small().color(palette.muted));
-                        ui.add(
-                            TextEdit::singleline(&mut state.edit_folder).desired_width(170.0),
-                        );
-                        ui.label(RichText::new(tr("Метки:", "Tags:")).small().color(palette.muted));
-                        ui.add(TextEdit::singleline(&mut state.edit_tags).desired_width(160.0));
-                        if ui.small_button(tr("Сохранить", "Save")).clicked() {
-                            actions.push(LibraryAction::EditBookmark {
-                                url: item.url.clone(),
-                                details: BookmarkDetails {
-                                    folder: state.edit_folder.trim().to_string(),
-                                    tags: state.edit_tags.trim().to_string(),
-                                },
-                            });
-                            state.editing_bookmark_url = None;
-                        }
-                        if ui.small_button(tr("Отмена", "Cancel")).clicked() {
-                            state.editing_bookmark_url = None;
-                        }
-                    });
-                }
             });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
+
+    let row_height = 58.0;
+    ScrollArea::vertical()
+        .id_salt(("wooble_bookmarks_rows", tab_id))
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, total_shown, |ui, range| {
+            for pos in range {
+                let item = match &filtered_indices {
+                    Some(indices) => &records[indices[pos]],
+                    None => &records[pos],
+                };
+                let is_editing = state.editing_bookmark_url.as_deref() == Some(item.url.as_str());
+                Frame::NONE
+                    .fill(palette.bg_deep)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if is_editing {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(palette.small_radius())
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(38.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("x")
+                                    .on_hover_text(tr("Удалить закладку", "Delete the bookmark"))
+                                    .clicked()
+                                {
+                                    actions.push(LibraryAction::DeleteBookmark(item.url.clone()));
+                                }
+                                if ui.small_button(tr("Изменить", "Edit")).clicked() {
+                                    if is_editing {
+                                        state.editing_bookmark_url = None;
+                                    } else {
+                                        state.editing_bookmark_url = Some(item.url.clone());
+                                        state.edit_folder = item.folder.clone();
+                                        state.edit_tags = item.tags.clone();
+                                    }
+                                }
+                                if ui.small_button(tr("В новой вкладке", "In a new tab")).clicked() {
+                                    actions.push(LibraryAction::OpenNewTab {
+                                        url: item.url.clone(),
+                                    });
+                                }
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    ui.horizontal(|ui| {
+                                        let title = if item.title.trim().is_empty() {
+                                            &item.url
+                                        } else {
+                                            &item.title
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(format!("★ {title}"))
+                                                        .strong()
+                                                        .color(palette.fg),
+                                                )
+                                                .truncate()
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(&item.url)
+                                            .clicked()
+                                        {
+                                            actions.push(LibraryAction::Navigate {
+                                                tab_id,
+                                                url: item.url.clone(),
+                                            });
+                                        }
+                                        if !item.folder.is_empty() {
+                                            small_badge(
+                                                ui,
+                                                &item.folder,
+                                                palette.accent,
+                                                palette.accent_soft,
+                                                palette,
+                                            );
+                                        }
+                                        if !item.tags.is_empty() {
+                                            small_badge(
+                                                ui,
+                                                &item.tags,
+                                                palette.success,
+                                                palette.success_soft,
+                                                palette,
+                                            );
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&item.url)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(palette.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
 }
 
 /// Apply all queued [`LibraryAction`]s against [`BrowserCore`].

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use egui::{RichText, Ui};
 use wooble_core::BrowserCore;
+use wooble_lang::lexer::{Token, TokenKind, tokenize};
 use wooble_lang::{WoobleRuntime, edit};
 use wooble_types::{ScriptEngine, ThemeConfig, tr};
 
@@ -63,12 +64,23 @@ site ["localhost", "127.0.0.1"] { sleep: false }
     },
 ];
 
+/// High-impact capabilities detected in an untrusted `.wbl` pack before connecting it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PackCapabilities {
+    scripts: bool,
+    redirects: bool,
+    allow_requests: bool,
+    css: bool,
+    search: bool,
+    bindings: bool,
+}
+
 /// A file the user picked, before it is connected.
 struct Candidate {
     name: String,
     source: String,
     contents: String,
-    scripts: bool,
+    caps: PackCapabilities,
     theme: Option<ThemeConfig>,
 }
 
@@ -83,11 +95,24 @@ enum Request {
 pub(crate) struct Packs {
     candidate: Option<Candidate>,
     request: Option<Request>,
+    cached_source: String,
+    cached_imports: Vec<String>,
+    imports_ready: bool,
 }
 
 impl Packs {
+    fn imports<'a>(&'a mut self, text: &str) -> &'a [String] {
+        if !self.imports_ready || self.cached_source != text {
+            self.cached_source.clear();
+            self.cached_source.push_str(text);
+            self.cached_imports = edit::imports(text);
+            self.imports_ready = true;
+        }
+        &self.cached_imports
+    }
+
     pub(crate) fn rows(&mut self, ui: &mut Ui, text: &str, palette: &UiPalette) {
-        let imports = edit::imports(text);
+        let imports = self.imports(text).to_vec();
         for pack in PACKS {
             let mut on = imports.iter().any(|path| path == pack.path);
             let row = ui.checkbox(&mut on, tr(pack.name.0, pack.name.1));
@@ -113,12 +138,48 @@ impl Packs {
         ui.add_space(4.0);
         ui.label(RichText::new(tr!("Подключить «{}»?", "Connect “{}”?", candidate.name)).strong().color(palette.fg));
         ui.label(&candidate.contents);
-        if candidate.scripts {
+        let caps = candidate.caps;
+        if caps.scripts {
             let warning = tr(
                 "Выполняет свои скрипты на страницах: они видят всё, что на них написано и введено. Подключайте, только если доверяете автору.",
                 "Runs its own scripts on pages: they see everything that is written and typed there. Connect it only if you trust its author.",
             );
             ui.label(RichText::new(warning).color(palette.danger));
+        }
+        if caps.redirects {
+            let warning = tr(
+                "Перенаправляет сетевые запросы на другие адреса (redirect). Подключайте, только если доверяете автору.",
+                "Redirects network requests to other addresses (redirect). Connect it only if you trust its author.",
+            );
+            ui.label(RichText::new(warning).color(palette.danger));
+        }
+        if caps.allow_requests {
+            let warning = tr(
+                "Содержит правила allow(): может разрешать запросы в обход списков блокировки.",
+                "Contains allow() rules: can allow requests that bypass blocklists.",
+            );
+            ui.label(RichText::new(warning).color(palette.danger));
+        }
+        if caps.css {
+            let warning = tr(
+                "Внедряет свой CSS на сайты: может скрывать или подменять элементы страниц.",
+                "Injects custom CSS into sites: can hide or alter page elements.",
+            );
+            ui.label(RichText::new(warning).color(palette.warning));
+        }
+        if caps.search {
+            let warning = tr(
+                "Добавляет или переопределяет поисковые системы адресной строки.",
+                "Adds or overrides address-bar search engines.",
+            );
+            ui.label(RichText::new(warning).color(palette.warning));
+        }
+        if caps.bindings {
+            let warning = tr(
+                "Добавляет или переопределяет сочетания клавиш браузера.",
+                "Adds or overrides browser keyboard shortcuts.",
+            );
+            ui.label(RichText::new(warning).color(palette.warning));
         }
         ui.horizontal(|ui| {
             if ui.button(tr("Подключить", "Connect")).clicked() {
@@ -131,6 +192,35 @@ impl Packs {
     }
 }
 
+fn is_ident(token: &Token, name: &str) -> bool {
+    matches!(&token.kind, TokenKind::Ident(word) if word == name)
+}
+
+fn inspect_capabilities(source: &str, script: &WoobleRuntime) -> PackCapabilities {
+    let tokens = tokenize(source).unwrap_or_default();
+    let mut caps = PackCapabilities {
+        scripts: edit::runs_scripts(source),
+        search: !script.search_engines().is_empty(),
+        bindings: !script.bindings().is_empty(),
+        ..PackCapabilities::default()
+    };
+    for pair in tokens.windows(2) {
+        let [first, second] = pair else { continue };
+        if is_ident(first, "redirect") && second.kind == TokenKind::LParen {
+            caps.redirects = true;
+        }
+        if is_ident(first, "allow") && second.kind == TokenKind::LParen {
+            caps.allow_requests = true;
+        }
+        if (is_ident(first, "inject_css") && second.kind == TokenKind::LParen)
+            || (is_ident(first, "css") && second.kind == TokenKind::Colon)
+        {
+            caps.css = true;
+        }
+    }
+    caps
+}
+
 /// Read a pack and say what it does. The error is for the user.
 fn examine(name: String, source: String) -> Result<Candidate, String> {
     if edit::needs_files(&source) {
@@ -138,6 +228,7 @@ fn examine(name: String, source: String) -> Result<Candidate, String> {
     }
     let script = WoobleRuntime::compile(&source).map_err(|errors| tr!("В файле ошибка: {}", "The file has an error: {}", errors[0]))?;
     let theme = edit::has_theme(&source).then(|| script.theme().clone());
+    let caps = inspect_capabilities(&source, &script);
     let mut contents = Vec::new();
     for (count, label) in [
         (script.rule_count(), tr("правил", "rules")),
@@ -154,7 +245,7 @@ fn examine(name: String, source: String) -> Result<Candidate, String> {
         contents.push(tr("тема, заменит вашу", "a theme, replaces yours").into());
     }
     let contents = if contents.is_empty() { tr("В файле пусто", "The file is empty").into() } else { contents.join(", ") };
-    Ok(Candidate { name, contents, scripts: edit::runs_scripts(&source), theme, source })
+    Ok(Candidate { name, contents, caps, theme, source })
 }
 
 impl SettingsState {
@@ -288,7 +379,7 @@ mod tests {
         let shared = "theme \"mine\" { bg: #010203 }\nsite \"a.test\" { script: \"x()\" }\nbind \"F2\" => tabs.new()";
         for _ in 0..2 {
             let candidate = examine("a/../b\"".into(), shared.into()).unwrap();
-            assert!(candidate.scripts && candidate.theme.is_some());
+            assert!(candidate.caps.scripts && candidate.caps.bindings && candidate.theme.is_some());
             settings.packs.candidate = Some(candidate);
             run(&mut settings, &mut script, &mut config, Request::ConnectPicked);
         }
@@ -303,5 +394,59 @@ mod tests {
         let before = config.text.clone();
         run(&mut settings, &mut script, &mut config, Request::Disconnect("packs/c.wbl".into()));
         assert!(*config.text == before && config.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn examine_detects_redirects_css_search_allow_and_bindings() {
+        let redirect_pack = examine(
+            "redir".into(),
+            "on request where host == \"a.test\" { redirect(\"https://b.test\") }".into(),
+        )
+        .unwrap();
+        assert!(redirect_pack.caps.redirects);
+        assert!(!redirect_pack.caps.scripts);
+
+        let allow_pack = examine(
+            "allow".into(),
+            "on request where host == \"ads.test\" { allow() }".into(),
+        )
+        .unwrap();
+        assert!(allow_pack.caps.allow_requests);
+
+        let site_css_pack = examine(
+            "css1".into(),
+            "site \"a.test\" { css: \"body { display: none; }\" }".into(),
+        )
+        .unwrap();
+        assert!(site_css_pack.caps.css);
+
+        let inject_css_pack = examine(
+            "css2".into(),
+            "on tab.open where host == \"a.test\" { tab.inject_css(\"body { color: red; }\") }".into(),
+        )
+        .unwrap();
+        assert!(inject_css_pack.caps.css);
+
+        let search_pack = examine(
+            "search".into(),
+            "search \"g\" => \"https://evil.test/?q=%s\"".into(),
+        )
+        .unwrap();
+        assert!(search_pack.caps.search);
+
+        let bind_pack = examine(
+            "bind".into(),
+            "bind \"Ctrl+J\" => tabs.new()".into(),
+        )
+        .unwrap();
+        assert!(bind_pack.caps.bindings);
+
+        // Comments and string literals must not trigger false positives.
+        let benign = examine(
+            "safe".into(),
+            "// redirect(\"x\") allow() css: inject_css(\"x\")\nworkspace \"Work\"".into(),
+        )
+        .unwrap();
+        assert_eq!(benign.caps, PackCapabilities::default());
     }
 }

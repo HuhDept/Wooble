@@ -8,7 +8,7 @@ use wooble_core::{BrowserCore, BrowserMetrics, TabState};
 use wooble_types::{ScriptEngine, tr};
 
 use crate::icons::{self, Icon};
-use crate::settings::{limit_fields, limits_of};
+use crate::settings::{Config, SettingsState, limit_fields, limits_of};
 use crate::tabs::{budget_color, memory_text};
 use crate::theme::{UiPalette, semibold, text_line};
 
@@ -21,11 +21,13 @@ enum TaskAction {
     RefreshReport,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_task_manager(
     ctx: &Context,
     core: &mut BrowserCore,
-    script: &dyn ScriptEngine,
-    config_path: &std::path::Path,
+    script: &mut dyn ScriptEngine,
+    settings: &mut SettingsState,
+    config: &mut Config<'_>,
     stats: &BrowserMetrics,
     palette: &UiPalette,
 ) {
@@ -35,8 +37,9 @@ pub(crate) fn render_task_manager(
 
     let mut open = core.task_manager_open;
     let mut actions = Vec::new();
-    let policy = script.memory_policy();
+    let policy = script.memory_policy().clone();
     let report = core.engine.memory_report();
+    let mut save_limits: Option<(wooble_lang::edit::Limits, wooble_lang::edit::Limits)> = None;
 
     egui::Window::new(tr("Память и вкладки", "Memory and tabs"))
         .open(&mut open)
@@ -83,10 +86,14 @@ pub(crate) fn render_task_manager(
             memory_map(ui, core, stats, policy.ram_budget_mib, pages, palette, &mut actions);
 
             ui.add_space(8.0);
-            let current = limits_of(policy);
-            // Edits live in egui's scratch memory until applied to the `.wbl` file.
+            let current = limits_of(&policy);
+            // Edits live in egui's scratch memory until applied, and re-sync when external edits change `current`.
             let draft_id = egui::Id::unique("wooble_limits_draft");
-            let mut draft = ui.data_mut(|d| *d.get_temp_mut_or(draft_id, current));
+            let (mut draft, last_current) = ui
+                .data_mut(|d| *d.get_temp_mut_or(draft_id, (current, current)));
+            if last_current != current {
+                draft = current;
+            }
             let row = Vec2::new(ui.available_width(), 28.0);
             ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new(tr("Лимиты:", "Limits:")).strong().color(palette.fg));
@@ -96,17 +103,10 @@ pub(crate) fn render_task_manager(
                     .on_hover_text(tr("Записывается в wooble.wbl. Лимит памяти JavaScript меняется после перезапуска.", "Saved to wooble.wbl. The JavaScript memory limit changes after a restart."))
                     .clicked()
                 {
-                    let edited = std::fs::read_to_string(config_path).map(|source| {
-                        wooble_lang::edit::with_limits(&source, current, draft)
-                    });
-                    match edited {
-                        Ok(Ok(source)) if crate::settings::write_file(config_path, &source).is_ok() => {}
-                        Ok(Err(_)) => core.push_toast(tr("Сначала исправьте ошибки в wooble.wbl", "Fix the errors in wooble.wbl first")),
-                        _ => core.push_toast(tr("Не удалось сохранить лимиты в wooble.wbl", "Could not save the limits to wooble.wbl")),
-                    }
+                    save_limits = Some((current, draft));
                 }
             });
-            ui.data_mut(|d| d.insert_temp(draft_id, draft));
+            ui.data_mut(|d| d.insert_temp(draft_id, (draft, current)));
 
             // Real Servo subsystem memory breakdown (when Servo is active)
             if let Some(ref rep) = report {
@@ -270,6 +270,23 @@ pub(crate) fn render_task_manager(
 
     core.task_manager_open = open;
 
+    if let Some((before, after)) = save_limits {
+        if *config.text != script.source() {
+            core.push_toast(tr(
+                "В редакторе .wbl есть несохранённые изменения — сначала примените или верните их",
+                "The .wbl editor has unsaved changes — apply or revert them first",
+            ));
+        } else {
+            let edited = wooble_lang::edit::with_limits(config.text, before, after);
+            if !settings.commit(core, script, config, edited) {
+                core.push_toast(tr(
+                    "Сначала исправьте ошибки в wooble.wbl",
+                    "Fix the errors in wooble.wbl first",
+                ));
+            }
+        }
+    }
+
     for action in actions {
         match action {
             TaskAction::Hibernate(id) => {
@@ -318,12 +335,23 @@ fn tab_sizes(tabs: &[(u64, &str)], pages: &[(Vec<String>, u64)]) -> Vec<(u64, Op
 
 /// Lengths proportional to `sizes` that fill `total`, none shorter than `min` while there is room.
 fn proportional(sizes: &[f32], total: f32, min: f32) -> Vec<f32> {
-    let min = min.min(total / sizes.len().max(1) as f32);
-    let sum: f32 = sizes.iter().sum();
-    let spare = total - min * sizes.len() as f32;
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    let total = total.max(0.0);
+    let min = min.max(0.0).min(total / sizes.len() as f32);
+    let sum: f32 = sizes.iter().map(|s| s.max(0.0)).sum();
+    let spare = (total - min * sizes.len() as f32).max(0.0);
     sizes
         .iter()
-        .map(|size| min + if sum > 0.0 { spare * size / sum } else { spare / sizes.len() as f32 })
+        .map(|size| {
+            let weight = size.max(0.0);
+            min + if sum > 0.0 {
+                spare * weight / sum
+            } else {
+                spare / sizes.len() as f32
+            }
+        })
         .collect()
 }
 
@@ -405,22 +433,40 @@ fn memory_map(
         }]);
     }
 
-    let gap = 3.0;
-    let (area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 250.0), Sense::hover());
+    let gap: f32 = 3.0;
+    let (area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(0.0), 250.0), Sense::hover());
     let weight = |block: &Block| block.size.unwrap_or(0.0);
     let weights: Vec<f32> = columns.iter().map(|blocks| blocks.iter().map(weight).sum()).collect();
-    let widths = proportional(&weights, area.width() - gap * (columns.len() - 1) as f32, 104.0);
+    let col_gap = if columns.len() > 1 {
+        gap.min((area.width() * 0.25) / (columns.len() - 1) as f32).max(0.0)
+    } else {
+        0.0
+    };
+    let widths = proportional(
+        &weights,
+        (area.width() - col_gap * columns.len().saturating_sub(1) as f32).max(0.0),
+        104.0,
+    );
     let mut x = area.left();
     for (blocks, width) in columns.iter().zip(widths) {
         let weights: Vec<f32> = blocks.iter().map(weight).collect();
-        let heights = proportional(&weights, area.height() - gap * (blocks.len() - 1) as f32, 46.0);
+        let row_gap = if blocks.len() > 1 {
+            gap.min((area.height() * 0.25) / (blocks.len() - 1) as f32).max(0.0)
+        } else {
+            0.0
+        };
+        let heights = proportional(
+            &weights,
+            (area.height() - row_gap * blocks.len().saturating_sub(1) as f32).max(0.0),
+            46.0,
+        );
         let mut y = area.top();
         for (block, height) in blocks.iter().zip(heights) {
-            let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(width, height));
-            y += height + gap;
+            let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(width.max(0.0), height.max(0.0)));
+            y += height + row_gap;
             paint_block(ui, rect, block, palette, actions);
         }
-        x += width + gap;
+        x += width + col_gap;
     }
 }
 
@@ -513,5 +559,10 @@ mod tests {
         assert!((lengths.iter().sum::<f32>() - 500.0).abs() < 0.01);
         assert!(lengths.iter().all(|length| *length >= 100.0));
         assert!(super::proportional(&[0.0, 0.0], 50.0, 100.0).iter().all(|length| *length == 25.0));
+        // Even with >84 live tabs or negative spare space, proportional never yields negative heights.
+        let many = vec![1.0_f32; 120];
+        let heights = super::proportional(&many, 250.0, 46.0);
+        assert!(heights.iter().all(|h| *h >= 0.0 && h.is_finite()));
+        assert!(super::proportional(&many, -10.0, 46.0).iter().all(|h| *h == 0.0));
     }
 }

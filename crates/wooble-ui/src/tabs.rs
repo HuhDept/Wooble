@@ -107,11 +107,13 @@ fn render_vertical_sidebar(
     actions: &mut Vec<TabAction>,
 ) {
     let target_width = configured_width.clamp(176.0, 360.0);
-    // The folded rail opens under the pointer; the open sidebar folds a bit past its own edge.
+    // The folded rail opens under the pointer; the open sidebar folds a bit past its own edge,
+    // staying open while any context menu or popup is active so moving onto the menu doesn't close it.
     let width_id = egui::Id::unique("wooble_autohide_width");
     let shown_width = ui.data(|data| data.get_temp::<f32>(width_id)).unwrap_or(RAIL_WIDTH);
     let pointer_near_left = ui.ctx().pointer_hover_pos().is_some_and(|p| p.x <= shown_width);
-    if autohide && !pointer_near_left {
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    if autohide && !pointer_near_left && !popup_open {
         ui.data_mut(|data| data.insert_temp(width_id, RAIL_WIDTH));
         render_collapsed_rail(ui, core, palette, actions);
         return;
@@ -268,7 +270,11 @@ fn workspace_segments(
     ui.painter().rect_filled(bar, palette.corner_radius(), palette.surface);
     let inner = bar.shrink(3.0);
     let per_row = public.len().div_ceil(rows).max(1);
-    let each = if public.is_empty() { 0.0 } else { (inner.width() - LOCK_WIDTH) / per_row as f32 };
+    let each = if public.is_empty() {
+        0.0
+    } else {
+        ((inner.width() - LOCK_WIDTH) / per_row as f32).max(0.0)
+    };
     for (index, ws) in public.iter().enumerate() {
         let cell = Vec2::new((index % per_row) as f32 * each, (index / per_row) as f32 * ROW);
         let rect = Rect::from_min_size(inner.min + cell, Vec2::new(each, ROW));
@@ -287,7 +293,8 @@ fn workspace_segments(
     }
 
     let private = core.private_workspace_id();
-    let rect = Rect::from_min_max(egui::pos2(inner.left() + each * per_row as f32, inner.top()), inner.right_bottom());
+    let lock_left = (inner.left() + each * per_row as f32).min(inner.right());
+    let rect = Rect::from_min_max(egui::pos2(lock_left, inner.top()), inner.right_bottom());
     let response = ui.interact(rect, ui.scope_id().with("workspace_private"), Sense::click());
     let selected = private == Some(core.active_workspace);
     if selected || response.hovered() {
@@ -780,7 +787,9 @@ fn render_tab_preview(ui: &mut Ui, tab: &Tab) {
 /// Paint the site icon, or a colored letter when the site has none.
 pub(crate) fn paint_favicon(ui: &Ui, rect: Rect, tab: &Tab, faded: bool) {
     let alpha = if faded { 130 } else { 255 };
-    if let Some(rgba) = &tab.favicon {
+    if let Some(rgba) = &tab.favicon
+        && rgba.len() == 16 * 16 * 4
+    {
         let texture = cached_texture(ui.ctx(), "Tab favicon", 64, rgba, || {
             egui::ColorImage::from_rgba_unmultiplied([16, 16], rgba)
         });
@@ -897,7 +906,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
 
-        let mut frame = |core: &mut wooble_core::BrowserCore, events: Vec<Event>| {
+        let frame = |core: &mut wooble_core::BrowserCore, events: Vec<Event>| {
             let stats = core.stats();
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))),

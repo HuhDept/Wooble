@@ -1,6 +1,6 @@
 //! Saved passwords: the offer to save, the key in the address bar, and `wooble://passwords`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Area, Context, Frame, Id, Layout, Margin, Order, Popup, RichText, Stroke, Ui, Vec2};
 use wooble_core::{BrowserCore, Login, LoginAnswer};
@@ -77,19 +77,30 @@ pub(crate) struct PasswordsPage {
     logins: Vec<Login>,
     never: Vec<String>,
     shown: Option<(Login, String)>,
-    asked: bool,
+    asked_at: Option<Instant>,
     /// Waiting for the second click on "delete".
     deleting: Option<Login>,
 }
+
+const PASSWORD_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl PasswordsPage {
     pub(crate) fn update(&mut self, ctx: &Context, core: &mut BrowserCore) {
         let (logins, never) = core.saved_logins();
         (self.logins, self.never) = (logins.to_vec(), never.to_vec());
-        if self.asked {
-            match core.shown_password() {
-                Some(shown) => (self.shown, self.asked) = (Some(shown), false),
-                None => ctx.request_repaint_after(Duration::from_millis(50)),
+        if let Some(asked_at) = self.asked_at {
+            let toast_before = core.toasts.last().map(|t| t.created_at);
+            if let Some(shown) = core.shown_password() {
+                self.shown = Some(shown);
+                self.asked_at = None;
+            } else {
+                // Stop polling immediately if decryption emitted an error toast, or after the timeout.
+                let new_toast = core.toasts.last().map(|t| t.created_at) != toast_before;
+                if new_toast || asked_at.elapsed() >= PASSWORD_POLL_TIMEOUT {
+                    self.asked_at = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
             }
         }
     }
@@ -133,9 +144,11 @@ impl PasswordsPage {
                             let text = if shown.is_some() { tr("Скрыть", "Hide") } else { tr("Показать", "Show") };
                             if ui.button(text).clicked() {
                                 self.shown = None;
-                                self.asked = shown.is_none();
-                                if self.asked {
+                                if shown.is_none() {
+                                    self.asked_at = Some(Instant::now());
                                     actions.push(LibraryAction::ShowPassword(login.clone()));
+                                } else {
+                                    self.asked_at = None;
                                 }
                             }
                         });

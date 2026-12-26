@@ -95,10 +95,9 @@ pub(crate) fn test_pick_item(
 
 fn openable_link(menu: &PageContextMenu) -> Option<&str> {
     menu.link_url.as_deref().filter(|url| {
-        matches!(
-            url.split_once(':').map(|(scheme, _)| scheme),
-            Some("http" | "https" | "file" | "about" | "data" | "blob" | "wooble")
-        )
+        url.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
     })
 }
 
@@ -147,6 +146,7 @@ pub(crate) fn render(ctx: &Context, core: &mut BrowserCore, script: &dyn ScriptE
         .tab(menu.tab_id)
         .zip(ctx.read_response(surface_id(menu.tab_id)))
         .zip(core.engine.frame_buffer(menu.tab_id))
+        .filter(|((_, _), frame)| frame.width > 0 && frame.height > 0)
         .filter(|_| visible && !core.palette_open && ctx.input(|input| input.focused))
     else {
         core.engine.dismiss_context_menu();
@@ -198,6 +198,34 @@ pub(crate) fn render(ctx: &Context, core: &mut BrowserCore, script: &dyn ScriptE
             apply(ctx, core, script, &menu, command);
         } else if popup.response.should_close() {
             core.engine.dismiss_context_menu();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu_with(url: &str) -> PageContextMenu {
+        PageContextMenu { tab_id: 1, x: 0, y: 0, link_url: Some(url.to_owned()) }
+    }
+
+    #[test]
+    fn openable_link_allows_only_http_and_https() {
+        assert_eq!(openable_link(&menu_with("https://example.test/a")), Some("https://example.test/a"));
+        assert_eq!(openable_link(&menu_with("HTTPS://example.test/a")), Some("HTTPS://example.test/a"));
+        assert_eq!(openable_link(&menu_with("HTTP://example.test/a")), Some("HTTP://example.test/a"));
+        for blocked in [
+            "file:///C:/Windows/win.ini",
+            "FILE:///etc/passwd",
+            "wooble://settings",
+            "WOOBLE://passwords",
+            "javascript:alert(1)",
+            "data:text/html,<script>",
+            "blob:https://example.test/123",
+            "about:blank",
+        ] {
+            assert_eq!(openable_link(&menu_with(blocked)), None, "{blocked}");
         }
     }
 }

@@ -5,14 +5,21 @@ use wooble_core::BrowserCore;
 use wooble_engine::{PageFilePicker, PageSelect, PageSelectItem, PageSelectOption};
 use wooble_types::tr;
 
-pub(crate) fn pick_files(frame: &eframe::Frame, request: &PageFilePicker) -> Option<Vec<PathBuf>> {
+pub(crate) fn pick_files(frame: &eframe::Frame, request: &PageFilePicker, host: &str) -> Option<Vec<PathBuf>> {
+    let base = if request.directory {
+        tr("Выбор папки", "Choose a folder")
+    } else {
+        tr("Выбор файла", "Choose a file")
+    };
+    let clean_host = crate::topbar::sanitize_display(host);
+    let title = if clean_host.is_empty() {
+        format!("{base} — {}", tr("Эта страница", "This page"))
+    } else {
+        format!("{base} — {clean_host}")
+    };
     let mut dialog = rfd::FileDialog::new()
         .set_parent(frame)
-        .set_title(if request.directory {
-            tr("Выбор папки", "Choose a folder")
-        } else {
-            tr("Выбор файла", "Choose a file")
-        });
+        .set_title(title);
     if let Some(path) = request.current_paths.first() {
         if let Some(parent) = path.parent() {
             dialog = dialog.set_directory(parent);
@@ -223,6 +230,7 @@ impl SelectPopup {
         let Some((surface, frame)) = ctx
             .read_response(crate::page_menu::surface_id(select.tab_id))
             .zip(core.engine.frame_buffer(select.tab_id))
+            .filter(|(_, frame)| frame.width > 0 && frame.height > 0)
             .filter(|_| visible && !core.palette_open && ctx.input(|input| input.focused))
         else {
             core.engine.respond_to_page_select(select.id, None);

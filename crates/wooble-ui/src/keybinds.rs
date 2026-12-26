@@ -140,7 +140,7 @@ pub(crate) fn chord_text(modifiers: Modifiers, key: Key) -> String {
 }
 
 /// Parse a `.wbl` chord string such as `"Ctrl+K"`, `"Ctrl+Shift+H"`, or `"Alt+S"`. `None` when any part
-/// of it is unknown.
+/// of it is unknown or more than one primary key is specified.
 pub fn parse_chord(chord: &str) -> Option<(Modifiers, Key)> {
     let mut modifiers = Modifiers::NONE;
     let mut key: Option<Key> = None;
@@ -160,11 +160,58 @@ pub fn parse_chord(chord: &str) -> Option<(Modifiers, Key)> {
             "alt" | "opt" | "option" => {
                 modifiers.alt = true;
             }
-            token => key = Some(parse_key(token)?),
+            token => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(parse_key(token)?);
+            }
         }
     }
 
     key.map(|k| (modifiers, k))
+}
+
+fn is_function_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+    )
+}
+
+fn is_symbol_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Plus
+            | Key::Equals
+            | Key::Minus
+            | Key::Slash
+            | Key::Backslash
+            | Key::Comma
+            | Key::Period
+            | Key::Colon
+            | Key::Semicolon
+            | Key::OpenBracket
+            | Key::CloseBracket
+            | Key::OpenCurlyBracket
+            | Key::CloseCurlyBracket
+            | Key::Backtick
+            | Key::Pipe
+            | Key::Questionmark
+            | Key::Exclamationmark
+            | Key::Quote
+    )
 }
 
 /// Attempt to consume a matching keybinding chord from the current egui frame input.
@@ -174,25 +221,69 @@ pub fn consume_chord(ctx: &Context, chord: &str) -> bool {
     };
 
     // Never steal unmodified typing while a text input has keyboard focus.
-    if ctx.egui_wants_keyboard_input() && !modifiers.command && !modifiers.alt && key != Key::Escape
+    // On the web viewport canvas (not a TextEdit), unmodified F1-F12 and Shift+Escape are allowed.
+    let text_input_focused = ctx.text_edit_focused();
+    let allow_without_cmd_alt = if text_input_focused {
+        key == Key::Escape && modifiers.is_none()
+    } else {
+        key == Key::Escape || is_function_key(key)
+    };
+    if ctx.egui_wants_keyboard_input()
+        && !modifiers.command
+        && !modifiers.alt
+        && !allow_without_cmd_alt
     {
         return false;
     }
 
-    // Some layouts need Shift for a symbol, so there it may be extra. For the rest `Ctrl+T` must not
-    // take the press of `Ctrl+Shift+T`.
-    let is_symbol = key.symbol_or_name().chars().all(|c| !c.is_alphanumeric())
-        || matches!(key, Key::Plus | Key::Equals | Key::Minus | Key::Slash | Key::Comma | Key::Period);
+    // Some layouts need Shift to type a punctuation symbol (e.g. Shift+= for '+').
+    // Never relax Shift for arrows/navigation keys or when Alt is held (Windows AltGr = Ctrl+Alt).
+    let is_symbol = is_symbol_key(key);
+    let modifiers_match = |held: Modifiers| {
+        if held.command != modifiers.command || held.alt != modifiers.alt {
+            return false;
+        }
+        if held.shift == modifiers.shift {
+            true
+        } else {
+            is_symbol && !modifiers.shift && held.shift && !held.alt
+        }
+    };
+
     ctx.input_mut(|input| {
-        let mut pressed = false;
+        let mut fired = false;
+        let mut consumed_any = false;
         input.events.retain(|event| {
-            let matches = matches!(event, Event::Key { key: event_key, modifiers: held, pressed: true, .. }
-                if *event_key == key
-                    && (held.matches_exact(modifiers) || is_symbol && held.matches_logically(modifiers)));
-            pressed |= matches;
-            !matches
+            let Event::Key {
+                key: event_key,
+                modifiers: held,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if *event_key == key && modifiers_match(*held) {
+                consumed_any = true;
+                if !*repeat {
+                    fired = true;
+                }
+                false
+            } else {
+                true
+            }
         });
-        pressed
+        if consumed_any {
+            let symbol = key.symbol_or_name();
+            if symbol.chars().count() == 1 {
+                input.events.retain(|event| match event {
+                    Event::Text(text) => !text.eq_ignore_ascii_case(symbol),
+                    _ => true,
+                });
+            }
+        }
+        fired
     })
 }
 
@@ -307,7 +398,6 @@ mod tests {
 
     #[test]
     fn a_chord_ignores_presses_with_extra_modifiers() {
-        let ctx = Context::default();
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
         for (key, held, chord, expected) in [
             (Key::T, shift, "Ctrl+T", false),
@@ -315,6 +405,7 @@ mod tests {
             (Key::T, Modifiers::COMMAND, "Ctrl+T", true),
             (Key::Plus, shift, "Ctrl+Plus", true),
         ] {
+            let ctx = Context::default();
             let mut fired = false;
             press(&ctx, key, held, |ui| fired |= consume_chord(ui.ctx(), chord));
             assert_eq!(fired, expected, "{chord}");
@@ -622,5 +713,80 @@ mod tests {
         assert_eq!(k, Key::Z);
 
         assert!(parse_chord("Ctrl+").is_none());
+        assert!(parse_chord("Ctrl+A+B").is_none());
+        assert!(parse_chord("A+B").is_none());
+    }
+
+    #[test]
+    fn arrows_altgr_repeat_and_function_keys_behave_accurately() {
+        let ctx = Context::default();
+
+        // ArrowLeft must NOT be treated as a symbol: Ctrl+Left must never steal Ctrl+Shift+Left.
+        let mut fired = false;
+        press(&ctx, Key::ArrowLeft, Modifiers::COMMAND | Modifiers::SHIFT, |ui| {
+            fired |= consume_chord(ui.ctx(), "Ctrl+Left");
+        });
+        assert!(!fired, "Ctrl+Left must not consume Ctrl+Shift+Left");
+
+        // Windows AltGr (Ctrl+Alt) must NOT misfire a Ctrl+Plus chord.
+        let mut fired = false;
+        press(&ctx, Key::Plus, Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT, |ui| {
+            fired |= consume_chord(ui.ctx(), "Ctrl+Plus");
+        });
+        assert!(!fired, "AltGr must not misfire Ctrl+Plus");
+
+        // Key repeat must NOT fire consume_chord (prevents holding Ctrl+W from closing many tabs).
+        let repeat_ctx = Context::default();
+        let mut first_fired = false;
+        press(&repeat_ctx, Key::W, Modifiers::COMMAND, |ui| {
+            first_fired |= consume_chord(ui.ctx(), "Ctrl+W");
+        });
+        assert!(first_fired, "initial press should fire chord");
+        // Second press while W is still held causes egui to mark the event as `repeat: true`.
+        let mut repeat_fired = false;
+        press(&repeat_ctx, Key::W, Modifiers::COMMAND, |ui| {
+            repeat_fired |= consume_chord(ui.ctx(), "Ctrl+W");
+        });
+        assert!(!repeat_fired, "repeat key event must not fire chord");
+
+        // Unmodified F2 and Shift+Escape work when a non-TextEdit canvas has focus.
+        let canvas_id = egui::Id::unique("test_web_canvas");
+        ctx.memory_mut(|m| m.request_focus(canvas_id));
+        let mut f2_fired = false;
+        press(&ctx, Key::F2, Modifiers::NONE, |ui| {
+            f2_fired |= consume_chord(ui.ctx(), "F2");
+        });
+        assert!(f2_fired, "F2 should work while web canvas has focus");
+
+        let mut shift_esc_fired = false;
+        press(&ctx, Key::Escape, Modifiers::SHIFT, |ui| {
+            shift_esc_fired |= consume_chord(ui.ctx(), "Shift+Escape");
+        });
+        assert!(shift_esc_fired, "Shift+Escape should work while web canvas has focus");
+
+        // Matching Event::Text is consumed alongside the key chord.
+        let text_ctx = Context::default();
+        let mut remaining_text = false;
+        let mut out = text_ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::Plus,
+                        physical_key: Some(Key::Plus),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("+".into()),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(consume_chord(ui.ctx(), "Ctrl+Plus"));
+                remaining_text = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_))));
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!remaining_text, "matching Event::Text should be consumed with the chord");
     }
 }
