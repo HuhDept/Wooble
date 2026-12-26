@@ -1,8 +1,5 @@
 (() => {
     if (location.hostname !== "www.youtube.com" || window !== window.top) return;
-    const marker = Symbol.for("wooble.youtube.search");
-    if (window[marker]) return;
-    window[marker] = true;
 
     const selector = "ytd-search ytd-two-column-search-results-renderer[hidden]";
     function showResults() {

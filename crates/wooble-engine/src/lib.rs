@@ -564,17 +564,10 @@ pub fn is_likely_download_url(url: &str) -> Option<String> {
                 if key_lower == "response-content-disposition"
                     || key_lower == "content-disposition"
                 {
-                    let decoded = percent_decode_simple(val);
+                    let decoded = percent_decode_query(val);
                     if decoded.to_ascii_lowercase().contains("attachment") {
-                        if let Some(idx) = decoded.to_ascii_lowercase().find("filename=") {
-                            let raw_name = decoded[idx + 9..]
-                                .split(';')
-                                .next()
-                                .unwrap_or("")
-                                .trim_matches(['"', '\'', ' ']);
-                            if !raw_name.is_empty() {
-                                return Some(raw_name.to_string());
-                            }
+                        if let Some(name) = extract_disposition_filename(&decoded) {
+                            return Some(name);
                         }
                         if !segment.is_empty() {
                             return Some(percent_decode_simple(segment));
@@ -589,11 +582,109 @@ pub fn is_likely_download_url(url: &str) -> Option<String> {
     None
 }
 
+fn extract_disposition_filename(disposition: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in disposition.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                ';' => {
+                    parts.push(&disposition[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    parts.push(&disposition[start..]);
+
+    let mut fallback_filename: Option<String> = None;
+    for raw_part in parts {
+        let Some((raw_key, raw_val)) = raw_part.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.eq_ignore_ascii_case("filename*") {
+            let trimmed = unquote_disposition_value(val);
+            // RFC 5987 format: charset'language'percent-encoded-value
+            let encoded = trimmed
+                .split_once('\'')
+                .and_then(|(_, rest)| rest.split_once('\''))
+                .map(|(_, value)| value)
+                .unwrap_or(&trimmed);
+            let decoded = percent_decode_simple(encoded);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else if key.eq_ignore_ascii_case("filename") && fallback_filename.is_none() {
+            let name = unquote_disposition_value(val);
+            if !name.is_empty() {
+                fallback_filename = Some(name);
+            }
+        }
+    }
+    fallback_filename
+}
+
+fn unquote_disposition_value(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if trimmed.starts_with('"') {
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\'
+                    && let Some(next) = chars.next()
+                {
+                    out.push(next);
+                } else {
+                    out.push(ch);
+                }
+            }
+            return out.trim().to_string();
+        }
+        return inner.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
 fn percent_decode_simple(input: &str) -> String {
+    percent_decode(input, false)
+}
+
+fn percent_decode_query(input: &str) -> String {
+    percent_decode(input, true)
+}
+
+fn percent_decode(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
@@ -812,6 +903,62 @@ mod tests {
         assert_eq!(is_likely_download_url("https://example.org/index.html"), None);
         assert_eq!(is_likely_download_url("https://docs.rs/servo"), None);
         assert_eq!(is_likely_download_url("wooble://start"), None);
+    }
+
+    #[test]
+    fn percent_decode_query_and_quoted_disposition_filenames() {
+        assert_eq!(
+            is_likely_download_url("https://example.org/files/c++.zip"),
+            Some("c++.zip".to_string())
+        );
+        assert_eq!(
+            is_likely_download_url(
+                "https://cdn.example.org/obj?response-content-disposition=attachment%3B+filename%3D%22my+report.csv%22"
+            ),
+            Some("my report.csv".to_string())
+        );
+        assert_eq!(
+            is_likely_download_url(
+                "https://cdn.example.org/obj?response-content-disposition=attachment%3B%20filename%3D%22a%3Bb.csv%22%3B%20size%3D42"
+            ),
+            Some("a;b.csv".to_string())
+        );
+        assert_eq!(
+            is_likely_download_url(
+                "https://cdn.example.org/obj?content-disposition=attachment%3B+filename*%3DUTF-8%27%27hello%2520world.pdf"
+            ),
+            Some("hello world.pdf".to_string())
+        );
+        assert_eq!(percent_decode_simple("a+b%20c"), "a+b c");
+        assert_eq!(percent_decode_query("a+b%20c"), "a b c");
+    }
+
+    #[test]
+    fn injected_scripts_avoid_global_markers_and_enforce_guards() {
+        for (name, src) in [
+            ("observe.js", include_str!("observe.js")),
+            ("svg_fix.js", include_str!("svg_fix.js")),
+            ("youtube_ads.js", include_str!("youtube_ads.js")),
+            ("youtube_search.js", include_str!("youtube_search.js")),
+            ("reader_mode.js", include_str!("reader_mode.js")),
+        ] {
+            assert!(
+                !src.contains("Symbol.for("),
+                "{name} must not expose probeable Symbol.for markers"
+            );
+        }
+        let reader = include_str!("reader_mode.js");
+        assert!(!reader.contains("window.__WOOBLE_READER_"));
+        assert!(!reader.contains("window.__wooble_reader_prev_scroll"));
+        assert!(reader.contains("if (!document.body) return;"));
+        assert!(reader.contains("html.__wooble_reader_active > body > :not(#${ROOT_ID})"));
+
+        let google = include_str!("google_search.js");
+        assert!(google.contains(r"/^www\.google\.(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/"));
+
+        let yt_ads = include_str!("youtube_ads.js");
+        assert!(yt_ads.contains("window !== window.top"));
+        assert!(yt_ads.contains("document.hidden"));
     }
 }
 

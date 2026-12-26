@@ -87,18 +87,6 @@ impl TabUserContent {
                     let sheet = Rc::new(UserStyleSheet::new(css.clone(), base_url.clone()));
                     manager.add_stylesheet(sheet.clone());
                     self.stylesheets.push(sheet);
-                    if js_enabled {
-                        let source = serde_json::Value::String(css.clone());
-                        let style_script = format!(
-                            "(() => {{ const style = document.createElement('style'); \
-                             style.dataset.woobleCss = '1'; style.textContent = {source}; \
-                             (document.head || document.documentElement)?.appendChild(style); \
-                             }})();"
-                        );
-                        let script = Rc::new(UserScript::from(style_script));
-                        manager.add_script(script.clone());
-                        self.scripts.push(script);
-                    }
                 }
                 PageInjection::JavaScript(source) if js_enabled => {
                     let wrapped = format!(

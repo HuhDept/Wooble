@@ -1,5 +1,5 @@
 (() => {
-    if (!/^www\.google\.[a-z.]+$/.test(location.hostname) || location.pathname !== "/search") return;
+    if (!/^www\.google\.(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/.test(location.hostname) || location.pathname !== "/search") return;
 
     // Servo drops `@container` rules, and the results grid of Google, with the column for its left
     // rail, is made of them. The container `srp` is as wide as the window, so a media query does.

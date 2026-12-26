@@ -19,6 +19,26 @@ const THUMBNAIL_BOUNDS: (f64, f64) = (160.0, 100.0);
 thread_local! {
     /// Shared textures of hidden or closed tabs that the window may still draw this frame.
     static RETIRED: RefCell<Vec<(Arc<glow::Context>, glow::Texture)>> = const { RefCell::new(Vec::new()) };
+    /// GPU fences signalled by offscreen contexts after writing into shared textures.
+    static PENDING_SHARED_SYNCS: RefCell<Vec<(Arc<glow::Context>, glow::Fence)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RestoreHostGl;
+
+impl Drop for RestoreHostGl {
+    fn drop(&mut self) {
+        restore_host_gl_context();
+    }
+}
+
+/// Call with the window's GL context current before sampling shared textures.
+pub(crate) fn wait_shared_texture_syncs() {
+    for (gl, fence) in PENDING_SHARED_SYNCS.take() {
+        unsafe {
+            gl.wait_sync(fence, 0, glow::TIMEOUT_IGNORED);
+            gl.delete_sync(fence);
+        }
+    }
 }
 
 /// Call with the window's GL context current, before its next UI pass.
@@ -124,6 +144,9 @@ impl FrameReader {
 
     /// Copy the page inside the GPU into a texture the window can draw, flipping it top-down.
     fn copy_to_shared_texture(&mut self, width: u32, height: u32) -> Option<glow::Texture> {
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return None;
+        };
         self.context.make_current().ok()?;
         let gl = self.context.glow_gl_api();
         unsafe {
@@ -136,8 +159,13 @@ impl FrameReader {
                 self.shared = Some(SharedTexture { texture, framebuffer, size: (0, 0) });
             }
             let shared = self.shared.as_mut()?;
+            let mut allocated_or_resized = false;
             if shared.size != (width, height) {
                 let previous = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
+                let prev_unpack = gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING);
+                if prev_unpack != 0 {
+                    gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                }
                 gl.bind_texture(glow::TEXTURE_2D, Some(shared.texture));
                 for (parameter, value) in [
                     (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
@@ -151,8 +179,8 @@ impl FrameReader {
                     glow::TEXTURE_2D,
                     0,
                     glow::RGBA8 as i32,
-                    width as i32,
-                    height as i32,
+                    w,
+                    h,
                     0,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
@@ -162,7 +190,14 @@ impl FrameReader {
                     glow::TEXTURE_2D,
                     std::num::NonZeroU32::new(previous as u32).map(glow::NativeTexture),
                 );
+                if prev_unpack != 0 {
+                    gl.bind_buffer(
+                        glow::PIXEL_UNPACK_BUFFER,
+                        std::num::NonZeroU32::new(prev_unpack as u32).map(glow::NativeBuffer),
+                    );
+                }
                 shared.size = (width, height);
+                allocated_or_resized = true;
             }
             let (texture, framebuffer) = (shared.texture, shared.framebuffer);
             let complete = blit_page(&self.context, &gl, framebuffer, (width, height), || {
@@ -174,8 +209,26 @@ impl FrameReader {
                     0,
                 );
             });
-            // The window draws from the same thread later on, so submitting the copy is enough.
-            gl.flush();
+            // OpenGL §5.3 requires cross-context synchronization before the host context
+            // observes newly allocated storage or blitted texels.
+            if allocated_or_resized {
+                gl.finish();
+            } else if complete {
+                match gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
+                    Ok(fence) => {
+                        gl.flush();
+                        PENDING_SHARED_SYNCS.with_borrow_mut(|syncs| {
+                            if syncs.len() >= 16 {
+                                for (old_gl, old_fence) in syncs.drain(..) {
+                                    old_gl.delete_sync(old_fence);
+                                }
+                            }
+                            syncs.push((gl.clone(), fence));
+                        });
+                    }
+                    Err(_) => gl.finish(),
+                }
+            }
             complete.then_some(texture)
         }
     }
@@ -188,6 +241,7 @@ impl FrameReader {
             return None;
         }
         self.context.make_current().ok()?;
+        let _restore = RestoreHostGl;
         let gl = self.context.glow_gl_api();
         let scale = (THUMBNAIL_BOUNDS.0 / f64::from(width))
             .min(THUMBNAIL_BOUNDS.1 / f64::from(height))
@@ -202,6 +256,7 @@ impl FrameReader {
                 return None;
             };
             let complete = blit_page(&self.context, &gl, framebuffer, (width, height), || {
+                let prev_rb = gl.get_parameter_i32(glow::RENDERBUFFER_BINDING);
                 gl.bind_renderbuffer(glow::RENDERBUFFER, Some(buffer));
                 gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, width as i32, height as i32);
                 gl.framebuffer_renderbuffer(
@@ -210,9 +265,24 @@ impl FrameReader {
                     glow::RENDERBUFFER,
                     Some(buffer),
                 );
-                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                gl.bind_renderbuffer(
+                    glow::RENDERBUFFER,
+                    std::num::NonZeroU32::new(prev_rb as u32).map(glow::NativeRenderbuffer),
+                );
             });
             if complete {
+                let prev_pack_buf = gl.get_parameter_i32(glow::PIXEL_PACK_BUFFER_BINDING);
+                let prev_row_length = gl.get_parameter_i32(glow::PACK_ROW_LENGTH);
+                let prev_alignment = gl.get_parameter_i32(glow::PACK_ALIGNMENT);
+                if prev_pack_buf != 0 {
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                }
+                if prev_row_length != 0 {
+                    gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+                }
+                if prev_alignment != 4 {
+                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                }
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
                 gl.read_pixels(
                     0,
@@ -223,6 +293,18 @@ impl FrameReader {
                     glow::UNSIGNED_BYTE,
                     glow::PixelPackData::Slice(Some(&mut rgba)),
                 );
+                if prev_alignment != 4 {
+                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, prev_alignment);
+                }
+                if prev_row_length != 0 {
+                    gl.pixel_store_i32(glow::PACK_ROW_LENGTH, prev_row_length);
+                }
+                if prev_pack_buf != 0 {
+                    gl.bind_buffer(
+                        glow::PIXEL_PACK_BUFFER,
+                        std::num::NonZeroU32::new(prev_pack_buf as u32).map(glow::NativeBuffer),
+                    );
+                }
                 self.context.prepare_for_rendering();
             }
             gl.delete_framebuffer(framebuffer);
@@ -245,30 +327,47 @@ impl FrameReader {
         while let Some(front) = self.pending.front() {
             let status =
                 unsafe { gl.client_wait_sync(front.fence, glow::SYNC_FLUSH_COMMANDS_BIT, 0) };
-            if status == glow::TIMEOUT_EXPIRED {
-                break;
-            }
-            let done = self.pending.pop_front().expect("checked front");
-            unsafe {
-                gl.delete_sync(done.fence);
-            }
-            if let Some(superseded) = latest_ready.replace(done) {
-                // A newer frame already finished on the GPU; recycle the older PBO without
-                // wasting CPU time mapping or flipping it.
-                self.recycle_pbo(&gl, superseded.pbo);
+            match status {
+                glow::TIMEOUT_EXPIRED => break,
+                glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
+                    let done = self.pending.pop_front().expect("checked front");
+                    unsafe {
+                        gl.delete_sync(done.fence);
+                    }
+                    if let Some(superseded) = latest_ready.replace(done) {
+                        // A newer frame already finished on the GPU; recycle the older PBO without
+                        // wasting CPU time mapping or flipping it.
+                        self.recycle_pbo(&gl, superseded.pbo);
+                    }
+                }
+                _ => {
+                    // `WAIT_FAILED` or unexpected status: drop without mapping.
+                    let failed = self.pending.pop_front().expect("checked front");
+                    unsafe {
+                        gl.delete_sync(failed.fence);
+                    }
+                    self.recycle_pbo(&gl, failed.pbo);
+                }
             }
         }
 
         let Some(ready) = latest_ready else {
             return;
         };
-        let stride = ready.width as usize * 4;
-        let length = stride * ready.height as usize;
-        let mut rgba = frame.take().map(|old| old.rgba).unwrap_or_default();
-        if rgba.len() != length {
-            rgba.resize(length, 0);
+        let Some(stride) = (ready.width as usize).checked_mul(4) else {
+            self.recycle_pbo(&gl, ready.pbo);
+            return;
+        };
+        let Some(length) = stride.checked_mul(ready.height as usize) else {
+            self.recycle_pbo(&gl, ready.pbo);
+            return;
+        };
+        if length == 0 || length > i32::MAX as usize {
+            self.recycle_pbo(&gl, ready.pbo);
+            return;
         }
         let mut copied = false;
+        let mut next_rgba: Option<Vec<u8>> = None;
         unsafe {
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(ready.pbo.buffer));
             let mapped = gl.map_buffer_range(
@@ -278,6 +377,10 @@ impl FrameReader {
                 glow::MAP_READ_BIT,
             );
             if !mapped.is_null() {
+                let mut rgba = frame.take().map(|old| old.rgba).unwrap_or_default();
+                if rgba.len() != length {
+                    rgba.resize(length, 0);
+                }
                 let src = std::slice::from_raw_parts(mapped, length);
                 // GL rows are bottom-up; copying them in reverse order flips top-down.
                 for (dst_row, src_row) in rgba
@@ -287,12 +390,13 @@ impl FrameReader {
                     dst_row.copy_from_slice(src_row);
                 }
                 gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                next_rgba = Some(rgba);
                 copied = true;
             }
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
         }
         self.recycle_pbo(&gl, ready.pbo);
-        if copied {
+        if copied && let Some(rgba) = next_rgba {
             *generation = generation.wrapping_add(1);
             *frame = Some(FrameBuffer {
                 width: ready.width,
@@ -307,6 +411,7 @@ impl FrameReader {
     /// Drop any readbacks still in flight and release pooled PBOs (e.g. when hiding a tab).
     /// Returns `true` if at least one unfinished frame was thrown away.
     pub(crate) fn release(&mut self) -> bool {
+        let _restore = RestoreHostGl;
         if let Some(shared) = self.shared.take() {
             let gl = self.context.glow_gl_api();
             if self.context.make_current().is_ok() {
@@ -337,16 +442,27 @@ impl FrameReader {
     }
 
     fn acquire_pbo(&mut self, gl: &glow::Context, byte_len: usize) -> Option<Pbo> {
+        if byte_len == 0 || byte_len > i32::MAX as usize {
+            return None;
+        }
+        let size = byte_len as i32;
         if let Some(mut pbo) = self.pool.pop() {
             if pbo.byte_len != byte_len {
-                unsafe {
+                let ok = unsafe {
+                    drain_gl_errors(gl);
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.buffer));
-                    gl.buffer_data_size(
-                        glow::PIXEL_PACK_BUFFER,
-                        byte_len as i32,
-                        glow::STREAM_READ,
-                    );
+                    gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, size, glow::STREAM_READ);
+                    let err = gl.get_error();
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    if err != glow::NO_ERROR {
+                        gl.delete_buffer(pbo.buffer);
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if !ok {
+                    return None;
                 }
                 pbo.byte_len = byte_len;
             }
@@ -354,13 +470,15 @@ impl FrameReader {
         }
         unsafe {
             let buffer = gl.create_buffer().ok()?;
+            drain_gl_errors(gl);
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(buffer));
-            gl.buffer_data_size(
-                glow::PIXEL_PACK_BUFFER,
-                byte_len as i32,
-                glow::STREAM_READ,
-            );
+            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, size, glow::STREAM_READ);
+            let err = gl.get_error();
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            if err != glow::NO_ERROR {
+                gl.delete_buffer(buffer);
+                return None;
+            }
             Some(Pbo { buffer, byte_len })
         }
     }
@@ -417,6 +535,14 @@ unsafe fn blit_page(
     }
 }
 
+unsafe fn drain_gl_errors(gl: &glow::Context) {
+    for _ in 0..16 {
+        if unsafe { gl.get_error() } == glow::NO_ERROR {
+            break;
+        }
+    }
+}
+
 unsafe fn start_readback(
     gl: &glow::Context,
     pbo: Pbo,
@@ -424,6 +550,14 @@ unsafe fn start_readback(
     height: u32,
 ) -> Result<Pending, Pbo> {
     unsafe {
+        let prev_row_length = gl.get_parameter_i32(glow::PACK_ROW_LENGTH);
+        let prev_alignment = gl.get_parameter_i32(glow::PACK_ALIGNMENT);
+        if prev_row_length != 0 {
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+        }
+        if prev_alignment != 4 {
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+        }
         gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pbo.buffer));
         gl.read_pixels(
             0,
@@ -435,6 +569,12 @@ unsafe fn start_readback(
             glow::PixelPackData::BufferOffset(0),
         );
         gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+        if prev_alignment != 4 {
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, prev_alignment);
+        }
+        if prev_row_length != 0 {
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, prev_row_length);
+        }
         match gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) {
             Ok(fence) => {
                 gl.flush();
@@ -454,7 +594,7 @@ impl Drop for FrameReader {
     fn drop(&mut self) {
         if !self.pending.is_empty() || !self.pool.is_empty() || self.shared.is_some() {
             self.release();
-            restore_host_gl_context();
         }
+        restore_host_gl_context();
     }
 }
