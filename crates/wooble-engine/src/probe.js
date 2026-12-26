@@ -79,7 +79,8 @@
     check("Resource timing", () => {
         const entries = performance.getEntriesByType("resource");
         for (const r of entries.filter(r => ["script","fetch","xmlhttprequest","css","font"].includes(r.initiatorType)).slice(-60)) {
-            const u = new URL(r.name);
+            let u;
+            try { u = new URL(r.name); } catch (_) { continue; }
             if (/^https?:$/.test(u.protocol)) rows.push(r.initiatorType + " " +
                 (Number.isFinite(r.duration) && r.duration >= 0 ? Math.round(r.duration) + "ms" : "duration=?") +
                 " HTTP=" + (r.responseStatus || "?") + " " + u.origin + u.pathname);

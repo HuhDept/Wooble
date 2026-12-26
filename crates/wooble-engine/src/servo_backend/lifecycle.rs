@@ -52,8 +52,7 @@ impl ServoEngine {
             slots: HashMap::new(),
             private_tabs: HashSet::new(),
             private_worker: PrivateWorkerProxy::new(repaint_waker),
-            queued_input: HashMap::new(),
-            input_modifiers: Modifiers::empty(),
+            input_modifiers: HashMap::new(),
             dark_mode: true,
         }
     }
@@ -157,6 +156,7 @@ impl ServoEngine {
         width: u32,
         height: u32,
     ) -> Option<(Rc<dyn RenderingContext>, FrameReader, RendererMode)> {
+        let _restore = RestoreHostGl;
         let size = PhysicalSize { width, height };
         match HardwareRenderingContext::new(size, mode) {
             Ok(ctx) => {
@@ -185,6 +185,7 @@ impl ServoEngine {
         height: u32,
         scale_factor: f32,
     ) -> Option<LiveServoView> {
+        let _restore = RestoreHostGl;
         let w = width.max(64);
         let h = height.max(64);
 
@@ -201,6 +202,8 @@ impl ServoEngine {
         let parsed_url = Url::parse(url_str)
             .or_else(|_| Url::parse("about:blank"))
             .ok()?;
+        let initial_host = extract_host(parsed_url.as_str());
+        let initial_origin = parsed_url.origin().ascii_serialization();
 
         let user_content_manager = Rc::new(UserContentManager::new(&servo));
         {
@@ -209,7 +212,7 @@ impl ServoEngine {
             let cosmetic = state.cosmetic_filter.clone();
             let content = state.tab_content.entry(tab_id).or_default();
             content.clear_registered();
-            content.host = extract_host(url_str);
+            content.host = initial_host.clone();
             content.manager = Some(user_content_manager.clone());
             content.sync_to_manager(js_enabled, cosmetic.as_ref());
         }
@@ -232,7 +235,11 @@ impl ServoEngine {
         let is_visible = {
             let mut state = self.shared.borrow_mut();
             state.webview_to_tab.insert(webview.id(), tab_id);
-            state.gate.update_page(webview.id(), |page| page.js_blocked = !js_enabled);
+            state.tab_origins.insert(tab_id, initial_origin);
+            state.gate.update_page(webview.id(), |page| {
+                page.hosts = [initial_host.clone(), initial_host];
+                page.js_blocked = !js_enabled;
+            });
             state.is_tab_visible(tab_id)
         };
         if !is_visible {
@@ -258,7 +265,10 @@ impl ServoEngine {
             state.gate.forget_page(wv_id);
             state.logs.remove(&tab_id);
             state.history_positions.remove(&tab_id);
+            state.tab_origins.remove(&tab_id);
+            state.pending_nav_restore.remove(&tab_id);
             state.activations.remove(&tab_id);
+            state.not_downloads.remove(&tab_id);
             if let Some(content) = state.tab_content.get_mut(&tab_id) {
                 content.clear_registered();
                 content.manager = None;
@@ -270,35 +280,11 @@ impl ServoEngine {
             state.reloaded_after_break.remove(&tab_id);
             state.new_views.remove(&tab_id);
             state.pending_clicks.remove(&tab_id);
+            state.queued_input.remove(&tab_id);
             state.ime_areas.remove(&tab_id);
-            state
-                .dialogs
-                .retain(|(dialog, _, _)| dialog.tab_id != tab_id);
-            if state
-                .select
-                .as_ref()
-                .is_some_and(|(select, _)| select.tab_id == tab_id)
-            {
-                state.select.take();
-            }
-            state
-                .file_pickers
-                .retain(|(picker, _)| picker.tab_id != tab_id);
-            state
-                .permissions
-                .retain(|(perm, _)| perm.tab_id != tab_id);
-            state
-                .auth_requests
-                .retain(|(auth, _)| auth.tab_id != tab_id);
+            state.clear_prompts_for_tab(tab_id);
             state.hidden_previews.remove(&tab_id);
-            if state
-                .context_menu
-                .as_ref()
-                .is_some_and(|(menu, _)| menu.tab_id == tab_id)
-            {
-                state.context_menu.take();
-            }
-            self.queued_input.remove(&tab_id);
+            self.input_modifiers.remove(&tab_id);
             drop(state);
             // Dropping `WebView` sends `CloseWebView` to Servo's constellation and releases
             // pipelines, JS realms, display lists, and the SoftwareRenderingContext buffer.
@@ -306,7 +292,13 @@ impl ServoEngine {
         }
     }
 
-    pub(super) fn sync_pointer_modifiers(&mut self, webview: &WebView, modifiers: Modifiers) {
+    pub(super) fn sync_pointer_modifiers(
+        &mut self,
+        tab_id: u64,
+        webview: &WebView,
+        modifiers: Modifiers,
+    ) {
+        let current = self.input_modifiers.entry(tab_id).or_default();
         // Servo derives pointer modifiers from the most recent keyboard event.
         for (flag, key) in [
             (Modifiers::CONTROL, NamedKey::Control),
@@ -315,12 +307,12 @@ impl ServoEngine {
             (Modifiers::META, NamedKey::Meta),
         ] {
             let pressed = modifiers.contains(flag);
-            if self.input_modifiers.contains(flag) != pressed {
+            if current.contains(flag) != pressed {
+                current.set(flag, pressed);
                 let state = if pressed { KeyState::Down } else { KeyState::Up };
                 let mut event = KeyboardEvent::from_state_and_key(state, Key::Named(key));
-                event.event.modifiers = self.input_modifiers;
+                event.event.modifiers = *current;
                 webview.notify_input_event(InputEvent::Keyboard(event));
-                self.input_modifiers.set(flag, pressed);
             }
         }
     }

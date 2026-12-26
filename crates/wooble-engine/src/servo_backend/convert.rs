@@ -179,16 +179,53 @@ pub(super) fn map_servo_cursor(cursor: Cursor) -> EngineCursor {
     }
 }
 
+fn is_ip_literal(host: &str) -> bool {
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+}
+
 /// Same registrable domain: `static.example.co.uk` belongs to `www.example.co.uk`.
 pub(super) fn is_same_site(host: &str, page_host: &str) -> bool {
-    host == page_host
-        || (host.parse::<std::net::IpAddr>().is_err()
-            && servo::reg_suffix(host) == servo::reg_suffix(page_host))
+    if host.is_empty() || page_host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(page_host) {
+        return true;
+    }
+    if is_ip_literal(host) || is_ip_literal(page_host) {
+        return false;
+    }
+    let host_reg = servo::reg_suffix(host);
+    !host_reg.is_empty() && host_reg == servo::reg_suffix(page_host)
+}
+
+/// Only allow `http` and `https` targets for `.wbl` redirect rules.
+pub(super) fn is_safe_redirect_target(target: &str) -> Option<Url> {
+    let url = Url::parse(target).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 #[test]
 fn same_site_uses_the_registrable_domain() {
     assert!(is_same_site("static.example.co.uk", "www.example.co.uk"));
+    assert!(is_same_site("localhost", "localhost"));
+    assert!(is_same_site("[::1]", "[::1]"));
     assert!(!is_same_site("other.co.uk", "www.example.co.uk"));
     assert!(!is_same_site("10.0.0.1", "10.1.0.1"));
+    assert!(!is_same_site("localhost", "intranet"));
+    assert!(!is_same_site("[::1]", "[::2]"));
+    assert!(!is_same_site("127.0.0.1", "localhost"));
+    assert!(!is_same_site("localhost", "127.0.0.1"));
+    assert!(!is_same_site("", ""));
+}
+
+#[test]
+fn safe_redirect_target_allows_only_http_and_https() {
+    assert!(is_safe_redirect_target("https://example.com/a").is_some());
+    assert!(is_safe_redirect_target("http://example.com/a").is_some());
+    assert!(is_safe_redirect_target("javascript:alert(1)").is_none());
+    assert!(is_safe_redirect_target("data:text/html,<script>1</script>").is_none());
+    assert!(is_safe_redirect_target("file:///C:/Windows/System32").is_none());
+    assert!(is_safe_redirect_target("not a url").is_none());
 }

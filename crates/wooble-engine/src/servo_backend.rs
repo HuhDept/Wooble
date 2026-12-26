@@ -69,6 +69,63 @@ use request_gate::*;
 
 static CRYPTO_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(65);
+pub(super) const PENDING_CLICK_TIMEOUT: Duration = Duration::from_millis(1500);
+pub(super) const MAX_QUEUED_INPUT_PER_TAB: usize = 64;
+pub(super) const MAX_PENDING_PROMPTS_PER_TAB: usize = 4;
+pub(super) const MAX_NOT_DOWNLOADS_PER_TAB: usize = 16;
+
+pub(super) struct RestoreHostGl;
+
+impl Drop for RestoreHostGl {
+    fn drop(&mut self) {
+        restore_host_gl_context();
+    }
+}
+
+pub(super) struct PendingClick {
+    pub(super) event_id: InputEventId,
+    pub(super) background: bool,
+    pub(super) created_at: Instant,
+}
+
+pub(super) struct PendingNavRestore {
+    pub(super) committed_host: String,
+    pub(super) js_enabled: bool,
+    pub(super) user_agent: Option<String>,
+    pub(super) injections: Vec<PageInjection>,
+    pub(super) renderer: Option<RendererMode>,
+}
+
+pub(super) fn is_risky_download_filename(filename: &str) -> bool {
+    let lower = filename.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    const RISKY_EXTS: &[&str] = &[
+        ".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".scr", ".com", ".pif", ".hta",
+        ".lnk", ".reg", ".dll", ".jar", ".iso", ".img",
+    ];
+    RISKY_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+pub(super) fn push_queued_input(queue: &mut Vec<EngineInput>, input: EngineInput) {
+    if matches!(input, EngineInput::MouseMove { .. })
+        && matches!(queue.last(), Some(EngineInput::MouseMove { .. }))
+    {
+        if let Some(last) = queue.last_mut() {
+            *last = input;
+        }
+        return;
+    }
+    if queue.len() >= MAX_QUEUED_INPUT_PER_TAB {
+        if let Some(pos) = queue
+            .iter()
+            .position(|entry| matches!(entry, EngineInput::MouseMove { .. }))
+        {
+            queue.remove(pos);
+        } else {
+            queue.remove(0);
+        }
+    }
+    queue.push(input);
+}
 
 fn ensure_crypto_provider() {
     CRYPTO_PROVIDER_INIT.get_or_init(|| {
@@ -130,10 +187,15 @@ impl Activation {
         fresh
     }
 
-    /// Pages like "your download starts shortly" get one file, a click may bring several.
-    fn allows_download(&mut self) -> bool {
+    /// Pages like "your download starts shortly" get one non-executable file;
+    /// risky/executable downloads and multiple files require fresh user activation.
+    fn allows_download(&mut self, filename: &str) -> bool {
+        let fresh = self.is_fresh();
+        if is_risky_download_filename(filename) && !fresh {
+            return false;
+        }
         self.downloads += 1;
-        self.downloads <= if self.is_fresh() { 10 } else { 1 }
+        self.downloads <= if fresh { 10 } else { 1 }
     }
 }
 
@@ -191,16 +253,19 @@ struct SharedEngineState {
     tab_renderers: HashMap<u64, RendererMode>,
     tab_content: HashMap<u64, TabUserContent>,
     history_positions: HashMap<u64, usize>,
+    tab_origins: HashMap<u64, String>,
+    pending_nav_restore: HashMap<u64, PendingNavRestore>,
     activations: HashMap<u64, Activation>,
-    /// Addresses that look like files but turned out to be pages; each opens once.
-    not_downloads: HashSet<String>,
+    /// Addresses that look like files but turned out to be pages; scoped per tab and opened once.
+    not_downloads: HashMap<u64, VecDeque<String>>,
     visibility_filtering: bool,
     visible_tabs: HashSet<u64>,
     dirty_frames: HashSet<u64>,
     deferred_hidden_frames: HashSet<u64>,
     events: Vec<EngineEvent>,
     new_views: HashMap<u64, VecDeque<CreateNewWebViewRequest>>,
-    pending_clicks: HashMap<u64, (InputEventId, bool)>,
+    pending_clicks: HashMap<u64, PendingClick>,
+    queued_input: HashMap<u64, Vec<EngineInput>>,
     ime_areas: HashMap<u64, (EmbedderControlId, ImeArea)>,
     context_menu: Option<(PageContextMenu, ContextMenu)>,
     dialogs: VecDeque<(PageDialog, EmbedderControlId, SimpleDialog)>,
@@ -244,6 +309,95 @@ impl SharedEngineState {
 
     fn is_tab_visible(&self, tab_id: u64) -> bool {
         !self.visibility_filtering || self.visible_tabs.contains(&tab_id)
+    }
+
+    pub(super) fn mark_not_download(&mut self, tab_id: u64, url: &str) {
+        let queue = self.not_downloads.entry(tab_id).or_default();
+        if queue.iter().any(|entry| entry == url) {
+            return;
+        }
+        while queue.len() >= MAX_NOT_DOWNLOADS_PER_TAB {
+            queue.pop_front();
+        }
+        queue.push_back(url.to_string());
+    }
+
+    pub(super) fn take_not_download(&mut self, tab_id: u64, url: &str) -> bool {
+        let Some(queue) = self.not_downloads.get_mut(&tab_id) else {
+            return false;
+        };
+        let Some(pos) = queue.iter().position(|entry| entry == url) else {
+            return false;
+        };
+        queue.remove(pos);
+        if queue.is_empty() {
+            self.not_downloads.remove(&tab_id);
+        }
+        true
+    }
+
+    pub(super) fn expire_stale_pending_clicks(&mut self, now: Instant) {
+        self.pending_clicks
+            .retain(|_, click| now.saturating_duration_since(click.created_at) < PENDING_CLICK_TIMEOUT);
+    }
+
+    pub(super) fn clear_prompts_for_tab(&mut self, tab_id: u64) {
+        let mut kept_dialogs = VecDeque::with_capacity(self.dialogs.len());
+        while let Some((details, control_id, dialog)) = self.dialogs.pop_front() {
+            if details.tab_id == tab_id {
+                dialog.dismiss();
+            } else {
+                kept_dialogs.push_back((details, control_id, dialog));
+            }
+        }
+        self.dialogs = kept_dialogs;
+
+        let mut kept_permissions = VecDeque::with_capacity(self.permissions.len());
+        while let Some((details, request)) = self.permissions.pop_front() {
+            if details.tab_id == tab_id {
+                request.deny();
+            } else {
+                kept_permissions.push_back((details, request));
+            }
+        }
+        self.permissions = kept_permissions;
+
+        let mut kept_pickers = VecDeque::with_capacity(self.file_pickers.len());
+        while let Some((details, picker)) = self.file_pickers.pop_front() {
+            if details.tab_id == tab_id {
+                picker.dismiss();
+            } else {
+                kept_pickers.push_back((details, picker));
+            }
+        }
+        self.file_pickers = kept_pickers;
+
+        let mut kept_auth = VecDeque::with_capacity(self.auth_requests.len());
+        while let Some((details, request)) = self.auth_requests.pop_front() {
+            if details.tab_id == tab_id {
+                drop(request);
+            } else {
+                kept_auth.push_back((details, request));
+            }
+        }
+        self.auth_requests = kept_auth;
+
+        if self
+            .select
+            .as_ref()
+            .is_some_and(|(select, _)| select.tab_id == tab_id)
+            && let Some((_, select)) = self.select.take()
+        {
+            select.submit();
+        }
+        if self
+            .context_menu
+            .as_ref()
+            .is_some_and(|(menu, _)| menu.tab_id == tab_id)
+            && let Some((_, menu)) = self.context_menu.take()
+        {
+            menu.dismiss();
+        }
     }
 }
 
@@ -318,7 +472,6 @@ pub struct ServoEngine {
     slots: HashMap<u64, TabSlot>,
     private_tabs: HashSet<u64>,
     private_worker: PrivateWorkerProxy,
-    queued_input: HashMap<u64, Vec<EngineInput>>,
-    input_modifiers: Modifiers,
+    input_modifiers: HashMap<u64, Modifiers>,
     dark_mode: bool,
 }

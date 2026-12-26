@@ -202,8 +202,144 @@ fn servo_renders_debounces_resize_and_handles_web_field_input() {
     verify_hybrid_gpu_renderer_renders_or_falls_back(&mut engine);
     verify_inline_svg_takes_css_colors(&mut engine);
     verify_js_toggle_stops_inline_scripts(&mut engine);
+    verify_reader_mode_body_fallback_and_sanitization(&mut engine);
     #[cfg(windows)]
     verify_window_draws_the_page_texture(&mut engine);
+}
+
+#[test]
+fn activation_requires_fresh_gesture_for_risky_downloads() {
+    let mut act = Activation::default();
+    assert!(!act.allows_download("installer.exe"));
+    assert!(!act.allows_download("setup.MSI"));
+    assert!(!act.allows_download("script.ps1"));
+    assert!(!act.allows_download("payload.exe."));
+    assert!(!act.allows_download("disk.iso"));
+    assert!(act.allows_download("report.pdf"));
+    assert!(!act.allows_download("second.pdf"));
+
+    let mut fresh = Activation {
+        at: Some(Instant::now()),
+        downloads: 0,
+    };
+    assert!(fresh.allows_download("installer.exe"));
+    assert!(fresh.allows_download("archive.zip"));
+}
+
+#[test]
+fn not_downloads_is_scoped_per_tab_and_capped() {
+    let mut state = SharedEngineState::default();
+    state.mark_not_download(1, "https://example.org/file.zip");
+    assert!(!state.take_not_download(2, "https://example.org/file.zip"));
+    assert!(state.take_not_download(1, "https://example.org/file.zip"));
+    assert!(!state.take_not_download(1, "https://example.org/file.zip"));
+
+    for i in 0..(MAX_NOT_DOWNLOADS_PER_TAB + 5) {
+        state.mark_not_download(3, &format!("https://example.org/{i}.zip"));
+    }
+    assert_eq!(state.not_downloads[&3].len(), MAX_NOT_DOWNLOADS_PER_TAB);
+    assert!(!state.take_not_download(3, "https://example.org/0.zip"));
+    assert!(state.take_not_download(
+        3,
+        &format!("https://example.org/{}.zip", MAX_NOT_DOWNLOADS_PER_TAB + 4)
+    ));
+}
+
+#[test]
+fn pending_clicks_expire_and_queued_input_coalesces_mouse_moves() {
+    let mut state = SharedEngineState::default();
+    let now = Instant::now();
+    let event_1: InputEventId = serde_json::from_str("1").unwrap();
+    let event_2: InputEventId = serde_json::from_str("2").unwrap();
+    state.pending_clicks.insert(
+        1,
+        PendingClick {
+            event_id: event_1,
+            background: false,
+            created_at: now - PENDING_CLICK_TIMEOUT - Duration::from_millis(10),
+        },
+    );
+    state.pending_clicks.insert(
+        2,
+        PendingClick {
+            event_id: event_2,
+            background: true,
+            created_at: now,
+        },
+    );
+    state.expire_stale_pending_clicks(now);
+    assert!(!state.pending_clicks.contains_key(&1));
+    assert!(state.pending_clicks.contains_key(&2));
+
+    let mut queue = Vec::new();
+    push_queued_input(&mut queue, EngineInput::MouseMove { x: 1.0, y: 2.0 });
+    push_queued_input(&mut queue, EngineInput::MouseMove { x: 5.0, y: 6.0 });
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0], EngineInput::MouseMove { x: 5.0, y: 6.0 });
+
+    for i in 0..(MAX_QUEUED_INPUT_PER_TAB + 10) {
+        push_queued_input(&mut queue, EngineInput::TextInput(i.to_string()));
+    }
+    assert_eq!(queue.len(), MAX_QUEUED_INPUT_PER_TAB);
+}
+
+#[test]
+fn restore_host_gl_context_returns_false_when_uncaptured() {
+    assert!(!crate::restore_host_gl_context());
+}
+
+fn verify_reader_mode_body_fallback_and_sanitization(engine: &mut ServoEngine) {
+    let page = concat!(
+        "data:text/html,<!doctype html><body>",
+        "<p id='keep' onclick='window.clicked=1'>Short body fallback paragraph.</p>",
+        "<a href='javascript:alert(1)'>bad</a>",
+        "<img data-src='javascript:alert(2)' onerror='window.pwn=1'>",
+        "<svg><circle r='5'/></svg>",
+        "</body>"
+    );
+    engine.set_visible_views(&[45]);
+    engine.create_view(45, page, 320, 200, true);
+    let webview = engine.slots[&45].live.as_ref().unwrap().webview.clone();
+    spin_until(engine, |_| webview.load_status() == LoadStatus::Complete);
+
+    engine.toggle_reader_mode(45, true);
+    let eval = |engine: &mut ServoEngine, script: &str| {
+        let rx = engine.run_page_script(45, script.to_string()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            engine.tick();
+            if let Ok(value) = rx.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out evaluating {script}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let check = eval(
+        engine,
+        concat!(
+            "(() => {",
+            "const r = document.getElementById('__wooble_reader_root');",
+            "if (!r) return 'missing';",
+            "const hasBody = !!r.querySelector('body');",
+            "const hasSvg = !!r.querySelector('svg');",
+            "const p = r.querySelector('.wr-body p');",
+            "const a = r.querySelector('.wr-body a');",
+            "const img = r.querySelector('.wr-body img');",
+            "const globals = ('__WOOBLE_READER_DARK__' in window) || ('__WOOBLE_READER_RU__' in window) || ('__wooble_reader_prev_scroll' in window);",
+            "return [hasBody, hasSvg, !!p && p.textContent.includes('Short body'), p?.hasAttribute('onclick'), p?.hasAttribute('id'), a?.hasAttribute('href'), img?.hasAttribute('src'), img?.hasAttribute('onerror'), globals].join(',');",
+            "})()"
+        ),
+    );
+    assert_eq!(check, "false,false,true,false,false,false,false,false,false");
+
+    engine.toggle_reader_mode(45, true);
+    let after_exit = eval(
+        engine,
+        "String(document.getElementById('__wooble_reader_root') === null)",
+    );
+    assert_eq!(after_exit, "true");
+    engine.destroy_view(45);
 }
 
 fn verify_inline_svg_takes_css_colors(engine: &mut ServoEngine) {

@@ -12,7 +12,7 @@ use dpi::PhysicalSize;
 use euclid::Size2D;
 use euclid::default::Size2D as UntypedSize2D;
 use gleam::gl::{self, Gl};
-use glow::NativeFramebuffer;
+use glow::{HasContext, NativeFramebuffer};
 use servo::{DeviceIntRect, RenderingContext, RgbaImage};
 use wooble_types::RendererMode;
 use surfman::chains::{PreserveBuffer, SwapChain};
@@ -38,7 +38,11 @@ impl HardwareRenderingContext {
     }
 
     pub fn new(size: PhysicalSize<u32>, mode: RendererMode) -> Result<Self, Error> {
-        if size.width == 0 || size.height == 0 {
+        if size.width == 0
+            || size.height == 0
+            || i32::try_from(size.width).is_err()
+            || i32::try_from(size.height).is_err()
+        {
             return Err(Error::Failed);
         }
 
@@ -104,6 +108,9 @@ impl HardwareRenderingContext {
             return Err(err);
         }
         if let Err(err) = device.make_context_current(&context) {
+            if let Ok(Some(mut surface)) = device.unbind_surface_from_context(&mut context) {
+                let _ = device.destroy_surface(&mut context, &mut surface);
+            }
             let _ = device.destroy_context(&mut context);
             return Err(err);
         }
@@ -112,6 +119,9 @@ impl HardwareRenderingContext {
             match SwapChain::create_attached(&mut device, &mut context, SurfaceAccess::GPUOnly) {
                 Ok(swap_chain) => swap_chain,
                 Err(err) => {
+                    if let Ok(Some(mut surface)) = device.unbind_surface_from_context(&mut context) {
+                        let _ = device.destroy_surface(&mut context, &mut surface);
+                    }
                     let _ = device.destroy_context(&mut context);
                     return Err(err);
                 }
@@ -142,8 +152,15 @@ impl Drop for HardwareRenderingContext {
     fn drop(&mut self) {
         let mut device = self.device.borrow_mut();
         let mut context = self.context.borrow_mut();
+        #[cfg(windows)]
+        crate::host_gl::clear_host_gl_context_if_matches(
+            device.native_context(&context).0.cast(),
+        );
         let _ = self.swap_chain.destroy(&mut device, &mut context);
         let _ = device.destroy_context(&mut context);
+        drop(context);
+        drop(device);
+        crate::restore_host_gl_context();
     }
 }
 
@@ -155,29 +172,85 @@ impl RenderingContext for HardwareRenderingContext {
     }
 
     fn read_to_image(&self, source_rectangle: DeviceIntRect) -> Option<RgbaImage> {
+        let raw_width = source_rectangle.width();
+        let raw_height = source_rectangle.height();
+        if source_rectangle.min.x < 0
+            || source_rectangle.min.y < 0
+            || raw_width <= 0
+            || raw_height <= 0
+        {
+            return None;
+        }
+        let width = raw_width as usize;
+        let height = raw_height as usize;
+        let stride = width.checked_mul(4)?;
+        let expected_len = stride.checked_mul(height)?;
+
+        self.make_current().ok()?;
         let framebuffer_id = self.framebuffer().map_or(0, |fb| fb.0.into());
         self.gleam_gl
             .bind_framebuffer(gl::FRAMEBUFFER, framebuffer_id);
-        self.gleam_gl.bind_vertex_array(0);
+
+        let (prev_vao, prev_pack_buf, prev_row_length, prev_alignment) = unsafe {
+            let vao = self.glow_gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING);
+            let pack_buf = self
+                .glow_gl
+                .get_parameter_i32(glow::PIXEL_PACK_BUFFER_BINDING);
+            let row_length = self.glow_gl.get_parameter_i32(glow::PACK_ROW_LENGTH);
+            let alignment = self.glow_gl.get_parameter_i32(glow::PACK_ALIGNMENT);
+            if vao != 0 {
+                self.gleam_gl.bind_vertex_array(0);
+            }
+            if pack_buf != 0 {
+                self.glow_gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            }
+            if row_length != 0 {
+                self.glow_gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            }
+            if alignment != 4 {
+                self.glow_gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            }
+            (vao, pack_buf, row_length, alignment)
+        };
 
         let mut pixels = self.gleam_gl.read_pixels(
             source_rectangle.min.x,
             source_rectangle.min.y,
-            source_rectangle.width(),
-            source_rectangle.height(),
+            raw_width,
+            raw_height,
             gl::RGBA,
             gl::UNSIGNED_BYTE,
         );
 
-        let rect = source_rectangle.to_usize();
-        let stride = rect.width() * 4;
-        let height = rect.height();
+        unsafe {
+            if prev_alignment != 4 {
+                self.glow_gl
+                    .pixel_store_i32(glow::PACK_ALIGNMENT, prev_alignment);
+            }
+            if prev_row_length != 0 {
+                self.glow_gl
+                    .pixel_store_i32(glow::PACK_ROW_LENGTH, prev_row_length);
+            }
+            if prev_pack_buf != 0 {
+                self.glow_gl.bind_buffer(
+                    glow::PIXEL_PACK_BUFFER,
+                    std::num::NonZeroU32::new(prev_pack_buf as u32).map(glow::NativeBuffer),
+                );
+            }
+            if prev_vao != 0 {
+                self.gleam_gl.bind_vertex_array(prev_vao as u32);
+            }
+        }
+
+        if pixels.len() != expected_len {
+            return None;
+        }
         for y in 0..height / 2 {
             let (top, bottom) = pixels.split_at_mut((height - y - 1) * stride);
             top[y * stride..(y + 1) * stride].swap_with_slice(&mut bottom[..stride]);
         }
 
-        RgbaImage::from_raw(rect.width() as u32, rect.height() as u32, pixels)
+        RgbaImage::from_raw(width as u32, height as u32, pixels)
     }
 
     fn size(&self) -> PhysicalSize<u32> {
@@ -188,13 +261,19 @@ impl RenderingContext for HardwareRenderingContext {
         if size.width == 0 || size.height == 0 || self.size.get() == size {
             return;
         }
-        self.size.set(size);
+        let (Ok(w), Ok(h)) = (i32::try_from(size.width), i32::try_from(size.height)) else {
+            return;
+        };
         let mut device = self.device.borrow_mut();
         let mut context = self.context.borrow_mut();
-        let surfman_size = Size2D::new(size.width as i32, size.height as i32);
-        let _ = self
+        let surfman_size = Size2D::new(w, h);
+        if self
             .swap_chain
-            .resize(&mut device, &mut context, surfman_size);
+            .resize(&mut device, &mut context, surfman_size)
+            .is_ok()
+        {
+            self.size.set(size);
+        }
     }
 
     fn present(&self) {

@@ -28,14 +28,28 @@ mod wgl {
         !host.is_null() && unsafe { wglShareLists(host, context) != 0 }
     }
 
-    pub fn restore() {
+    pub fn clear_if_matches(context: *mut c_void) {
+        if !context.is_null() && HOST.get().1 == context {
+            HOST.set((std::ptr::null_mut(), std::ptr::null_mut()));
+        }
+    }
+
+    pub fn restore() -> bool {
         let (dc, context) = HOST.get();
-        if !context.is_null() && unsafe { wglGetCurrentContext() } != context {
-            unsafe { wglMakeCurrent(dc, context) };
+        if dc.is_null() || context.is_null() {
+            return false;
+        }
+        unsafe {
+            if wglGetCurrentContext() == context {
+                return true;
+            }
+            wglMakeCurrent(dc, context) != 0
         }
     }
 }
 
+#[cfg(all(windows, feature = "servo-backend"))]
+pub(crate) use wgl::clear_if_matches as clear_host_gl_context_if_matches;
 #[cfg(all(windows, feature = "servo-backend"))]
 pub(crate) use wgl::share_with as share_context_with_host;
 
@@ -46,7 +60,14 @@ pub fn capture_host_gl_context() {
 }
 
 /// Page rendering switches GL contexts; call before issuing window GL commands.
-pub fn restore_host_gl_context() {
+/// Returns `true` when the captured window GL context is current.
+pub fn restore_host_gl_context() -> bool {
     #[cfg(all(windows, feature = "servo-backend"))]
-    wgl::restore();
+    {
+        wgl::restore()
+    }
+    #[cfg(not(all(windows, feature = "servo-backend")))]
+    {
+        false
+    }
 }

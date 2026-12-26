@@ -28,6 +28,14 @@ pub(super) struct CheckedRequest {
     pub(super) log: (&'static str, String),
 }
 
+pub(super) fn is_script_resource_type(resource_type: &str) -> bool {
+    resource_type.contains("script")
+        || matches!(
+            resource_type,
+            "worker" | "sharedworker" | "serviceworker" | "audioworklet" | "paintworklet"
+        )
+}
+
 impl RequestGate {
     pub(super) fn set_filter(&self, filter: Option<RequestFilter>) {
         *self.filter.write().unwrap_or_else(PoisonError::into_inner) = filter;
@@ -75,8 +83,9 @@ impl RequestGate {
                 let mut known = page.hosts.iter().filter(|page_host| !page_host.is_empty()).peekable();
                 known.peek().is_some() && !known.any(|page_host| is_same_site(&host, page_host))
             });
-        // Per-tab JS toggle blocks external script sub-resources immediately.
-        let js_disabled = page.is_some_and(|page| page.js_blocked) && resource_type.contains("script");
+        // Per-tab JS toggle blocks external script, worker, and worklet sub-resources immediately.
+        let js_disabled =
+            page.is_some_and(|page| page.js_blocked) && is_script_resource_type(&resource_type);
         drop(pages);
 
         // The dummy player never sends metadata or an error, so letting these
@@ -156,6 +165,13 @@ mod tests {
 
         gate.update_page(page, |page| page.js_blocked = true);
         assert!(!gate.lets_through(page, &request("https://news.test/a.js", "Script")));
+        for dest in ["Worker", "SharedWorker", "ServiceWorker", "AudioWorklet", "PaintWorklet"] {
+            assert!(
+                !gate.lets_through(page, &request("https://news.test/w.js", dest)),
+                "js_blocked must block {dest} destination"
+            );
+            assert_eq!(gate.check(page, &request("https://news.test/w.js", dest)).decision, RuleDecision::Block);
+        }
 
         // Records nobody collects must not pile up.
         let image = request("https://news.test/a.png", "Image");
