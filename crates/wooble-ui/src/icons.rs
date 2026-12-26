@@ -150,9 +150,23 @@ pub fn button(
     palette: &UiPalette,
     label: &str,
 ) -> Response {
+    tinted_button(ui, icon, size, enabled, active, None, palette, label)
+}
+
+/// Like [`button`], with an optional explicit icon color override (avoids double-painting).
+pub(crate) fn tinted_button(
+    ui: &mut Ui,
+    icon: Icon,
+    size: f32,
+    enabled: bool,
+    active: bool,
+    color_override: Option<Color32>,
+    palette: &UiPalette,
+    label: &str,
+) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), sense);
-    paint_button(ui, &response, rect, icon, enabled, active, palette);
+    paint_button(ui, &response, rect, icon, enabled, active, color_override, palette);
     response.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
     response.on_hover_text(label)
 }
@@ -164,6 +178,7 @@ pub(crate) fn paint_button(
     icon: Icon,
     enabled: bool,
     active: bool,
+    color_override: Option<Color32>,
     palette: &UiPalette,
 ) {
     if active {
@@ -173,6 +188,8 @@ pub(crate) fn paint_button(
     }
     let color = if !enabled {
         with_alpha(palette.muted, 95)
+    } else if let Some(custom) = color_override {
+        custom
     } else if active {
         palette.accent
     } else {

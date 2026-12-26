@@ -23,7 +23,6 @@ pub mod theme;
 pub mod topbar;
 pub mod viewport;
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -35,7 +34,7 @@ use wooble_engine::WebEngineBackend;
 use wooble_types::{LangDiagnostic, ScriptEngine, ThemeConfig, tr};
 
 use crate::theme::{UiPalette, apply_egui_theme};
-use crate::viewport::CachedPageTexture;
+use crate::viewport::PageTextureCache;
 
 pub enum BrowserProfile {
     Default,
@@ -115,8 +114,9 @@ pub struct WoobleApp {
     page_style: page_style::PageStyle,
     last_file_mtime: Option<SystemTime>,
     last_mtime_poll: Instant,
-    page_textures: HashMap<u64, CachedPageTexture>,
+    page_textures: PageTextureCache,
     focused_viewport_tab: Option<u64>,
+    last_active_tab_id: Option<u64>,
     web_ime_tab: Option<u64>,
     web_dialog: web_dialog::WebDialogState,
     select_popup: web_form::SelectPopup,
@@ -161,7 +161,7 @@ impl WoobleApp {
             BrowserProfile::Default => core.open_profile(),
             BrowserProfile::Private => {
                 core.workspaces.truncate(1);
-                core.workspaces[0].name = "Private".into();
+                core.workspaces[0].name = tr("Приватное", "Private").into();
                 core.workspaces[0].badge = "P".into();
                 core.workspaces[0].private = true;
                 false
@@ -218,8 +218,9 @@ impl WoobleApp {
             page_style: Default::default(),
             last_file_mtime,
             last_mtime_poll: Instant::now(),
-            page_textures: HashMap::new(),
+            page_textures: PageTextureCache::default(),
             focused_viewport_tab: initial_id,
+            last_active_tab_id: initial_id,
             web_ime_tab: None,
             web_dialog: web_dialog::WebDialogState::default(),
             select_popup: web_form::SelectPopup::default(),
@@ -355,9 +356,7 @@ impl WoobleApp {
             // `ui` was made with the old style.
             ui.reset_style();
             theme::color_title_bar(frame, current);
-            let bg = current.bg;
-            let luma = 0.2126 * bg.r as f32 + 0.7152 * bg.g as f32 + 0.0722 * bg.b as f32;
-            self.core.set_dark_mode(luma < 140.0);
+            self.core.set_dark_mode(theme::is_dark_color(theme::to_color32(current.bg)));
             self.last_applied_theme = Some(current.clone());
         }
     }
@@ -455,16 +454,23 @@ impl eframe::App for WoobleApp {
 
         let palette = UiPalette::from_theme(&tabs::workspace_theme(&self.core, self.script.theme()));
         let stats = self.core.stats();
-        if let Some(dialog) = &page_dialog {
-            let host = self
-                .core
-                .tab(dialog.tab_id)
-                .map(|tab| tab.host())
+        self.web_dialog.sync_tabs(&self.core.tabs);
+        let prompt_origin_for = |core: &BrowserCore, tab_id: u64| {
+            let (host, title) = core
+                .tab(tab_id)
+                .map(|tab| (tab.host(), tab.title.clone()))
                 .unwrap_or_default();
-            if let Some(answer) = self.web_dialog.render(&ctx, dialog, &host, &palette) {
+            let background = ![core.active_tab_id, core.split_tab_id].contains(&Some(tab_id));
+            (host, title, background)
+        };
+        if let Some(dialog) = &page_dialog {
+            let (host, title, background) = prompt_origin_for(&self.core, dialog.tab_id);
+            let origin = web_dialog::PromptOrigin { host: &host, tab_title: &title, background };
+            if let Some(answer) = self.web_dialog.render(&ctx, dialog, &origin, &palette) {
                 match answer {
                     Some(response) => self.core.engine.respond_to_page_dialog(dialog.id, response),
                     None => {
+                        self.web_dialog.forget_tab(dialog.tab_id);
                         self.core.close_tab(dialog.tab_id);
                     }
                 }
@@ -472,23 +478,61 @@ impl eframe::App for WoobleApp {
         } else {
             self.web_dialog.clear();
             if let Some(picker) = &file_picker {
-                let paths = web_form::pick_files(frame, picker);
+                let visible = [self.core.active_tab_id, self.core.split_tab_id]
+                    .contains(&Some(picker.tab_id));
+                let paths = if visible {
+                    let host = self
+                        .core
+                        .tab(picker.tab_id)
+                        .map(|tab| tab.host())
+                        .unwrap_or_default();
+                    web_form::pick_files(frame, picker, &host)
+                } else {
+                    None
+                };
                 self.core.engine.respond_to_file_picker(picker.id, paths);
                 ctx.request_repaint();
             } else if let Some(perm) = &page_permission {
-                let host = self
-                    .core
-                    .tab(perm.tab_id)
-                    .map(|tab| tab.host())
-                    .unwrap_or_default();
-                if let Some(allow) = self.web_dialog.render_permission(&ctx, perm, &host, &palette) {
-                    self.core.engine.respond_to_permission(perm.id, allow);
+                let (host, title, background) = prompt_origin_for(&self.core, perm.tab_id);
+                let origin = web_dialog::PromptOrigin { host: &host, tab_title: &title, background };
+                if let Some(decision) =
+                    self.web_dialog.render_permission(&ctx, perm, &origin, &palette)
+                {
+                    match decision {
+                        web_dialog::PermissionDecision::Allow => {
+                            self.core.engine.respond_to_permission(perm.id, true);
+                        }
+                        web_dialog::PermissionDecision::Deny => {
+                            self.core.engine.respond_to_permission(perm.id, false);
+                        }
+                        web_dialog::PermissionDecision::CloseTab => {
+                            self.core.engine.respond_to_permission(perm.id, false);
+                            self.web_dialog.forget_tab(perm.tab_id);
+                            self.core.close_tab(perm.tab_id);
+                        }
+                    }
                 }
             } else if let Some(auth) = &page_auth {
-                if let Some(creds) = self.web_dialog.render_auth(&ctx, auth, &palette) {
-                    self.core.engine.respond_to_auth(auth.id, creds);
+                self.web_dialog.clear_permission();
+                let (host, title, background) = prompt_origin_for(&self.core, auth.tab_id);
+                let origin = web_dialog::PromptOrigin { host: &host, tab_title: &title, background };
+                if let Some(decision) = self.web_dialog.render_auth(&ctx, auth, &origin, &palette) {
+                    match decision {
+                        web_dialog::AuthDecision::Submit(user, pass) => {
+                            self.core.engine.respond_to_auth(auth.id, Some((user, pass)));
+                        }
+                        web_dialog::AuthDecision::Cancel => {
+                            self.core.engine.respond_to_auth(auth.id, None);
+                        }
+                        web_dialog::AuthDecision::CloseTab => {
+                            self.core.engine.respond_to_auth(auth.id, None);
+                            self.web_dialog.forget_tab(auth.tab_id);
+                            self.core.close_tab(auth.tab_id);
+                        }
+                    }
                 }
             } else {
+                self.web_dialog.clear_permission();
                 self.web_dialog.clear_auth();
             }
         }
@@ -526,6 +570,46 @@ impl eframe::App for WoobleApp {
             );
         }
 
+        // Keep `focused_viewport_tab` in sync when switching to or opening tabs so keyboard input
+        // works immediately without clicking, while never stealing focus from chrome text inputs.
+        let chrome_has_focus = self.core.focus_address_bar_requested
+            || self.core.palette_open
+            || self.core.config_editor_open
+            || self.find_bar.is_open()
+            || modal_open
+            || ctx.text_edit_focused()
+            || egui::Popup::is_any_open(&ctx);
+        if self.core.active_tab_id != self.last_active_tab_id {
+            let prev_id = self.last_active_tab_id;
+            self.last_active_tab_id = self.core.active_tab_id;
+            if !chrome_has_focus {
+                if let Some(old_id) = prev_id {
+                    ctx.memory_mut(|m| m.surrender_focus(page_menu::surface_id(old_id)));
+                }
+                self.focused_viewport_tab = self.core.active_tab_id;
+                if let Some(new_id) = self.core.active_tab_id
+                    && self
+                        .core
+                        .tab(new_id)
+                        .is_some_and(|t| !wooble_engine::is_internal_url(&t.url))
+                {
+                    ctx.memory_mut(|m| m.request_focus(page_menu::surface_id(new_id)));
+                }
+            } else if !matches!(
+                self.focused_viewport_tab,
+                Some(id) if [self.core.active_tab_id, self.core.split_tab_id].contains(&Some(id))
+            ) {
+                self.focused_viewport_tab = self.core.active_tab_id;
+            }
+        } else if !chrome_has_focus
+            && !matches!(
+                self.focused_viewport_tab,
+                Some(id) if [self.core.active_tab_id, self.core.split_tab_id].contains(&Some(id))
+            )
+        {
+            self.focused_viewport_tab = self.core.active_tab_id;
+        }
+
         // Whatever floats over the page starts below the bars of any layout.
         let page = ui.available_rect_before_wrap();
         viewport::render_viewport(
@@ -551,11 +635,18 @@ impl eframe::App for WoobleApp {
         }
         if !modal_open {
             self.inspector.show(&ctx, &mut self.core);
+            let mut config = settings::Config {
+                path: &self.config_path,
+                text: &mut self.editor_buf,
+                diagnostics: &mut self.diagnostics,
+                mtime: &mut self.last_file_mtime,
+            };
             task_manager::render_task_manager(
                 &ctx,
                 &mut self.core,
-                self.script.as_ref(),
-                &self.config_path,
+                self.script.as_mut(),
+                &mut self.settings,
+                &mut config,
                 &stats,
                 &palette,
             );
@@ -591,7 +682,9 @@ impl eframe::App for WoobleApp {
             );
         }
         overlays::render_toasts(&ctx, &self.core, &palette);
-        overlays::render_chrome_escape_pill(&ctx, &mut self.core, self.script.as_ref(), &palette);
+        if !is_page_fullscreen {
+            overlays::render_chrome_escape_pill(&ctx, &mut self.core, self.script.as_ref(), &palette);
+        }
 
         // 6. Event-driven zero-idle-GPU repaint cadence:
         //    - Immediate frame when Servo has pending activity/animations/loads
@@ -619,6 +712,10 @@ impl eframe::App for WoobleApp {
         } else {
             self.schedule_repaint(&ctx);
         }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.page_textures.destroy_fbo(gl);
     }
 }
 

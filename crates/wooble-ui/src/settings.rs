@@ -438,7 +438,12 @@ fn with_unique_names(mut list: Vec<WorkspaceConfig>) -> Vec<WorkspaceConfig> {
 }
 
 pub(crate) fn limits_of(policy: &MemoryPolicy) -> Limits {
-    (policy.ram_budget_mib, policy.max_active_tabs, (policy.hibernate_after_secs / 60).max(1))
+    let mins = if policy.hibernate_after_secs == 0 {
+        0
+    } else {
+        (policy.hibernate_after_secs / 60).max(1)
+    };
+    (policy.ram_budget_mib, policy.max_active_tabs, mins)
 }
 
 /// Editors of the memory limits: a row in a horizontal layout, a table in a grid.
@@ -464,7 +469,8 @@ pub(crate) fn limit_fields(ui: &mut Ui, limits: &mut Limits) {
     ui.add(DragValue::new(&mut limits.1).clamp_existing_to_range(false).range(1..=50));
     ui.end_row();
     ui.label(tr("усыплять через", "sleep after"));
-    ui.add(DragValue::new(&mut limits.2).clamp_existing_to_range(false).range(1..=240).suffix(tr(" мин", " min")));
+    ui.add(DragValue::new(&mut limits.2).clamp_existing_to_range(false).range(0..=240).suffix(tr(" мин", " min")))
+        .on_hover_text(tr("0 — не усыплять по времени", "0 disables idle sleep"));
     ui.end_row();
 }
 

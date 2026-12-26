@@ -60,24 +60,26 @@ pub fn render_command_palette(
     }
 
     let mut entries = build_palette_entries(core, script, query);
-    let (history, pending) = core.history_matches(query);
-    for entry in history {
-        if !entries.iter().any(|item| item.subtitle == entry.url) {
-            // Before the search row, unless that row comes first.
-            let last_is_search = entries.len() > 1 && entries.last().is_some_and(|last| last.section == tr("Поиск", "Search"));
-            let at = entries.len() - usize::from(last_is_search);
-            entries.insert(at, PaletteEntry {
-                section: tr("История и закладки", "History and bookmarks"),
-                icon: if entry.bookmarked { Icon::Star } else { Icon::Clock },
-                title: entry.title.clone(),
-                subtitle: entry.url.clone(),
-                badge: String::new(),
-                action: PaletteItemAction::NavigateQuery(entry.url.clone()),
-            });
+    if !core.is_workspace_private(core.active_workspace) {
+        let (history, pending) = core.history_matches(query);
+        for entry in history {
+            if !entries.iter().any(|item| item.subtitle == entry.url) {
+                // Before the search row, unless that row comes first.
+                let last_is_search = entries.len() > 1 && entries.last().is_some_and(|last| last.section == tr("Поиск", "Search"));
+                let at = entries.len() - usize::from(last_is_search);
+                entries.insert(at, PaletteEntry {
+                    section: tr("История и закладки", "History and bookmarks"),
+                    icon: if entry.bookmarked { Icon::Star } else { Icon::Clock },
+                    title: entry.title.clone(),
+                    subtitle: entry.url.clone(),
+                    badge: String::new(),
+                    action: PaletteItemAction::NavigateQuery(entry.url.clone()),
+                });
+            }
         }
-    }
-    if pending {
-        ctx.request_repaint_after(std::time::Duration::from_millis(25));
+        if pending {
+            ctx.request_repaint_after(std::time::Duration::from_millis(25));
+        }
     }
     if entries.is_empty() {
         *selected_idx = 0;
@@ -224,9 +226,10 @@ fn build_palette_entries(core: &BrowserCore, script: &dyn ScriptEngine, query: &
     for tab in core.tabs.iter().filter(|tab| in_private || !core.is_tab_private(tab.id)) {
         let ws_name = core
             .workspaces
-            .get(tab.workspace_id)
+            .iter()
+            .find(|w| w.id == tab.workspace_id)
             .map(|w| w.name.as_str())
-            .unwrap_or("Main");
+            .unwrap_or_else(|| tr("Основное", "Main"));
         let hay = format!("{} {} {}", tab.title, tab.url, ws_name).to_lowercase();
         if q.is_empty() || hay.contains(&q) {
             let badge = if tab.state.is_hibernated() {
@@ -286,9 +289,6 @@ fn build_palette_entries(core: &BrowserCore, script: &dyn ScriptEngine, query: &
         ("Дзен-режим", "Zen mode", "Toggle Zen Mode Hide all chrome for distraction-free reading", "Ctrl+Shift+Z", Icon::Reader, PaletteItemAction::BrowserAction(Action::ToggleZenMode)),
         ("Боковая панель", "Sidebar", "Toggle Sidebar Show or hide vertical tab sidebar", "Ctrl+B", Icon::Sidebar, PaletteItemAction::BrowserAction(Action::ToggleSidebar)),
         ("Закрыть вкладку", "Close tab", "Close Current Tab Close active tab and free its engine view", "Ctrl+W", Icon::Close, PaletteItemAction::BrowserAction(Action::CloseTab)),
-        ("Пространство Main", "Main workspace", "Switch Workspace: Main Focus Main workspace tabs", "", Icon::Globe, PaletteItemAction::SwitchWorkspace(0)),
-        ("Пространство Dev", "Dev workspace", "Switch Workspace: Dev Focus Dev workspace tabs", "", Icon::Globe, PaletteItemAction::SwitchWorkspace(1)),
-        ("Пространство Media", "Media workspace", "Switch Workspace: Media Focus Media workspace tabs", "", Icon::Globe, PaletteItemAction::SwitchWorkspace(2)),
         ("Импорт закладок из файла…", "Import bookmarks from a file…", "Import Bookmarks Open a JSON or Netscape HTML bookmark file", "", Icon::Star, PaletteItemAction::ImportBookmarks),
         ("Открыть приватное пространство", "Open a private workspace", "Open Private Workspace Isolated private workspace inside this window", "", Icon::Lock, PaletteItemAction::OpenPrivateWorkspace),
         ("Закрыть и стереть приватное пространство", "Close and erase the private workspace", "Close & Clear Private Workspace Erase isolated private tabs, cookies, and storage", "", Icon::Lock, PaletteItemAction::ClosePrivateWorkspace),
@@ -308,6 +308,26 @@ fn build_palette_entries(core: &BrowserCore, script: &dyn ScriptEngine, query: &
                 subtitle: String::new(),
                 badge: (*badge).to_string(),
                 action: act.clone(),
+            });
+        }
+    }
+
+    for ws in core.workspaces.iter().filter(|w| !w.private) {
+        let ru = format!("Пространство {}", ws.name);
+        let en = format!("{} workspace", ws.name);
+        let words = format!("Switch Workspace: {} Focus {} workspace tabs", ws.name, ws.name);
+        names_command |= [&ru, &en, &words]
+            .iter()
+            .any(|name| name.to_lowercase().starts_with(&q));
+        let hay = format!("{ru} {en} {words}").to_lowercase();
+        if q.is_empty() || hay.contains(&q) {
+            items.push(PaletteEntry {
+                section: tr("Команды", "Commands"),
+                icon: Icon::Globe,
+                title: tr!("Пространство {}", "{} workspace", ws.name),
+                subtitle: String::new(),
+                badge: String::new(),
+                action: PaletteItemAction::SwitchWorkspace(ws.id),
             });
         }
     }
@@ -387,7 +407,7 @@ fn execute_palette_action(
         }
         PaletteItemAction::ImportBookmarks => {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Bookmark files", &["html", "htm", "json"])
+                .add_filter(tr("Файлы закладок", "Bookmark files"), &["html", "htm", "json"])
                 .pick_file()
             {
                 core.transfer_bookmarks(path, true);
@@ -395,7 +415,7 @@ fn execute_palette_action(
         }
         PaletteItemAction::ExportBookmarks(extension) => {
             if let Some(mut path) = rfd::FileDialog::new()
-                .add_filter("Bookmark file", &[extension])
+                .add_filter(tr("Файл закладок", "Bookmark file"), &[extension])
                 .set_file_name(format!("bookmarks.{extension}"))
                 .save_file()
             {
@@ -625,6 +645,7 @@ fn show_config_drawer(
     if revert_clicked {
         *editor_buf = script.source().to_string();
         diagnostics.clear();
+        state.editor.clear_suggestions();
         core.push_toast(tr("Возвращён действующий .wbl", "Went back to the .wbl in use"));
     }
 }

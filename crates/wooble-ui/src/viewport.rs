@@ -25,71 +25,238 @@ use crate::theme::{UiPalette, mix, semibold, text_line, with_alpha};
 use eframe::glow::{self, HasContext};
 use wooble_engine::WebEngineBackend;
 
+struct PooledTexture {
+    id: egui::TextureId,
+    native: glow::Texture,
+}
+
 /// Cached GPU texture for a tab's latest Servo `FrameBuffer` (re-uploaded only when `generation` advances).
+/// Every registered GL texture is owned exclusively by `egui_glow` (never manually deleted here) and
+/// pooled across tab switches so at most 2 textures (primary + split) are ever registered.
 pub struct CachedPageTexture {
     id: egui::TextureId,
     native: glow::Texture,
     size: (u32, u32),
     generation: u64,
-    /// Belongs to the engine, which also deletes it.
-    shared: bool,
+    /// Engine-owned shared texture handle last copied into `native` on the GPU.
+    shared_source: Option<std::num::NonZeroU32>,
+}
+
+/// Bounded pool of `egui_glow`-owned page textures (at most 2: primary + split pane).
+#[derive(Default)]
+pub struct PageTextureCache {
+    active: HashMap<u64, CachedPageTexture>,
+    pool: Vec<PooledTexture>,
+    copy_fbo: Option<glow::Framebuffer>,
+}
+
+impl PageTextureCache {
+    pub(crate) fn get(&self, tab_id: u64) -> Option<&CachedPageTexture> {
+        self.active.get(&tab_id)
+    }
+
+    pub(crate) fn destroy_fbo(&mut self, gl: Option<&glow::Context>) {
+        if let (Some(gl), Some(fbo)) = (gl, self.copy_fbo.take()) {
+            unsafe { gl.delete_framebuffer(fbo) };
+        }
+    }
 }
 
 pub(crate) fn sync_page_textures(
     frame: &mut eframe::Frame,
     engine: &dyn WebEngineBackend,
     visible: [Option<u64>; 2],
-    textures: &mut HashMap<u64, CachedPageTexture>,
+    cache: &mut PageTextureCache,
 ) {
     let Some(gl) = frame.gl().cloned() else { return };
-    // egui keeps a stale id for a deleted texture, which is never drawn again.
-    textures.retain(|&tab_id, cached| {
-        let keep = visible.contains(&Some(tab_id))
-            && engine.frame_buffer(tab_id).is_some_and(|fb| match fb.texture {
-                Some(texture) => cached.shared && cached.native.0 == texture,
-                None => !cached.shared,
-            });
-        if !keep && !cached.shared {
-            unsafe { gl.delete_texture(cached.native) };
+    // Recycle hidden/closed tabs' textures back into the pool instead of calling `gl.delete_texture`
+    // while `egui_glow::Painter::textures` still owns them. Shrink to 1x1 to release VRAM immediately.
+    let stale: Vec<u64> = cache
+        .active
+        .keys()
+        .copied()
+        .filter(|&tab_id| !visible.contains(&Some(tab_id)) || engine.frame_buffer(tab_id).is_none())
+        .collect();
+    for tab_id in stale {
+        if let Some(cached) = cache.active.remove(&tab_id) {
+            unsafe { shrink_page_texture(&gl, cached.native) };
+            cache.pool.push(PooledTexture { id: cached.id, native: cached.native });
         }
-        keep
-    });
+    }
     for tab_id in visible.into_iter().flatten() {
         let Some(fb) = engine.frame_buffer(tab_id) else { continue };
-        if let Some(texture) = fb.texture {
-            textures.entry(tab_id).or_insert_with(|| {
-                let native = glow::NativeTexture(texture);
-                CachedPageTexture {
-                    id: frame.register_native_glow_texture(native),
-                    native,
-                    size: (fb.width, fb.height),
-                    generation: fb.generation,
-                    shared: true,
-                }
-            });
+        if fb.width == 0 || fb.height == 0 {
             continue;
         }
         let size = (fb.width, fb.height);
-        if fb.rgba.len() != fb.width as usize * fb.height as usize * 4 {
-            continue;
+        if fb.texture.is_none() {
+            let expected_len = (fb.width as usize)
+                .checked_mul(fb.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if expected_len != Some(fb.rgba.len()) {
+                continue;
+            }
         }
-        if !textures.contains_key(&tab_id) {
-            let Some(native) = (unsafe { new_page_texture(&gl) }) else { continue };
-            textures.insert(tab_id, CachedPageTexture {
-                id: frame.register_native_glow_texture(native),
-                native,
-                size: (0, 0),
-                generation: fb.generation.wrapping_sub(1),
-                shared: false,
-            });
+        if !cache.active.contains_key(&tab_id) {
+            let pooled = match cache.pool.pop() {
+                Some(pooled) => pooled,
+                None => {
+                    let Some(native) = (unsafe { new_page_texture(&gl) }) else { continue };
+                    PooledTexture {
+                        id: frame.register_native_glow_texture(native),
+                        native,
+                    }
+                }
+            };
+            cache.active.insert(
+                tab_id,
+                CachedPageTexture {
+                    id: pooled.id,
+                    native: pooled.native,
+                    size: (0, 0),
+                    generation: fb.generation.wrapping_sub(1),
+                    shared_source: None,
+                },
+            );
         }
-        let Some(cached) = textures.get_mut(&tab_id) else { continue };
-        if cached.generation == fb.generation {
-            continue;
+        let Some(cached) = cache.active.get_mut(&tab_id) else { continue };
+        if let Some(shared_tex) = fb.texture {
+            if cached.generation == fb.generation
+                && cached.shared_source == Some(shared_tex)
+                && cached.size == size
+            {
+                continue;
+            }
+            let fbo = match cache.copy_fbo {
+                Some(fbo) => fbo,
+                None => match unsafe { gl.create_framebuffer() } {
+                    Ok(fbo) => {
+                        cache.copy_fbo = Some(fbo);
+                        fbo
+                    }
+                    Err(_) => continue,
+                },
+            };
+            let copied = unsafe {
+                copy_shared_texture(
+                    &gl,
+                    fbo,
+                    glow::NativeTexture(shared_tex),
+                    cached.native,
+                    fb.width,
+                    fb.height,
+                    cached.size != size,
+                )
+            };
+            if copied {
+                cached.size = size;
+                cached.generation = fb.generation;
+                cached.shared_source = Some(shared_tex);
+            }
+        } else {
+            if cached.generation == fb.generation
+                && cached.shared_source.is_none()
+                && cached.size == size
+            {
+                continue;
+            }
+            unsafe { upload_page_texture(&gl, cached.native, fb, cached.size != size) };
+            cached.size = size;
+            cached.generation = fb.generation;
+            cached.shared_source = None;
         }
-        unsafe { upload_page_texture(&gl, cached.native, fb, cached.size != size) };
-        cached.size = size;
-        cached.generation = fb.generation;
+    }
+}
+
+unsafe fn shrink_page_texture(gl: &glow::Context, texture: glow::Texture) {
+    unsafe {
+        let prev = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            1,
+            1,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(
+            glow::TEXTURE_2D,
+            std::num::NonZeroU32::new(prev as u32).map(glow::NativeTexture),
+        );
+    }
+}
+
+/// GPU-local copy from an engine-owned shared texture into our `egui_glow`-owned texture.
+/// Keeps texture lifetimes strictly separate so `egui_glow` never double-deletes engine textures.
+unsafe fn copy_shared_texture(
+    gl: &glow::Context,
+    fbo: glow::Framebuffer,
+    src: glow::Texture,
+    dst: glow::Texture,
+    width: u32,
+    height: u32,
+    resize: bool,
+) -> bool {
+    unsafe {
+        let prev_fbo = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
+        let prev_tex = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
+
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::READ_FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(src),
+            0,
+        );
+        let complete =
+            gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        if complete {
+            gl.bind_texture(glow::TEXTURE_2D, Some(dst));
+            if resize {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+            }
+            gl.copy_tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+            );
+        }
+        gl.framebuffer_texture_2d(
+            glow::READ_FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            None,
+            0,
+        );
+        gl.bind_framebuffer(
+            glow::READ_FRAMEBUFFER,
+            std::num::NonZeroU32::new(prev_fbo as u32).map(glow::NativeFramebuffer),
+        );
+        gl.bind_texture(
+            glow::TEXTURE_2D,
+            std::num::NonZeroU32::new(prev_tex as u32).map(glow::NativeTexture),
+        );
+        complete
     }
 }
 
@@ -145,6 +312,9 @@ enum ViewportAction {
 
 /// Convert Servo's physical pixels to points in the currently displayed frame.
 pub(crate) fn surface_points_per_pixel(rect: egui::Rect, frame: &FrameBuffer) -> Vec2 {
+    if frame.width == 0 || frame.height == 0 {
+        return Vec2::ONE;
+    }
     Vec2::new(
         rect.width() / frame.width as f32,
         rect.height() / frame.height as f32,
@@ -159,43 +329,44 @@ pub fn render_viewport(
     script: &mut dyn ScriptEngine,
     stats: &BrowserMetrics,
     palette: &UiPalette,
-    page_textures: &mut HashMap<u64, CachedPageTexture>,
+    page_textures: &mut PageTextureCache,
     focused_viewport_tab: &mut Option<u64>,
     web_ime_tab: &mut Option<u64>,
     library_state: &mut LibraryPageState,
     page_dialog_open: bool,
 ) {
     let mut start_bookmarks = Vec::new();
-    let has_start = core
+    let visible_public_tabs: Vec<Tab> = core
+        .active_tab()
+        .into_iter()
+        .chain(core.split_tab())
+        .filter(|tab| !core.is_tab_private(tab.id))
+        .cloned()
+        .collect();
+    let has_public_start = visible_public_tabs.iter().any(|tab| is_start_page(&tab.url));
+    let has_public_history = visible_public_tabs.iter().any(|tab| tab.url == "wooble://history");
+    let has_public_bookmarks = visible_public_tabs.iter().any(|tab| tab.url == "wooble://bookmarks");
+    let has_public_passwords = visible_public_tabs.iter().any(|tab| tab.url == "wooble://passwords");
+    let has_any_start = core
         .active_tab()
         .into_iter()
         .chain(core.split_tab())
         .any(|tab| is_start_page(&tab.url));
-    let has_history = core
-        .active_tab()
-        .into_iter()
-        .chain(core.split_tab())
-        .any(|tab| tab.url == "wooble://history");
-    let has_bookmarks = core
-        .active_tab()
-        .into_iter()
-        .chain(core.split_tab())
-        .any(|tab| tab.url == "wooble://bookmarks");
 
-    if core.active_tab().into_iter().chain(core.split_tab()).any(|tab| tab.url == "wooble://passwords") {
+    if has_public_passwords {
         library_state.passwords.update(ui.ctx(), core);
     } else {
         library_state.passwords = Default::default();
     }
 
-    if has_start {
+    if has_public_start {
         let (bookmarks, pending) = core.start_bookmarks();
         start_bookmarks.extend_from_slice(bookmarks);
         if pending {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
         }
     }
-    let sleeping: Vec<Tab> = if has_start {
+    let sleeping: Vec<Tab> = if has_any_start {
         let mut tabs: Vec<&Tab> = core
             .tabs
             .iter()
@@ -212,10 +383,10 @@ pub fn render_viewport(
     };
     let mut history_records: Vec<HistoryRecord> = Vec::new();
     let mut history_pending = false;
-    // The start page of the folder layout lists recent pages, but not in a private workspace.
-    let has_recent = has_start && palette.folders && !core.is_workspace_private(core.active_workspace);
-    if has_history || has_recent {
-        let query = if has_history { library_state.history_query.as_str() } else { "" };
+    // The start page of the folder layout lists recent pages, but never in a private workspace.
+    let has_recent = has_public_start && palette.folders && !core.is_workspace_private(core.active_workspace);
+    if has_public_history || has_recent {
+        let query = if has_public_history { library_state.history_query.as_str() } else { "" };
         let (items, pending) = core.history_page_items(query);
         history_records.extend_from_slice(items);
         history_pending = pending;
@@ -225,7 +396,7 @@ pub fn render_viewport(
     }
     let mut bookmark_records: Vec<BookmarkRecord> = Vec::new();
     let mut bookmarks_pending = false;
-    if has_bookmarks {
+    if has_public_bookmarks {
         let (items, pending) = core.bookmarks_page_items(&library_state.bookmarks_query);
         bookmark_records.extend_from_slice(items);
         bookmarks_pending = pending;
@@ -273,8 +444,10 @@ pub fn render_viewport(
                 (Some(left_tab), Some(right_tab)) => {
                     let avail = ui.available_size();
                     let gap = 6.0;
-                    let pane_w = ((avail.x - gap) * 0.5).max(200.0);
-                    let pane_h = avail.y.max(200.0);
+                    let pane_w = ((avail.x - gap).max(0.0) * 0.5).max(0.0);
+                    let pane_h = avail.y.max(0.0);
+                    let left_private = core.is_tab_private(left_tab.id);
+                    let right_private = core.is_tab_private(right_tab.id);
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -291,6 +464,7 @@ pub fn render_viewport(
                                     &left_tab,
                                     true,
                                     true,
+                                    left_private,
                                     backend_kind,
                                     engine_name,
                                     dims,
@@ -334,6 +508,7 @@ pub fn render_viewport(
                                     &right_tab,
                                     false,
                                     true,
+                                    right_private,
                                     backend_kind,
                                     engine_name,
                                     dims,
@@ -365,6 +540,7 @@ pub fn render_viewport(
                     });
                 }
                 (Some(tab), None) => {
+                    let is_private = core.is_tab_private(tab.id);
                     let dims = core.engine.view_info(tab.id).map(|v| (v.width, v.height));
                     let fb = core.engine.frame_buffer(tab.id);
                     render_pane(
@@ -372,6 +548,7 @@ pub fn render_viewport(
                         &tab,
                         true,
                         false,
+                        is_private,
                         backend_kind,
                         engine_name,
                         dims,
@@ -391,7 +568,7 @@ pub fn render_viewport(
                         &mut library_actions,
                         library_state,
                         &start_bookmarks,
-                                    &sleeping,
+                        &sleeping,
                         &history_records,
                         history_pending,
                         &bookmark_records,
@@ -490,6 +667,7 @@ fn render_pane(
     tab: &Tab,
     is_primary: bool,
     in_split: bool,
+    is_private: bool,
     backend_kind: BackendKind,
     engine_name: &str,
     surface_dims: Option<(u32, u32)>,
@@ -500,7 +678,7 @@ fn render_pane(
     ppp: f32,
     stats: &BrowserMetrics,
     palette: &UiPalette,
-    page_textures: &mut HashMap<u64, CachedPageTexture>,
+    page_textures: &mut PageTextureCache,
     focused_viewport_tab: &mut Option<u64>,
     next_ime_tab: &mut Option<u64>,
     resizes: &mut Vec<(u64, u32, u32, f32)>,
@@ -522,14 +700,14 @@ fn render_pane(
         Stroke::NONE
     };
 
-    let pane_height = ui.available_height().max(180.0);
+    let pane_height = ui.available_height().max(0.0);
 
     Frame::NONE
         .fill(if is_start_page(&tab.url) { palette.bg } else { palette.surface })
         .stroke(border_stroke)
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
-            ui.set_min_height(pane_height - 2.0);
+            ui.set_min_height((pane_height - 2.0).max(0.0));
             ui.set_width(ui.available_width());
 
             // Split-view header strip (when split view is active)
@@ -591,7 +769,7 @@ fn render_pane(
 
                             let active_engine_label =
                                 if tab.renderer == wooble_engine::RendererMode::Gpu {
-                                    "Servo 0.9.0 · Hardware GPU WebRender"
+                                    tr("Servo 0.9.0 · аппаратный GPU WebRender", "Servo 0.9.0 · Hardware GPU WebRender")
                                 } else {
                                     engine_name
                                 };
@@ -612,14 +790,18 @@ fn render_pane(
                                 palette,
                             );
 
-                            let js_label = if tab.js_enabled { "JS ON" } else { "JS OFF" };
+                            let js_label = if tab.js_enabled {
+                                tr("JS ВКЛ", "JS ON")
+                            } else {
+                                tr("JS ВЫКЛ", "JS OFF")
+                            };
                             let (js_fg, js_bg) = if tab.js_enabled {
                                 (palette.success, palette.success_soft)
                             } else {
                                 (palette.warning, palette.warning_soft)
                             };
                             if chip_button(ui, js_label, js_fg, js_bg, palette)
-                                .on_hover_text("Click to toggle JavaScript for this tab")
+                                .on_hover_text(tr("Переключить JavaScript для этой вкладки", "Click to toggle JavaScript for this tab"))
                                 .clicked()
                             {
                                 actions.push(ViewportAction::ToggleJs(tab.id));
@@ -627,7 +809,7 @@ fn render_pane(
 
                             if chip_button(
                                 ui,
-                                if tab.has_audio { "AUDIO ON" } else { "AUDIO OFF" },
+                                if tab.has_audio { tr("ЗВУК ВКЛ", "AUDIO ON") } else { tr("ЗВУК ВЫКЛ", "AUDIO OFF") },
                                 if tab.has_audio {
                                     palette.success
                                 } else {
@@ -640,7 +822,7 @@ fn render_pane(
                                 },
                                 palette,
                             )
-                            .on_hover_text("Toggle tab audio flag (protects against idle rules)")
+                            .on_hover_text(tr("Переключить отметку звука вкладки (защищает от правил сна)", "Toggle tab audio flag (protects against idle rules)"))
                             .clicked()
                             {
                                 actions.push(ViewportAction::ToggleAudio(tab.id));
@@ -648,7 +830,7 @@ fn render_pane(
 
                             chip_label(
                                 ui,
-                                &format!("Shield Blocked: {}", stats.blocked_requests),
+                                &tr!("Щит заблокировал: {}", "Shield Blocked: {}", stats.blocked_requests),
                                 if stats.blocked_requests > 0 {
                                     palette.success
                                 } else {
@@ -685,6 +867,35 @@ fn render_pane(
                     next_ime_tab,
                     inputs,
                 );
+            } else if !is_private && (tab.url == "wooble://history" || tab.url == "wooble://bookmarks") {
+                // Virtualized library pages own their own `ScrollArea::vertical().show_rows(...)`.
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(20, 18))
+                    .show(ui, |ui| {
+                        if tab.url == "wooble://history" {
+                            render_history_page(
+                                ui,
+                                tab.id,
+                                history_records,
+                                history_pending,
+                                importing_chromium,
+                                library_state,
+                                palette,
+                                library_actions,
+                            );
+                        } else {
+                            render_bookmarks_page(
+                                ui,
+                                tab.id,
+                                bookmark_records,
+                                bookmarks_pending,
+                                importing_chromium,
+                                library_state,
+                                palette,
+                                library_actions,
+                            );
+                        }
+                    });
             } else {
                 // Scrollable native Wooble Start / Blocked / Preview Viewport Body
                 ScrollArea::vertical()
@@ -704,28 +915,8 @@ fn render_pane(
                                         palette,
                                         actions,
                                     );
-                                } else if tab.url == "wooble://history" {
-                                    render_history_page(
-                                        ui,
-                                        tab.id,
-                                        history_records,
-                                        history_pending,
-                                        importing_chromium,
-                                        library_state,
-                                        palette,
-                                        library_actions,
-                                    );
-                                } else if tab.url == "wooble://bookmarks" {
-                                    render_bookmarks_page(
-                                        ui,
-                                        tab.id,
-                                        bookmark_records,
-                                        bookmarks_pending,
-                                        importing_chromium,
-                                        library_state,
-                                        palette,
-                                        library_actions,
-                                    );
+                                } else if is_private && is_library_page(&tab.url) {
+                                    render_private_library_notice(ui, palette);
                                 } else if tab.url == "wooble://passwords" {
                                     library_state.passwords.show(ui, palette, library_actions);
                                 } else if is_start_page(&tab.url) {
@@ -734,13 +925,14 @@ fn render_pane(
                                     render_start_page(
                                         ui,
                                         tab,
+                                        is_private,
                                         sleeping,
                                         palette,
                                         actions,
                                         library_actions,
                                         library_state,
-                                        start_bookmarks,
-                                        if history_query_is_empty { history_records } else { &[] },
+                                        if is_private { &[] } else { start_bookmarks },
+                                        if !is_private && history_query_is_empty { history_records } else { &[] },
                                         importing_chromium,
                                     );
                                 } else {
@@ -764,12 +956,12 @@ fn render_live_servo_surface(
     popup_opener: Option<(u64, PointerButton)>,
     page_dialog_open: bool,
     palette: &UiPalette,
-    page_textures: &HashMap<u64, CachedPageTexture>,
+    page_textures: &PageTextureCache,
     focused_viewport_tab: &mut Option<u64>,
     next_ime_tab: &mut Option<u64>,
     inputs: &mut Vec<(u64, EngineInput)>,
 ) {
-    let (Some(fb), Some(cached)) = (frame_buffer, page_textures.get(&tab.id)) else {
+    let (Some(fb), Some(cached)) = (frame_buffer, page_textures.get(tab.id)) else {
         ui.allocate_ui_with_layout(
             avail.max(Vec2::splat(64.0)),
             Layout::centered_and_justified(egui::Direction::TopDown),
@@ -898,7 +1090,9 @@ fn render_live_servo_surface(
         .filter(|pos| on_page(*pos))
         .collect();
     ui.input(|input_state| {
-        if !popup_open
+        let valid_scale = points_per_pixel.x > 0.0 && points_per_pixel.y > 0.0;
+        if valid_scale
+            && !popup_open
             && let Some(pos) = input_state.pointer.hover_pos()
             // A drag begun on the page keeps moving under a window.
             && (hover_on_page || was_held.is_some() && rect.contains(pos))
@@ -941,7 +1135,7 @@ fn render_live_servo_surface(
                     button,
                     pressed,
                     modifiers,
-                } if pressed_on_page.contains(pos) || popup_button_release => {
+                } if valid_scale && (pressed_on_page.contains(pos) || popup_button_release) => {
                     let rel_x = (pos.x - rect.min.x) / points_per_pixel.x;
                     let rel_y = (pos.y - rect.min.y) / points_per_pixel.y;
                     let btn = match button {
@@ -1008,16 +1202,7 @@ fn render_live_servo_surface(
                     modifiers,
                     ..
                 } if keyboard_focused => {
-                    let select_all = modifiers.command
-                        && !modifiers.alt
-                        && !modifiers.shift
-                        && (*key == Key::A || *physical_key == Some(Key::A));
-                    let engine_key = if select_all {
-                        Some(EngineKey::Char("a".into()))
-                    } else {
-                        map_egui_key(*key)
-                    };
-                    if let Some(ekey) = engine_key {
+                    if let Some(ekey) = map_web_key(*key, *physical_key, *modifiers) {
                         let emods = EngineModifiers {
                             shift: modifiers.shift,
                             ctrl: modifiers.ctrl,
@@ -1079,8 +1264,118 @@ fn map_egui_key(key: Key) -> Option<EngineKey> {
         Key::End => Some(EngineKey::End),
         Key::PageUp => Some(EngineKey::PageUp),
         Key::PageDown => Some(EngineKey::PageDown),
+        Key::F1
+        | Key::F2
+        | Key::F3
+        | Key::F4
+        | Key::F5
+        | Key::F6
+        | Key::F7
+        | Key::F8
+        | Key::F9
+        | Key::F10
+        | Key::F11 => Some(EngineKey::Char(key.name().to_owned())),
         _ => None,
     }
+}
+
+fn shortcut_char(key: Key) -> Option<&'static str> {
+    match key {
+        Key::A => Some("a"),
+        Key::B => Some("b"),
+        Key::C => Some("c"),
+        Key::D => Some("d"),
+        Key::E => Some("e"),
+        Key::F => Some("f"),
+        Key::G => Some("g"),
+        Key::H => Some("h"),
+        Key::I => Some("i"),
+        Key::J => Some("j"),
+        Key::K => Some("k"),
+        Key::L => Some("l"),
+        Key::M => Some("m"),
+        Key::N => Some("n"),
+        Key::O => Some("o"),
+        Key::P => Some("p"),
+        Key::Q => Some("q"),
+        Key::R => Some("r"),
+        Key::S => Some("s"),
+        Key::T => Some("t"),
+        Key::U => Some("u"),
+        Key::V => Some("v"),
+        Key::W => Some("w"),
+        Key::X => Some("x"),
+        Key::Y => Some("y"),
+        Key::Z => Some("z"),
+        Key::Num0 => Some("0"),
+        Key::Num1 => Some("1"),
+        Key::Num2 => Some("2"),
+        Key::Num3 => Some("3"),
+        Key::Num4 => Some("4"),
+        Key::Num5 => Some("5"),
+        Key::Num6 => Some("6"),
+        Key::Num7 => Some("7"),
+        Key::Num8 => Some("8"),
+        Key::Num9 => Some("9"),
+        Key::Slash => Some("/"),
+        Key::Backslash => Some("\\"),
+        Key::OpenBracket => Some("["),
+        Key::CloseBracket => Some("]"),
+        Key::Minus => Some("-"),
+        Key::Equals => Some("="),
+        Key::Plus => Some("+"),
+        Key::Comma => Some(","),
+        Key::Period => Some("."),
+        Key::Semicolon => Some(";"),
+        Key::Quote => Some("'"),
+        Key::Backtick => Some("`"),
+        _ => None,
+    }
+}
+
+/// Map an egui key event to an `EngineKey` for the live web page.
+/// Forwards navigation keys, F1-F11, and Ctrl/Cmd shortcuts (such as Ctrl+A/Z/Y/B/I/S)
+/// without duplicating plain typing (handled via `Event::Text`) or clipboard events.
+fn map_web_key(key: Key, physical_key: Option<Key>, modifiers: egui::Modifiers) -> Option<EngineKey> {
+    if let Some(named) = map_egui_key(key) {
+        return Some(named);
+    }
+    // Forward Ctrl/Cmd web shortcuts (excluding AltGr = Ctrl+Alt, and plain Ctrl+C/X/V which
+    // egui delivers as dedicated Event::Copy / Cut / Paste events).
+    if (modifiers.command || modifiers.ctrl) && !modifiers.alt {
+        let effective = shortcut_char(key)
+            .or_else(|| physical_key.and_then(shortcut_char))?;
+        if !modifiers.shift && matches!(effective, "c" | "x" | "v") {
+            return None;
+        }
+        return Some(EngineKey::Char(effective.to_owned()));
+    }
+    None
+}
+
+fn render_private_library_notice(ui: &mut Ui, palette: &UiPalette) {
+    ui.add_space(24.0);
+    Frame::NONE
+        .fill(palette.bg_deep)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(palette.corner_radius())
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(tr("Приватное пространство", "Private workspace"))
+                    .heading()
+                    .strong()
+                    .color(crate::tabs::PRIVATE_ACCENT),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(tr(
+                    "История, закладки и сохранённые пароли основного профиля скрыты в приватном пространстве.",
+                    "History, bookmarks, and saved passwords from the normal profile are hidden in a private workspace.",
+                ))
+                .color(palette.muted),
+            );
+        });
 }
 
 fn render_blocked_interstitial(
@@ -1146,6 +1441,7 @@ fn render_blocked_interstitial(
 fn render_start_page(
     ui: &mut Ui,
     tab: &Tab,
+    is_private: bool,
     sleeping: &[Tab],
     palette: &UiPalette,
     actions: &mut Vec<ViewportAction>,
@@ -1270,40 +1566,53 @@ fn render_start_page(
                     }
                 };
                 let link = |text: &str| egui::Button::new(RichText::new(text).color(palette.muted)).fill(Color32::TRANSPARENT);
-                for (label, url) in [(tr("История", "History"), "wooble://history"), (tr("Закладки", "Bookmarks"), "wooble://bookmarks"), (tr("Пароли", "Passwords"), "wooble://passwords")] {
-                    fit(ui, label);
-                    if ui.add(link(label)).clicked() {
-                        actions.push(ViewportAction::Navigate { tab_id: tab.id, url: url.into() });
+                if !is_private {
+                    for (label, url) in [(tr("История", "History"), "wooble://history"), (tr("Закладки", "Bookmarks"), "wooble://bookmarks"), (tr("Пароли", "Passwords"), "wooble://passwords")] {
+                        fit(ui, label);
+                        if ui.add(link(label)).clicked() {
+                            actions.push(ViewportAction::Navigate { tab_id: tab.id, url: url.into() });
+                        }
                     }
                 }
                 fit(ui, tr("Настройки", "Settings"));
                 if ui.add(link(tr("Настройки", "Settings"))).clicked() {
                     actions.push(ViewportAction::OpenEditor);
                 }
-                fit(ui, tr("Импорт из Chrome или Edge", "Import from Chrome or Edge"));
-                render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
-                fit(ui, tr("Скачать списки блокировки", "Download blocklists"));
-                if library_state.offer_filter_lists
-                    && ui
-                        .add(link(tr("Скачать списки блокировки", "Download blocklists")))
+                if !is_private {
+                    let import_label = if importing_chromium {
+                        tr("Импорт…", "Importing…")
+                    } else {
+                        tr("Импорт из Chrome или Edge", "Import from Chrome or Edge")
+                    };
+                    fit(ui, import_label);
+                    render_chromium_import_menu(ui, library_state, importing_chromium, palette, library_actions);
+                }
+                if library_state.offer_filter_lists {
+                    let blocklists_label = tr("Скачать списки блокировки", "Download blocklists");
+                    fit(ui, blocklists_label);
+                    if ui
+                        .add(link(blocklists_label))
                         .on_hover_text(tr("Сейчас работает только встроенный список. Скачать EasyList, EasyPrivacy и Peter Lowe", "Only the built-in list is active now. Download EasyList, EasyPrivacy and Peter Lowe"))
                         .clicked()
-                {
-                    library_actions.push(LibraryAction::DownloadFilterLists);
+                    {
+                        library_actions.push(LibraryAction::DownloadFilterLists);
+                    }
                 }
                 #[cfg(windows)]
-                fit(ui, tr("Сделать браузером по умолчанию", "Make default browser"));
-                #[cfg(windows)]
-                if ui
-                    .add(link(if library_state.is_windows_registered() {
+                {
+                    let default_label = if library_state.is_windows_registered() {
                         tr("Браузер по умолчанию", "Default browser")
                     } else {
                         tr("Сделать браузером по умолчанию", "Make default browser")
-                    }))
-                    .on_hover_text(tr("Откроет параметры Windows", "Opens Windows Settings"))
-                    .clicked()
-                {
-                    library_actions.push(LibraryAction::RegisterDefaultBrowser);
+                    };
+                    fit(ui, default_label);
+                    if ui
+                        .add(link(default_label))
+                        .on_hover_text(tr("Откроет параметры Windows", "Opens Windows Settings"))
+                        .clicked()
+                    {
+                        library_actions.push(LibraryAction::RegisterDefaultBrowser);
+                    }
                 }
                 let version = concat!("Wooble ", env!("CARGO_PKG_VERSION"));
                 fit(ui, version);
@@ -1542,5 +1851,31 @@ mod tests {
         let (rect, layer) = page.unwrap();
         assert!(!super::is_on_page(&ctx, rect, layer, egui::pos2(200.0, 200.0)));
         assert!(super::is_on_page(&ctx, rect, layer, egui::pos2(600.0, 400.0)));
+    }
+
+    #[test]
+    fn web_shortcuts_and_function_keys_map_cleanly_for_pages() {
+        use egui::{Key, Modifiers};
+        use wooble_engine::EngineKey;
+        assert_eq!(super::map_web_key(Key::Z, Some(Key::Z), Modifiers::COMMAND), Some(EngineKey::Char("z".into())));
+        assert_eq!(super::map_web_key(Key::Y, Some(Key::Y), Modifiers::COMMAND), Some(EngineKey::Char("y".into())));
+        assert_eq!(super::map_web_key(Key::B, Some(Key::B), Modifiers::COMMAND), Some(EngineKey::Char("b".into())));
+        assert_eq!(super::map_web_key(Key::I, Some(Key::I), Modifiers::COMMAND), Some(EngineKey::Char("i".into())));
+        assert_eq!(super::map_web_key(Key::S, Some(Key::S), Modifiers::COMMAND), Some(EngineKey::Char("s".into())));
+        assert_eq!(super::map_web_key(Key::F5, Some(Key::F5), Modifiers::NONE), Some(EngineKey::Char("F5".into())));
+        assert_eq!(super::map_web_key(Key::F11, Some(Key::F11), Modifiers::NONE), Some(EngineKey::Char("F11".into())));
+        // Clipboard keys without Shift are delivered via Event::Copy/Cut/Paste, not KeyDown.
+        assert_eq!(super::map_web_key(Key::C, Some(Key::C), Modifiers::COMMAND), None);
+        assert_eq!(super::map_web_key(Key::V, Some(Key::V), Modifiers::COMMAND | Modifiers::SHIFT), Some(EngineKey::Char("v".into())));
+        // Plain typing and AltGr go through Event::Text, not KeyDown.
+        assert_eq!(super::map_web_key(Key::A, Some(Key::A), Modifiers::NONE), None);
+        assert_eq!(super::map_web_key(Key::Q, Some(Key::Q), Modifiers::CTRL | Modifiers::ALT), None);
+    }
+
+    #[test]
+    fn surface_points_per_pixel_handles_zero_dimensions() {
+        let fb = wooble_engine::FrameBuffer { width: 0, height: 0, rgba: Vec::new(), texture: None, generation: 0 };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        assert_eq!(super::surface_points_per_pixel(rect, &fb), egui::Vec2::ONE);
     }
 }

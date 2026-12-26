@@ -45,12 +45,31 @@ pub(crate) struct CodeEditor {
     /// Byte offsets of the word before the text cursor.
     word: std::ops::Range<usize>,
     cursor: Option<Rect>,
+    /// Signature of the last text observed by this editor, to drop stale suggestions on external edits.
+    last_text_sig: Option<(u64, usize)>,
+}
+
+fn text_sig(text: &str) -> (u64, usize) {
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.hash(&mut hasher);
+    (hasher.finish(), text.len())
 }
 
 impl CodeEditor {
+    pub(crate) fn clear_suggestions(&mut self) {
+        self.suggestions.clear();
+        self.word = 0..0;
+        self.selected = 0;
+    }
+
     /// Changes of the text refresh `diagnostics`.
     pub(crate) fn show(&mut self, ui: &mut Ui, size: Vec2, text: &mut String, diagnostics: &mut Vec<LangDiagnostic>, palette: &UiPalette) {
         let id = Id::unique("wooble_code_editor");
+        let sig = text_sig(text);
+        if self.last_text_sig != Some(sig) {
+            self.clear_suggestions();
+            self.last_text_sig = Some(sig);
+        }
         let mut chosen = None;
         if !self.suggestions.is_empty() && ui.memory(|memory| memory.has_focus(id)) {
             let count = self.suggestions.len();
@@ -74,15 +93,28 @@ impl CodeEditor {
             let word = *word;
             self.insert(ui, id, text, word);
             *diagnostics = wooble_lang::check(text);
+            self.last_text_sig = Some(text_sig(text));
         }
 
         let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
             let mut hasher = std::hash::DefaultHasher::new();
-            (buffer.as_str(), wrap.to_bits(), palette.fg, palette.accent).hash(&mut hasher);
+            (
+                buffer.as_str(),
+                wrap.to_bits(),
+                font.size.to_bits(),
+                palette.fg,
+                palette.accent,
+                palette.success,
+                palette.warning,
+                palette.muted,
+                palette.danger,
+            )
+                .hash(&mut hasher);
             diagnostics.iter().for_each(|problem| problem.line.hash(&mut hasher));
             let key = hasher.finish();
             if self.job.as_ref().is_none_or(|(made, _)| *made != key) {
-                let mut job = highlight(buffer.as_str(), diagnostics, palette, egui::TextStyle::Monospace.resolve(ui.style()));
+                let mut job = highlight(buffer.as_str(), diagnostics, palette, font);
                 job.wrap.max_width = wrap;
                 self.job = Some((key, job));
             }
@@ -111,6 +143,7 @@ impl CodeEditor {
                 self.suggestions.clear();
             }
         }
+        self.last_text_sig = Some(text_sig(text));
         if let Some(cursor) = position {
             self.cursor = Some(output.galley.pos_from_cursor(cursor).translate(output.galley_pos.to_vec2()));
         }
@@ -136,6 +169,14 @@ impl CodeEditor {
     }
 
     fn insert(&mut self, ui: &Ui, id: Id, text: &mut String, word: &str) {
+        if self.word.start > self.word.end
+            || self.word.end > text.len()
+            || !text.is_char_boundary(self.word.start)
+            || !text.is_char_boundary(self.word.end)
+        {
+            self.clear_suggestions();
+            return;
+        }
         text.replace_range(self.word.clone(), word);
         let end = self.word.start + word.len();
         let cursor = CCursor::new(text[..end].chars().count());
@@ -160,8 +201,34 @@ fn is_declaration(token: &Token) -> bool {
     }
 }
 
+/// Returns `true` when `gap` contains only whitespace and fully terminated comments (`//...\n` or `/*...*/`).
+fn is_whitespace_or_closed_comments(mut gap: &str) -> bool {
+    loop {
+        gap = gap.trim_start();
+        if gap.is_empty() {
+            return true;
+        }
+        if let Some(rest) = gap.strip_prefix("//") {
+            let Some(newline) = rest.find(['\n', '\r']) else {
+                return false;
+            };
+            gap = &rest[newline + 1..];
+        } else if let Some(rest) = gap.strip_prefix("/*") {
+            let Some(close) = rest.find("*/") else {
+                return false;
+            };
+            gap = &rest[close + 2..];
+        } else {
+            return false;
+        }
+    }
+}
+
 /// The word that ends at `at`, and what may stand there instead of it.
 fn suggest(text: &str, at: usize) -> (std::ops::Range<usize>, Vec<&'static str>) {
+    if at > text.len() || !text.is_char_boundary(at) {
+        return (0..0, Vec::new());
+    }
     let before = &text[..at];
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     let start = before.char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(at, |(at, _)| at);
@@ -170,9 +237,12 @@ fn suggest(text: &str, at: usize) -> (std::ops::Range<usize>, Vec<&'static str>)
     let line = before.rfind('\n').map_or(0, |at| at + 1);
     let tokens = tokenize_unfinished(&before[..start]);
     let tokens = &tokens[..tokens.iter().rposition(|token| token.kind != TokenKind::Eof).map_or(0, |last| last + 1)];
-    // Inside a string or a comment the text is not code. An open string is left out by the lexer.
+    // Inside an unclosed string or comment the text is not code; completed comments before this line are fine.
     let code_end = tokens.last().map_or(0, |token| token.range.end);
-    if word.is_empty() || !before[code_end..start].trim().is_empty() || word.starts_with(|c: char| c.is_ascii_digit()) {
+    if word.is_empty()
+        || !is_whitespace_or_closed_comments(&before[code_end..start])
+        || word.starts_with(|c: char| c.is_ascii_digit())
+    {
         return nothing;
     }
 
@@ -192,7 +262,7 @@ fn suggest(text: &str, at: usize) -> (std::ops::Range<usize>, Vec<&'static str>)
         }
     }
     let last = tokens.last().map(|token| &token.kind);
-    let first_on_line = before[line..start].trim().is_empty();
+    let first_on_line = is_whitespace_or_closed_comments(&before[line..start]);
     let head_kind = head.map(|index| &tokens[index].kind);
     let on_request = head.and_then(|index| tokens.get(index + 1)).is_some_and(|token| token.kind == TokenKind::Ident("request".into()));
     let values = if on_request { REQUEST_VALUES } else { TAB_VALUES };
@@ -381,5 +451,53 @@ mod tests {
         assert_eq!(frame(vec![egui::Event::Text("F2\" => tabs.ne".into())]).1, 1);
         frame(vec![key(Key::ArrowDown)]);
         assert_eq!(frame(vec![key(Key::Tab)]), ("bind \"F2\" => tabs.next()".into(), 0));
+    }
+
+    #[test]
+    fn suggest_works_after_completed_comments_and_ignores_unclosed_ones() {
+        assert_eq!(at("// section header\nth|").first(), Some(&"theme \""));
+        assert_eq!(at("memory { }\n// comment\nsi|").first(), Some(&"site \""));
+        assert_eq!(at("/* block comment */ th|").first(), Some(&"theme \""));
+        assert_eq!(at("theme \"x\" {\n  // color\n  ac|\n}").first(), Some(&"accent: "));
+        assert!(at("/* unclosed comment th|").is_empty());
+        assert!(at("// still in comment th|").is_empty());
+    }
+
+    #[test]
+    fn insert_safely_ignores_stale_out_of_bounds_and_utf8_mid_char_ranges() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("wooble_code_editor");
+        let mut editor = CodeEditor::default();
+        // Mid-character Cyrillic boundary: "привет" has 2-byte UTF-8 chars, byte 1 is not a char boundary.
+        let mut text = "привет".to_owned();
+        editor.word = 1..3;
+        editor.suggestions = vec!["theme \""];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            editor.insert(ui, id, &mut text, "theme \"");
+        });
+        output.textures_delta.clear();
+        assert_eq!(text, "привет");
+        assert!(editor.suggestions.is_empty());
+
+        // Out-of-bounds range after external truncation (e.g. Revert).
+        let mut short = "ok".to_owned();
+        editor.word = 10..20;
+        editor.suggestions = vec!["site \""];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            editor.insert(ui, id, &mut short, "site \"");
+        });
+        output.textures_delta.clear();
+        assert_eq!(short, "ok");
+        assert!(editor.suggestions.is_empty());
+
+        // Inverted range.
+        editor.word = 2..1;
+        editor.suggestions = vec!["site \""];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            editor.insert(ui, id, &mut short, "site \"");
+        });
+        output.textures_delta.clear();
+        assert_eq!(short, "ok");
+        assert!(editor.suggestions.is_empty());
     }
 }
